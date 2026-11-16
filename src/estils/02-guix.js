@@ -56,4 +56,5 @@ export default {
   wall: '#e8e5df',
   wallMix: 0,
   post: { contrast: 0.22, sat: 0.6, vignette: 0.08 },
+  cars: { sat: 0 }, // cotxes de guix, com la resta de la maqueta
 };

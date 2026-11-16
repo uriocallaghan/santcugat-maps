@@ -108,3 +108,12 @@ Rendiment: es dibuixa sempre a la resolució real de la pantalla (fins a 2×); m
 - En repòs: núvols a 6 fps, res si la finestra no té el focus; les còpies es buiden després de 15 s quiets.
 - **Comparativa** (tecla `.`): quadrat de la vista al costat de l'ortofoto de l'ICGC del mateix rectangle UTM.
 - **Preferits i descartats**: al servidor (`netlify/functions/valoracio.mjs`, Netlify Blobs), comuns a totes les adreces.
+
+## Trànsit
+
+Cotxes que circulen pels carrils reals quan la vista és prou a prop (≤ 1,3 m per píxel de pantalla; tecla `C` o el botó del cotxe per amagar-los, es recorda).
+
+- **Graf** (`scripts/lanes.mjs`, cridat des de `build-map.mjs`; per refer només el graf: `node scripts/lanes.mjs`): un carril per cada carril pintat (mateix desplaçament que les marques, circulació per la dreta), sentits d'OSM, vies privades o prohibides fora. A cada cruïlla, connectors de Bézier segons `turn:lanes` (o la posició del carril) i amb la llista de connectors que es creuen. Controls: semàfors (nodes d'OSM a menys de 16 m de la cruïlla; dues fases per orientació), stops, cediu el pas, entrades de rotonda i via secundària. `public/data/lanes.bin(.gz)`, ~1 MB gzip, es baixa només en acostar-s'hi.
+- **Simulació** (`src/traffic.js`): només una bombolla al voltant de la vista (com a molt 2.400 cotxes); seguiment del cotxe del davant (IDM), reserva de la cruïlla, cediu el pas i stop amb aturada, no s'entra si la sortida és plena. Un embús sense sortida s'esvaeix. ~0,15 ms de CPU per fotograma.
+- **Cost en repòs**: els cotxes es mouen a 30 fps sobre la darrera imatge acabada (còpia de la història de l'antiparpelleig + una crida instanciada, ~3 ms en lloc dels ~25 d'un fotograma complet); l'escena no es torna a dibuixar. Els edificis i els arbres tapen els cotxes (profunditat de l'escena). Sense focus, a les captures (`?quiet`) o lluny: res.
+- Cada estil pot ajustar-los: `cars: false`, o `cars: { sat, tint, night }`.

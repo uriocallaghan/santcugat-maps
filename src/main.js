@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { createPost, OPT } from './post.js';
+import { createTraffic } from './traffic.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
 import { cloudGLSL, groundVert, groundFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
 
@@ -1141,8 +1142,11 @@ function frame(now = performance.now()) {
   const dirtyNow = dirty || force; // canvi real (càrrega, estil, mida)
   if (force) dirty = true;
   const moved = view.x !== prev.x || view.z !== prev.z || view.h !== prev.h;
-  if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) return;
-  if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) return;
+  // trànsit: mentre res més no canvia, els cotxes es mouen a 30 fps sobre la darrera imatge acabada (sense refer l'escena)
+  const carsOn = !quiet && document.hasFocus() && carsVisible();
+  const carsIdle = () => { if (carsOn && traffic.ready && !busy && settle === 0 && post.hasFinal && now - lastCars >= 31) carsFrame(now); };
+  if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
+  if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
   lastDraw = now;
   prev.x = view.x; prev.z = view.z; prev.h = view.h; dirty = false; perf.drew = true;
@@ -1230,6 +1234,44 @@ function frame(now = performance.now()) {
   }
   camZ.set(camera.near, camera.far, view.h);
   post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA && !moving); // en moviment, sense antiparpelleig: la imatge respon a l'instant
+  if (carsVisible() && traffic.ready) carsFrame(now, busy, true);
+}
+// ---------- trànsit ----------
+// Visibles quan un cotxe fa uns quants píxels (≤ 1,3 m per píxel de pantalla); lanes.bin es baixa una mica abans.
+const CAR_MPP = 1.3;
+let carsWanted = (() => { try { return localStorage.getItem('cotxes') !== '0'; } catch { return true; } })();
+let lastCars = 0;
+const cssMpp = () => (2 * halfH * view.h) / VH();
+function carsVisible() {
+  if (!carsWanted || quiet || STYLES[current].cars === false) return false; // (a les captures automàtiques, mai)
+  const m = cssMpp();
+  if (m < CAR_MPP * 2) traffic.ensure();
+  return m < CAR_MPP;
+}
+const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
+function carsFrame(now, frozen = false, afterFull = false) {
+  const dt = lastCars ? Math.min(0.25, (now - lastCars) / 1000) : 0;
+  lastCars = now;
+  traffic.update(frozen ? 0 : dt, view, halfH * view.h * camera.aspect, halfH * view.h, shared.uPx.value, frozen);
+  if (!afterFull) post.present();
+  const st = STYLES[current], mode = post.MODES[st.mode];
+  renderer.getDrawingBufferSize(_res);
+  // cada estil pot ajustar els cotxes: cars: false (cap), o { sat, tint, night }; de nit (fanals o «nit» al nom), llums
+  const cs = st.cars || {};
+  const night = cs.night ?? (st.lamps[0] > 0 || /nit|espai/.test(st.id) ? 1 : 0);
+  _tint.set(1, 1, 1);
+  if (cs.tint) { _c.set(cs.tint); _tint.set(_c.r, _c.g, _c.b); }
+  traffic.draw(camera, {
+    depth: mode.color ? post.colorTarget.depthTexture : null, res: _res, px: shared.uPx.value, shadow: shared.uShadow.value,
+    night, shade: st.shadow, tint: _tint, sat: cs.sat ?? 1,
+  });
+}
+function setCars(on) {
+  carsWanted = on;
+  try { localStorage.setItem('cotxes', on ? '1' : '0'); } catch {}
+  carsBtn?.classList.toggle('is', on);
+  if (!on) traffic.reset();
+  dirty = true;
 }
 addEventListener('resize', applySize);
 // la finestra passa a una pantalla amb una altra densitat de píxels: no sempre hi ha «resize»
@@ -1244,6 +1286,8 @@ canvas.addEventListener('webglcontextrestored', () => location.reload());
 
 // ---------- Estils ----------
 const post = createPost(renderer, shared);
+const traffic = createTraffic({ renderer, dataUrl, isMobile });
+const carsBtn = document.getElementById('cars');
 post.uniforms.tFx.value = fx;
 post.uniforms.tMask.value = mask;
 post.uniforms.tHeight = heightTex;
@@ -1483,6 +1527,7 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'f' || e.key === 'F') mark(current, 'fav');
   else if (e.key === 'x' || e.key === 'X') mark(current, 'out');
   else if (e.key === 'Escape') document.body.classList.remove('list-open');
+  else if (e.key === 'c' || e.key === 'C') { setCars(!carsWanted); toast(carsWanted ? 'Cotxes: activats (C per amagar-los)' : 'Cotxes: amagats (C per mostrar-los)'); }
   else if (e.key === 'm' || e.key === 'M') {
     OPT.fluid = !OPT.fluid;
     try { localStorage.setItem('fluid', OPT.fluid ? '1' : '0'); } catch {}
@@ -1507,6 +1552,8 @@ await renderer.compileAsync(infoScene, camera);
 renderer.setRenderTarget(null);
 bump(1);
 document.body.classList.add('ready');
+carsBtn?.classList.toggle('is', carsWanted);
+carsBtn?.addEventListener('click', () => setCars(!carsWanted));
 renderer.setAnimationLoop(frame);
 // l'alçada del terreny: de seguida si l'estil la fa servir, si no quan ja hi ha tots els edificis
 if (needsHeight(STYLES[current])) ensureHeight();
@@ -1527,4 +1574,4 @@ function bench(n = 30) {
   for (let i = 0; i < n; i++) { dirty = true; frame(); sync(); }
   return (performance.now() - t0) / n;
 }
-if (import.meta.env.DEV) window.__app = { bench, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; } };
+if (import.meta.env.DEV) window.__app = { bench, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, traffic };

@@ -463,6 +463,19 @@ void main() {
     get infoTarget() { return infoRT; },
     compile(mode) { quad.material = matFor(mode); renderer.compile(scene, cam); },
     resetHistory() { histValid = false; },
+    // la darrera imatge acabada (després de l'antiparpelleig) encara és a la història: es pot tornar a posar a la
+    // pantalla sense refer res (els fotogrames que només mouen els cotxes)
+    get hasFinal() { return histValid; },
+    present() {
+      const src = hist[hi];
+      const gl = renderer.getContext(), fb = renderer.properties.get(src).__webglFramebuffer;
+      if (gl.blitFramebuffer && fb && OPT.blit) {
+        const w = src.width, h = src.height;
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        renderer.resetState();
+      } else { copyU.t.value = src.texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam); }
+    },
     render(mode, view, halfW, halfH, time, camZ, ao, taa) {
       if (MODES[mode].field) renderField(mode, view, halfW, halfH);
       uniforms.tColor.value = colorRT.texture;

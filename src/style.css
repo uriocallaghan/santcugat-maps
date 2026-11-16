@@ -141,6 +141,9 @@ h1 span { display: block; font-style: italic; font-size: 0.5em; margin-top: 8px;
 .styles .mark { width: 34px; height: 46px; border-radius: 13px; font-size: 17px; color: rgba(255,255,255,.6); }
 .styles .mark:hover { background: rgba(255,255,255,.1); color: #fff; }
 .styles #fav.is { color: #ffc65a; }
+.styles #cars { display: grid; place-items: center; }
+.styles #cars.is { color: #fff; }
+.ui-light .styles #cars.is { color: #000; }
 .ui-light .styles .mark { color: rgba(0,0,0,.5); }
 .ui-light .styles #fav.is { color: #d99a10; }
 .ui-light .item.active { background: #1d1c19; }

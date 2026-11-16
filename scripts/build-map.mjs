@@ -1893,6 +1893,12 @@ console.log('Marques vials…');
       }
     }
   }
+  // ---------- trànsit: trams de via entre cruïlles, amb els carrils tal com s'han pintat (scripts/lanes.mjs) ----------
+  {
+    const { exportLaneInput } = await import('./lanes.mjs');
+    await exportLaneInput({ roads, isCar, geo, subLine, bandOf, carWidth, carVert, rankOf, key, elements, P, RAW, OUT, SIZE });
+    if (process.env.LANES_ONLY) process.exit(0);
+  }
   stage('ponts');
   // 0) vorades: pedra clara (18 cm) arran de la calçada i rigola fosca (35 cm) just a dins: el carrer queda més baix
   //    que la vorera. Surten del contorn de la unió de calçades (scripts/streets.mjs) on a fora hi ha vorera o una illa.
