@@ -14,7 +14,9 @@ const V_MAX = 25; // 90 km/h
 const A_ACC = 0.75, B_DEC = 0.9; // m/s²
 const GAP = 0.7; // entre cotxes
 // colors de les línies (la franja de les cabines): S1 Terrassa, taronja; S2 Sabadell, verd; la resta, el gris FGC
-const LINE = [[0.95, 0.48, 0.13], [0.55, 0.74, 0.2], [0.42, 0.45, 0.49]];
+// (el verd de l'FGC: el logotip i els detalls de les unitats noves)
+const FGC_GREEN = [0.42, 0.7, 0.18];
+const CS = 9; // valors per cotxe
 
 export function parseRails(buf) {
   const R = JSON.parse(new TextDecoder().decode(buf));
@@ -40,6 +42,11 @@ export function parseRails(buf) {
     return { px, pz, cum, vmax, len: cum[n - 1], dir: t.d, layer: t.l, next: t.n, s1: t.s1, hidden: !!t.h, bb: [x0, z0, x1, z1], stops: [] };
   });
   for (const [t, s, L] of R.stops) if (T[t]) T[t].stops.push([s, L]);
+  // nodes dels extrems (a 2 m): on es troben tres extrems o més hi ha un canvi d'agulles (bloqueig: un tren a la vegada)
+  const nid = new Map(), cnt = [];
+  const node = (x, z) => { const k = Math.round(x / 2) + ',' + Math.round(z / 2); let id = nid.get(k); if (id === undefined) { nid.set(k, (id = cnt.length)); cnt.push(0); } cnt[id]++; return id; };
+  for (const t of T) { const n = t.px.length; t.na = node(t.px[0], t.pz[0]); t.nb = node(t.px[n - 1], t.pz[n - 1]); }
+  T.sw = cnt.map((c) => c >= 3);
   for (const t of T) t.stops.sort((a, b) => a[0] - b[0]);
   return T;
 }
@@ -70,16 +77,17 @@ export function createTrains() {
   // ---------- un tren ----------
   // hist: les vies per on ha passat [via, sentit, entrada, sortida]; la del cap és la darrera (sense sortida)
   function make(ti, sg, s, entered) {
-    const five = Math.random() < 0.5, nc = five ? 5 : 4, Lc = five ? 15.4 : 19.4;
+    // unitats de 4 cotxes (Mc-M-R-Mc), 79,5 m entre topalls i 2,75 m d'amplada (sèries 112, 113 i 115)
+    const nc = 4, Lc = (79.5 - 3 * GAP) / 4;
     const t = T[ti];
-    const line = t.s1 ? 0 : Math.random() < 0.55 ? 1 : 2;
     return {
-      id: ++uid, ti, sg, s, v: Math.min(vAt(t, s), 12 + Math.random() * 8), nc, Lc, len: nc * Lc + (nc - 1) * GAP,
-      hist: [[ti, sg, entered, NaN]], nxt: -2, dwell: 0, done: -1e9, alpha: filled ? 0 : 1, fade: 1, col: LINE[line],
-      // (pantògrafs: als cotxes 2 i 4 de 5, o 2 de 4)
-      panto: five ? 0b01010 : 0b0010,
-      cars: new Float32Array(nc * 6), // x, z, dirX, dirZ, visible, ‒
-      prev: new Float32Array(nc * 6),
+      id: ++uid, holds: [], app: -1, appD: 0, ti, sg, s, v: Math.min(vAt(t, s), 12 + Math.random() * 8), nc, Lc, len: nc * Lc + (nc - 1) * GAP,
+      hist: [[ti, sg, entered, NaN]], nxt: -2, dwell: 0, done: -1e9, alpha: filled ? 0 : 1, fade: 1, col: FGC_GREEN,
+      // (pantògraf: al cotxe motor del mig)
+      panto: 0b0010,
+      // per cotxe: x, z, dirX, dirZ, visible, i el pla de la boca del túnel (x, z, normal cap a dins; normal 0: cap)
+      cars: new Float32Array(nc * CS),
+      prev: new Float32Array(nc * CS),
     };
   }
   // via següent (a l'extrem cap on va): -1 si s'acaba
@@ -88,37 +96,51 @@ export function createTrains() {
     if (!list.length) return -1;
     return list[(Math.random() * list.length) | 0];
   };
-  // punt a la distància b per darrere del cap, pel camí fet (NaN si és més enllà de l'inici conegut: dins el túnel)
-  const behind = (tr, b) => {
+  // punt a la distància b per darrere del cap, pel camí fet: deixa el punt i la direcció de la via a P, i diu si és dins un
+  // túnel (o més enllà del final d'una via sense sortida, o abans de l'entrada coneguda: el tren encara n'ha de sortir).
+  // Torna també el sentit de marxa en aquell punt (+1 / −1 respecte de la direcció de la via) a lastSg.
+  let lastSg = 1;
+  const hiddenAt = (tr, b) => {
     let k = tr.hist.length - 1, pos = tr.s;
+    const t0 = T[tr.ti];
+    // el cap ha passat el final d'una via sense sortida
+    const over = tr.sg > 0 ? tr.s - t0.len : -tr.s;
+    if (over > 0 && b < over) { at(t0, tr.s - tr.sg * b); lastSg = tr.sg; return true; }
     for (;;) {
       const [ti, sg, ent] = tr.hist[k];
       const avail = (pos - ent) * sg;
-      if (b <= avail) { lastT = T[ti]; return at(T[ti], pos - sg * b); }
-      b -= avail;
-      if (--k < 0) return null;
+      if (b <= avail || k === 0) {
+        at(T[ti], pos - sg * b); lastSg = sg;
+        return b > avail || T[ti].hidden;
+      }
+      b -= avail; k--;
       pos = tr.hist[k][3];
     }
   };
-  // cotxes: bogis a 2,4 m de cada extrem, sobre la via
+  // cotxes: bogis a 2,4 m de cada extrem, sobre la via; a les boques de túnel el cotxe es retalla al pla de la boca
   function poseTrain(tr) {
     tr.prev.set(tr.cars);
-    const t = T[tr.ti];
     for (let c = 0; c < tr.nc; c++) {
-      const b0 = c * (tr.Lc + GAP) + 2.4, b1 = b0 + tr.Lc - 4.8;
-      // (més enllà del final d'una via sense sortida: dins el túnel)
-      const pf = tr.s - tr.sg * b0;
-      if (tr.sg > 0 ? pf > t.len + 0.3 : pf < -0.3) { tr.cars[c * 6 + 4] = 0; continue; }
-      // (dins un túnel, o encara abans de l'entrada coneguda: no es veu)
-      const f = behind(tr, b0); if (!f || lastT.hidden) { tr.cars[c * 6 + 4] = 0; continue; }
-      const fx = f[0], fz = f[1];
-      const r = behind(tr, b1); if (!r || lastT.hidden) { tr.cars[c * 6 + 4] = 0; continue; }
-      const dx = fx - r[0], dz = fz - r[1], dl = Math.hypot(dx, dz) || 1;
-      const o = c * 6;
+      const o = c * CS, bf = c * (tr.Lc + GAP), br = bf + tr.Lc, b0 = bf + 2.4, b1 = br - 2.4;
+      const hf = hiddenAt(tr, bf), hr = hiddenAt(tr, br), hm = hiddenAt(tr, (bf + br) / 2);
+      if (hf && hr && hm) { tr.cars[o + 4] = 0; continue; }
+      hiddenAt(tr, b0); const fx = P[0], fz = P[1];
+      hiddenAt(tr, b1); const rx = P[0], rz = P[1];
+      const dx = fx - rx, dz = fz - rz, dl = Math.hypot(dx, dz) || 1;
       const was = tr.cars[o + 4];
-      tr.cars[o] = (fx + r[0]) / 2; tr.cars[o + 1] = (fz + r[1]) / 2; tr.cars[o + 2] = dx / dl; tr.cars[o + 3] = dz / dl; tr.cars[o + 4] = 1;
-      // (el sentit: del bogi de darrere al de davant, ja és el de marxa)
-      if (!was) { tr.prev[o] = tr.cars[o]; tr.prev[o + 1] = tr.cars[o + 1]; tr.prev[o + 2] = tr.cars[o + 2]; tr.prev[o + 3] = tr.cars[o + 3]; }
+      tr.cars[o] = (fx + rx) / 2; tr.cars[o + 1] = (fz + rz) / 2; tr.cars[o + 2] = dx / dl; tr.cars[o + 3] = dz / dl; tr.cars[o + 4] = 1;
+      tr.cars[o + 7] = 0; tr.cars[o + 8] = 0;
+      if (hf !== hr) {
+        // la boca: on canvia (cerca per bisecció entre els dos extrems del cotxe)
+        let a = bf, b = br;
+        for (let k = 0; k < 12; k++) { const m = (a + b) / 2; if (hiddenAt(tr, m) === hf) a = m; else b = m; }
+        hiddenAt(tr, (a + b) / 2);
+        const tx = P[2] * lastSg, tz = P[3] * lastSg; // sentit de marxa a la boca
+        tr.cars[o + 5] = P[0]; tr.cars[o + 6] = P[1];
+        // normal cap a la part amagada: endavant si el davant és dins, enrere si ho és el darrere
+        tr.cars[o + 7] = hf ? tx : -tx; tr.cars[o + 8] = hf ? tz : -tz;
+      } else if (hm) { tr.cars[o + 4] = 0; continue; }
+      if (!was) for (let q = 0; q < 4; q++) tr.prev[o + q] = tr.cars[o + q];
     }
   }
   // les vies que farà a continuació: [codi (via·2 + extrem d'entrada), distància fins a l'entrada]; la segona només si la
@@ -138,6 +160,10 @@ export function createTrains() {
     let best = Infinity;
     const r = route(tr);
     const mine = [[r[0][0], r[0][1]], [r[1][0], r[1][1]]];
+    // els nodes de canvi d'agulles per on passarà: el final de la via i, si la següent és curta, el final d'aquella
+    const t0 = T[tr.ti], nodeAhead1 = tr.sg > 0 ? t0.nb : t0.na, dAhead1 = mine[0][1];
+    let nodeAhead2 = -1, dAhead2 = 0;
+    if (mine[0][0] >= 0) { const u = T[mine[0][0] >> 1]; nodeAhead2 = mine[0][0] & 1 ? u.na : u.nb; dAhead2 = dAhead1 + u.len; }
     for (const o of trains) {
       if (o === tr) continue;
       // de cap a cua: el tros de cada via que ocupa
@@ -156,6 +182,16 @@ export function createTrains() {
           const nsg = code & 1 ? -1 : 1, nent = code & 1 ? T[ti].len : 0;
           const d = dist + (sg === nsg ? (rear - nent) * nsg : (pos - nent) * nsg);
           if (d < best) best = d;
+        }
+      }
+      // canvis d'agulles: el que ja el té ocupat (amb el cos) o hi arribarà abans el passa primer
+      for (let q = 0; q < 2; q++) {
+        const N = q ? nodeAhead2 : nodeAhead1, dN = q ? dAhead2 : dAhead1;
+        if (N < 0 || !T.sw[N] || dN > 600) continue;
+        if (o.holds.includes(N)) { best = Math.min(best, dN - 15); continue; }
+        if (o.app === N) {
+          const me = dN / Math.max(tr.v, 2), th = o.appD / Math.max(o.v, 2);
+          if (th < me || (th === me && o.id < tr.id)) best = Math.min(best, dN - 15);
         }
       }
       // un altre que va a la mateixa via des d'una altra branca (unió de vies): passa qui hi arriba abans; l'altre
@@ -211,7 +247,28 @@ export function createTrains() {
     return best;
   }
 
+  // nodes que ocupa cada tren (els que té sota el cos, amb 12 m de marge) i el pròxim on arribarà
+  function holds() {
+    for (const tr of trains) {
+      tr.holds.length = 0;
+      let d = 0, pos = tr.s;
+      for (let k = tr.hist.length - 1; k >= 0; k--) {
+        const [ti, sg, ent] = tr.hist[k];
+        if (k < tr.hist.length - 1) pos = tr.hist[k][3];
+        d += Math.max(0, (pos - ent) * sg);
+        if (k > 0 || ent === 0 || ent === T[ti].len) {
+          // l'entrada d'aquest tram és un node (si el tren hi ha entrat pel començament o el final de la via)
+          if (d <= tr.len + 12 && (ent === 0 || Math.abs(ent - T[ti].len) < 1e-3)) tr.holds.push(ent === 0 ? T[ti].na : T[ti].nb);
+        }
+        if (d > tr.len + 12) break;
+      }
+      const t = T[tr.ti], toEnd = tr.sg > 0 ? t.len - tr.s : tr.s, N = tr.sg > 0 ? t.nb : t.na;
+      if (toEnd < 12) tr.holds.push(N);
+      tr.app = N; tr.appD = toEnd;
+    }
+  }
   function step(dt) {
+    holds();
     for (const tr of trains) {
       const t = T[tr.ti];
       if (tr.nxt === -2) tr.nxt = pickNext(tr);
@@ -249,7 +306,7 @@ export function createTrains() {
       // (fora de la zona pel cap i per la cua)
       at(t, Math.max(0, Math.min(t.len, tr.s)));
       let inR = P[0] > region[0] - 300 && P[0] < region[2] + 300 && P[1] > region[1] - 300 && P[1] < region[3] + 300;
-      if (!inR) { const q = behind(tr, tr.len); if (q && q[0] > region[0] - 300 && q[0] < region[2] + 300 && q[1] > region[1] - 300 && q[1] < region[3] + 300) inR = true; }
+      if (!inR) { hiddenAt(tr, tr.len); const q = P; if (q[0] > region[0] - 300 && q[0] < region[2] + 300 && q[1] > region[1] - 300 && q[1] < region[3] + 300) inR = true; }
       const past = tr.nxt < 0 && (tr.sg > 0 ? tr.s - t.len : -tr.s) > tr.len + 5;
       if (past || !inR) { trains.splice(k, 1); continue; }
       tr.age = (tr.age || 0) + dt;
@@ -337,18 +394,19 @@ export function createTrains() {
       frac = accum / H;
     },
     // instàncies per al dibuix dels cotxes (mateix format que src/traffic.js); torna el nombre nou
-    fill(Pa, Ba, Ca, m, MAXI) {
+    fill(Pa, Ba, Ca, m, MAXI, Cl) {
       if (!T) return m;
       for (const tr of trains) for (let c = 0; c < tr.nc && m < MAXI; c++) {
-        const o = c * 6;
+        const o = c * CS;
         if (!tr.cars[o + 4]) continue;
         let ex = tr.prev[o + 2] + (tr.cars[o + 2] - tr.prev[o + 2]) * frac, ez = tr.prev[o + 3] + (tr.cars[o + 3] - tr.prev[o + 3]) * frac;
         const el = Math.hypot(ex, ez) || 1; ex /= el; ez /= el;
         Pa[m * 4] = tr.prev[o] + (tr.cars[o] - tr.prev[o]) * frac; Pa[m * 4 + 1] = tr.prev[o + 1] + (tr.cars[o + 1] - tr.prev[o + 1]) * frac;
         Pa[m * 4 + 2] = ex; Pa[m * 4 + 3] = ez;
         // tipus: 6 cabina davant, 7 cabina darrere, 5 cotxe (5,5 amb pantògraf)
-        Ba[m * 4] = tr.Lc; Ba[m * 4 + 1] = 2.9; Ba[m * 4 + 2] = c === 0 ? 6 : c === tr.nc - 1 ? 7 : (tr.panto >> c) & 1 ? 5.5 : 5; Ba[m * 4 + 3] = tr.alpha;
+        Ba[m * 4] = tr.Lc; Ba[m * 4 + 1] = 2.75; Ba[m * 4 + 2] = c === 0 ? 6 : c === tr.nc - 1 ? 7 : (tr.panto >> c) & 1 ? 5.5 : 5; Ba[m * 4 + 3] = tr.alpha;
         Ca[m * 3] = tr.col[0]; Ca[m * 3 + 1] = tr.col[1]; Ca[m * 3 + 2] = tr.col[2];
+        if (Cl) { Cl[m * 4] = tr.cars[o + 5]; Cl[m * 4 + 1] = tr.cars[o + 6]; Cl[m * 4 + 2] = tr.cars[o + 7]; Cl[m * 4 + 3] = tr.cars[o + 8]; }
         m++;
       }
       return m;

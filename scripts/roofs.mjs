@@ -1657,17 +1657,20 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
     return { meta, bytes, tris };
   }
   // ---------- boca de túnel ----------
-  // P: punt de la boca, d: direcció cap a dins del túnel, hw: mitja amplada de la calçada (o de la via del tren).
-  // Llosa de formigó que cobreix els primers 6 m (fa l'ombra que entra al túnel), parets laterals a sota i murs d'ala
-  // que contenen el talús al llarg de la trinxera, de 7 m a la boca fins a mig metre.
+  // P: punt de la boca, d: direcció cap a dins del túnel, hw: mitja amplada de la calçada (o de les vies).
+  // Mur de testa de formigó travesser just a la boca (amb la seva albardilla), que és on el terreny de sobre comença: més
+  // enllà ja no es veu la via ni la calçada (abans hi havia una llosa de 6 m surant a 7 m d'alçada, que es llegia com una
+  // capsa damunt de la via i amagava malament els trens). Murs d'ala que contenen el talús de la trinxera, de l'alçada
+  // del mur a la boca fins a mig metre.
   function portal(P, d, hw) {
     const n = [-d[1], d[0]], v = 150, col = [5, v, 1], m = meshOf(P);
     const at = (s2, l) => [P[0] + d[0] * s2 + n[0] * l, P[1] + d[1] * s2 + n[1] * l];
-    const HT = 7, IN = 6, W = hw + 0.9;
-    prism(m, [at(-0.4, -W - 0.4), at(IN, -W - 0.4), at(IN, W + 0.4), at(-0.4, W + 0.4)], HT - 0.9, HT, col, 255);
+    const HT = 6.5, W = hw + 0.9;
+    // mur de testa (0,9 m de gruix) i albardilla una mica més ampla i més clara
+    prism(m, [at(-0.9, -W - 0.5), at(0, -W - 0.5), at(0, W + 0.5), at(-0.9, W + 0.5)], 0, HT, col, 110);
+    prism(m, [at(-1.05, -W - 0.65), at(0.1, -W - 0.65), at(0.1, W + 0.65), at(-1.05, W + 0.65)], HT, HT + 0.25, [5, 175, 1], 255);
     for (const sg of [-1, 1]) {
-      fence([at(-0.4, sg * (hw + 0.6)), at(IN, sg * (hw + 0.6))], HT - 0.9, 0.6, 5, v);
-      const wing = [0, 3, 6, 9, 12].map((b2) => at(-0.4 - b2, sg * (hw + 0.6 + b2 * 0.08)));
+      const wing = [0, 3, 6, 9, 12].map((b2) => at(-0.9 - b2, sg * (W + 0.25 + b2 * 0.08)));
       fence(wing, [HT, HT * 0.72, HT * 0.45, HT * 0.22, 0.5], 0.5, 5, v);
     }
     stats.portal = (stats.portal || 0) + 1;

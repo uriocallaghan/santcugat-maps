@@ -50,6 +50,7 @@ const vert = /* glsl */ `
 attribute vec4 iPos;   // x, z, dirX, dirZ
 attribute vec4 iBody;  // llargada, amplada, tipus, alfa
 attribute vec3 iCol;
+attribute vec4 iClip;  // pla de la boca d'un túnel (punt, normal cap a dins): el tren s'hi retalla
 uniform vec2 uShadowW; // desplaçament de l'ombra per metre d'alçada (sentit contrari al sol)
 uniform float uPx;
 varying vec2 vL;       // coordenades locals (m): x endavant, y a l'esquerra
@@ -57,7 +58,9 @@ varying vec4 vBody;
 varying vec3 vCol;
 varying vec2 vSh;      // on cau l'ombra del sostre, en coordenades locals
 varying vec2 vW;       // posició a terra (m)
+varying vec4 vClip;
 void main() {
+  vClip = iClip;
   vec2 d = iPos.zw, n = vec2(-d.y, d.x);
   float t = iBody.z;
   // alçada de qui fa l'ombra: autobús 3,1 m, furgoneta 2,1, cotxe 1,45, moto i bicicleta (amb el conductor) 1,5
@@ -65,7 +68,7 @@ void main() {
   vec2 sh = uShadowW * h;
   vSh = vec2(dot(sh, d), dot(sh, n));
   // el quadre cobreix el vehicle i l'ombra (cap al costat on cau, no pas a tots dos) i un píxel de vora
-  vec2 hb = iBody.xy * .5 + uPx * 1.5 + .15;
+  vec2 hb = iBody.xy * .5 + uPx * 1.5 + .15 + vec2(t > 4.5 ? .45 : 0., 0.);
   vec2 c = vSh * .5, e = hb + abs(vSh) * .5;
   vec2 q = c + position.xy * e;
   vL = q;
@@ -90,6 +93,7 @@ varying vec4 vBody;
 varying vec3 vCol;
 varying vec2 vSh;
 varying vec2 vW;
+varying vec4 vClip;
 float box(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
 float ell(vec2 p, vec2 r) { return (length(p / r) - 1.) * min(r.x, r.y); }
 // silueta de cada tipus (distància amb signe, metres): la màquina i el conductor per separat (fan ombres diferents)
@@ -97,8 +101,8 @@ float machine(vec2 p, float L, float W, float t) {
   if (t > 4.5) {
     // cotxe de tren: caixa llarga; la cabina, amb el morro estret i arrodonit
     float cab = t > 6.5 ? -1. : t > 5.75 ? 1. : 0.;
-    float xn = p.x * cab, nose = cab != 0. ? smoothstep(L - 3., L, xn) : 0.;
-    return box(vec2(p.x, p.y / (1. - .22 * nose)), vec2(L, W), cab != 0. && xn > 0. ? 1.1 : .3);
+    float xn = p.x * cab, nose = cab != 0. ? smoothstep(L - 2.2, L, xn) : 0.;
+    return box(vec2(p.x, p.y / (1. - .16 * nose)), vec2(L, W), cab != 0. && xn > 0. ? .9 : .15);
   }
   if (t < 2.5) return box(p, vec2(L, W), min(W * .5, .5));
   if (t < 3.5) return box(p, vec2(L, W * .38), W * .35); // moto
@@ -112,6 +116,8 @@ float shape(vec2 p, float L, float W, float t) { return min(machine(p, L, W, t),
 void main() {
   // tapat per un volum (edifici, arbre, pont): la profunditat de l'escena és més a prop
   if (uDepthOn > .5 && texture2D(tDepth, gl_FragCoord.xy / uRes).r < gl_FragCoord.z - 1e-6) discard;
+  // dins el túnel: més enllà del pla de la boca no es veu res (el tren hi entra, o en surt, de mica en mica)
+  if (dot(vClip.zw, vClip.zw) > .5 && dot(vW - vClip.xy, vClip.zw) > 0.) discard;
   float L = vBody.x * .5, W = vBody.y * .5, type = vBody.z, alpha = vBody.w;
   // sota la copa d'un arbre no es veu (ni el vehicle ni la seva ombra): de dalt estant, la capçada el tapa
   if (uTHRect.z > 0.) {
@@ -141,7 +147,13 @@ void main() {
     for (int k = 0; k < 16; k++) {
       if (k >= N) break;
       float f = float(k) * iN;
-      sd = min(sd, machine(vL - vSh * mix(m0, m1, f), L * .97, W * .94, type));
+      vec2 ps = vL - vSh * mix(m0, m1, f);
+      sd = min(sd, machine(ps, L * .97, W * .94, type));
+      // tren: l'ombra passa per sobre del passadís entre cotxes (una sola ombra per tota la composició)
+      if (type > 4.5) {
+        if (!(type > 5.75 && type < 6.5)) sd = min(sd, box(ps - vec2(L + .2, 0.), vec2(.5, W * .9), .05));
+        if (!(type > 6.5)) sd = min(sd, box(ps + vec2(L + .2, 0.), vec2(.5, W * .9), .05));
+      }
       if (type > 2.5 && type < 4.5) sd = min(sd, rider(vL - vSh * mix(r0, 1., f), L, W * .94, type));
     }
   }
@@ -172,27 +184,36 @@ void main() {
     c = mix(c, vec3(.12, .12, .14), rider);
     c = mix(c, mix(vCol, vec3(.95), .35), helmet);
   } else if (type > 4.5) {
-    // tren de l'FGC vist de dalt: sostre gris clar amb els equips de climatització, nervis transversals, laterals blancs;
-    // les cabines amb el parabrisa negre i la franja del color de la línia; pantògrafs a alguns cotxes
+    // Unitat de l'FGC (sèries 112, 113 i 115) vista de dalt: sostre gris perla d'alumini amb els equips en caixes més
+    // fosques (climatització a cada extrem del cotxe, el pantògraf al cotxe motor del mig), els costats blancs que
+    // treuen el cap per la vora, el passadís fosc entre cotxes i, a les cabines, el morro blanc de polièster amb el gran
+    // parabrisa negre que l'envolta i el filet verd de l'FGC.
     float cab = type > 6.5 ? -1. : type > 5.75 ? 1. : 0.;
-    float xc = x * cab;
-    vec3 roof = vec3(.80, .81, .80);
-    c = roof;
-    c = mix(c, vec3(.95, .95, .93), smoothstep(.78, .86, y));                              // laterals blancs
-    c *= 1. - .05 * step(.5, fract(vL.x * .9)) * step(y, .75);                               // nervis del sostre
-    float ac = step(abs(x - (cab != 0. ? -.35 * cab : 0.)), .14) * step(y, .55);           // climatització
-    c = mix(c, vec3(.5, .52, .54), ac);
-    c = mix(c, vec3(.32, .34, .36), ac * step(length(vec2(fract(vL.x * .7) - .5, vL.y * .7)), .28));
-    if (type > 5.25 && type < 5.75) {                                                       // pantògraf
-      float pa = step(abs(x - .35), .1) * step(y, .6);
-      c = mix(c, vec3(.18), pa * (step(abs(fract(vL.x * 2.) - .5), .12) + step(.45, y)));
+    float xc = x * cab, xl = vL.x;
+    c = vec3(.79, .80, .80);
+    c *= 1. - .035 * step(.5, fract(xl * 1.6)) * step(y, .7);                                 // nervis del sostre
+    c = mix(c, vec3(.95, .95, .94), smoothstep(.76, .84, y));                                 // costats blancs
+    // climatització: una caixa a cada quart del cotxe (a les cabines, només la de darrere)
+    for (int k = 0; k < 2; k++) {
+      float cx0 = (k == 0 ? -.55 : .55) * L;
+      if (cab != 0. && cx0 * cab > 0.) continue;
+      vec2 q = vec2(xl - cx0, vL.y);
+      float acb = step(abs(q.x), 1.6) * step(abs(q.y), W * .58);
+      c = mix(c, vec3(.6, .62, .63), acb);
+      c = mix(c, vec3(.36, .38, .4), acb * step(length(vec2(fract(q.x * .62 + .5) - .5, q.y * .62)), .27));
     }
-    c = mix(c, vec3(.12), step(.975, abs(x)) * step(abs(cab), .5));                         // passadís entre cotxes
+    if (type > 5.25 && type < 5.75) {                                                          // pantògraf
+      vec2 q = vec2(xl - .1 * L, vL.y);
+      float frame = step(abs(q.x), 1.3) * step(abs(q.y), W * .7);
+      float bars = step(abs(abs(q.x) - 1.1), .08) + step(abs(abs(q.y) - W * .55), .07) * step(abs(q.x), 1.2) + step(abs(q.x + q.y * .9), .09) * step(abs(q.y), W * .55);
+      c = mix(c, vec3(.5), frame * .35);
+      c = mix(c, vec3(.13), min(1., bars) * frame);
+    }
+    c = mix(c, vec3(.1), step(.985, abs(x)) * (1. - step(.5, abs(cab)) + step(xc, 0.)));  // manxa entre cotxes
     if (cab != 0.) {
-      c = mix(c, vec3(.06, .07, .08), step(.86, xc) * step(y, .9));                         // parabrisa
-      c = mix(c, vCol, step(.80, xc) * step(xc, .86));                                      // franja de línia
-      c = mix(c, vCol, step(.9, y) * step(.5, xc));
-      c = mix(c, vec3(.12), step(xc, -.975));
+      c = mix(c, vec3(.96, .96, .95), step(.84, xc));                                         // morro blanc
+      c = mix(c, vec3(.05, .06, .07), step(.885, xc) * step(xc, .975) * step(y, .93));         // parabrisa envoltant
+      c = mix(c, vCol, step(.80, xc) * step(xc, .84) * step(.78, y));                         // filet verd
     }
   } else {
     // bicicleta: quadre i rodes foscos, ciclista amb la samarreta de color i casc
@@ -276,9 +297,10 @@ export function createTraffic({ renderer, fetchBin }) {
   const aPos = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
   const aBody = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
   const aCol = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 3), 3).setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute('iPos', aPos); geo.setAttribute('iBody', aBody); geo.setAttribute('iCol', aCol);
+  const aClip = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('iPos', aPos); geo.setAttribute('iBody', aBody); geo.setAttribute('iCol', aCol); geo.setAttribute('iClip', aClip);
   geo.instanceCount = 0;
-  const ATTRS = [aPos, aBody, aCol];
+  const ATTRS = [aPos, aBody, aCol, aClip];
   const uniforms = {
     tDepth: { value: null }, uRes: { value: new THREE.Vector2(1, 1) }, uShadowW: { value: new THREE.Vector2() }, uPx: { value: 1 },
     uNight: { value: 0 }, uDepthOn: { value: 0 }, uShade: { value: 1 }, uSat: { value: 1 }, uTint: { value: new THREE.Vector3(1, 1, 1) }, uAlpha: { value: 1 },
@@ -909,7 +931,9 @@ export function createTraffic({ renderer, fetchBin }) {
     if (!D || (!n && !trains.count)) return;
     const P = aPos.array, B = aBody.array, C = aCol.array;
     // els trens primer (són a terra, i els cotxes dels ponts que els creuen hi passen per sobre)
-    let m = trains.fill(P, B, C, 0, MAX);
+    const Cl = aClip.array;
+    let m = trains.fill(P, B, C, 0, MAX, Cl);
+    const m0 = m;
     // primer els de sota (pas inferior), després els del nivell del carrer i, al damunt, els dels ponts
     for (let pass = 0; pass < 3; pass++) for (let i = 0; i < n; i++) {
       if (alpha[i] <= 0 || m >= MAX) continue;
@@ -924,7 +948,8 @@ export function createTraffic({ renderer, fetchBin }) {
       m++;
     }
     geo.instanceCount = m;
-    for (let k = 0; k < 3; k++) { const a = ATTRS[k]; a.clearUpdateRanges(); a.addUpdateRange(0, m * a.itemSize); a.needsUpdate = true; }
+    Cl.fill(0, m0 * 4, m * 4); // (els cotxes no es retallen)
+    for (let k = 0; k < 4; k++) { const a = ATTRS[k]; a.clearUpdateRanges(); a.addUpdateRange(0, m * a.itemSize); a.needsUpdate = true; }
     uniforms.tDepth.value = opts.depth;
     uniforms.uDepthOn.value = opts.depth ? 1 : 0;
     uniforms.uRes.value.copy(opts.res);

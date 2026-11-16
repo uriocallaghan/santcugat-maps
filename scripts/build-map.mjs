@@ -1599,14 +1599,9 @@ if (!STREETS) for (const k of carOrder)
     }
     return out;
   };
-  for (const q of PORTALS) {
-    if (!inMuni(q.P[0], q.P[1], 50)) continue;
-    const bands = [[0, 3, 0.5], [3, 6.4, 0.3]]; // només sota la llosa: més enllà el túnel és sota terra
-    for (const [s0, s1, md] of bands) {
-      const seg = cut(q.line, s0, s1);
-      if (seg.length > 1) pushLine(seg, q.hw * 2, q.car ? role('road', md) : role('rail', md), 0, false, 0.05);
-    }
-  }
+  // (dins el túnel no es dibuixa res: la boca és un mur travesser i més enllà hi ha el terreny de sobre. Abans s'hi
+  // pintaven 6,4 m de via o calçada fosca, sota una llosa que ja no hi és.)
+  void cut;
   console.log(`  ${PORTALS.length} boques de túnel`, process.env.STAGES ? PORTALS.filter((q) => inMuni(q.P[0], q.P[1])).map((q) => q.P.map(Math.round).join(",")).join(" ") : "");
 }
 

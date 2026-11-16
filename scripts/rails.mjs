@@ -7,8 +7,8 @@
 // Model:
 //  - només les vies de l'FGC de servei (línia Barcelona-Vallès: usage=main/branch, sense apartadors ni escapes);
 //  - les vies es tallen i s'uneixen als canvis d'agulles; una «via» és un tram entre dos canvis (o un extrem);
-//  - sentit de circulació: a la via doble, per l'esquerra (com tota la xarxa ferroviària d'aquí): cada via porta
-//    trens en el sentit que deixa l'altra via a la dreta; la via única, en tots dos sentits;
+//  - sentit de circulació: a la via doble, per la dreta (com fa l'FGC al Vallès): cada via porta els trens en el sentit
+//    que deixa l'altra via a l'esquerra; la via única, en tots dos sentits;
 //  - parades: on una andana toca la via (el centre de l'andana projectat), amb la seva llargada.
 import fs from 'node:fs/promises';
 import zlib from 'node:zlib';
@@ -75,7 +75,7 @@ export async function buildRails(input, OUT) {
     }
     chains.push({ pts, a, b, layer, s1, len: lenOf(pts) });
   }
-  // 3) sentit de circulació: per l'esquerra a la via doble
+  // 3) sentit de circulació: per la dreta a la via doble
   const G = 20, cell = new Map();
   chains.forEach((c, i) => { for (const p of c.pts) { const k = Math.floor(p[1] / G) * 4096 + Math.floor(p[0] / G); let a = cell.get(k); if (!a) cell.set(k, (a = [])); if (a[a.length - 1] !== i) a.push(i); } });
   let nDouble = 0;
@@ -102,8 +102,8 @@ export async function buildRails(input, OUT) {
       }
       if (side) { vote += side * d; n += d; }
     }
-    // l'altra via a la dreta del sentit de la geometria: es circula en aquest sentit (+1); a l'esquerra, al revés
-    c.dir = n > c.len * 0.4 ? (vote > 0 ? 1 : -1) : 0;
+    // l'altra via a l'esquerra del sentit de la geometria: es circula en aquest sentit (+1); a la dreta, al revés
+    c.dir = n > c.len * 0.4 ? (vote > 0 ? -1 : 1) : 0;
     if (c.dir) nDouble++;
   });
   // 4) connexions a cada node: de quina via es pot passar a quina (angle de menys de 35°, sentit permès)
@@ -126,7 +126,9 @@ export async function buildRails(input, OUT) {
       // un tren que arriba a aquest extrem: surt de la via i continua per una altra
       const din = dirAt(c, end); const go = [-din[0], -din[1]]; // direcció de marxa en arribar
       for (const [j, e2] of list) {
-        if (j === i && e2 === end) continue;
+        // (ni cap a ella mateixa ni cap a les engrunes de menys de 3 m que deixen les dades als canvis d'agulles: un tren
+        // hi quedava fent voltes)
+        if (j === i || chains[j].len < 3) continue;
         const o = chains[j], dout = dirAt(o, e2);
         if (go[0] * dout[0] + go[1] * dout[1] < Math.cos((35 * Math.PI) / 180)) continue;
         // sentit permès a la via d'entrada: entrar per l'extrem 0 vol dir anar cap a +, per l'1 cap a −
