@@ -117,12 +117,13 @@ export async function exportLaneInput(c) {
   // stops i cediu el pas situats al vèrtex de la cruïlla mateix
   for (const [k, [kind]] of ctrlAt) if (kind !== 'signals' && (carVert.get(k) || []).length > 1) nodeCtrl.push([k, kind]);
   console.log(`  trànsit: ${segs.length} trams de via, ${segs.filter((s) => s.bike).length} de carril bici (${nOut} vies privades o prohibides fora)`);
-  await fs.writeFile(RAW + 'lanes_in.json', JSON.stringify({ SIZE, segs, nodeCtrl, sigPts }));
+  const tunnels = tunnelsFromOSM(elements, P);
+  await fs.writeFile(RAW + 'lanes_in.json', JSON.stringify({ SIZE, segs, nodeCtrl, sigPts, tunnels }));
   // l'asfalt que es dibuixa (calçades reals de la base municipal, o les d'OSM), unit en un sol contorn: els carrils
   // s'hi encaixen perquè cap cotxe no circuli per sobre de la vorera, del carril bici o de l'aparcament
   const rings = unionAsphalt(asphalt || []);
   await fs.writeFile(RAW + 'lanes_asph.bin', packRings(rings));
-  await buildLanes(segs, OUT, nodeCtrl, sigPts, rings);
+  await buildLanes(segs, OUT, nodeCtrl, sigPts, rings, tunnels);
 }
 function unionAsphalt(polys) {
   const t0 = Date.now(), S = 100;
@@ -257,6 +258,49 @@ export function asphaltIndex(rings) {
   return { depth, depthFar, ray, n: e };
 }
 
+// ---------- 1b) túnels llargs ----------
+// Els túnels llargs no es dibuixen ni són al graf (build-map.mjs només en fa servir els curts): la via s'acabava a la
+// boca i els cotxes s'hi esvaïen. Aquí, de cada túnel de cotxes (trams en túnel units pels nodes, de 26 m o més), les
+// boques (extrem que toca una via a cel obert) amb la direcció cap a dins. buildLanes hi uneix els carrils amb un tram
+// invisible, com els trens.
+const CAR_HW = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'unclassified', 'residential', 'living_street', 'service', 'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link'];
+export function tunnelsFromOSM(elements, P) {
+  const isTun = (t) => t.tunnel && t.tunnel !== 'no' && t.tunnel !== 'building_passage';
+  const seenW = new Set();
+  const ways = elements.filter((e) => e.type === 'way' && !seenW.has(e.id) && seenW.add(e.id) && e.tags && CAR_HW.includes(e.tags.highway) && e.geometry?.length > 1 && e.nodes?.length === e.geometry.length && e.geometry.every(Boolean));
+  const tun = ways.filter((w) => isTun(w.tags));
+  const par = new Map();
+  const find = (k) => { while (par.get(k) !== k) { par.set(k, par.get(par.get(k))); k = par.get(k); } return k; };
+  for (const w of tun) { const ks = ['w' + w.id, 'n' + w.nodes[0], 'n' + w.nodes[w.nodes.length - 1]]; for (const k of ks) if (!par.has(k)) par.set(k, k); for (const k of ks.slice(1)) par.set(find(k), find(ks[0])); }
+  const pts = new Map(), len = new Map();
+  for (const w of tun) {
+    const L = w.geometry.map((g) => P(g)); pts.set(w.id, L);
+    let l = 0; for (let i = 1; i < L.length; i++) l += Math.hypot(L[i][0] - L[i - 1][0], L[i][1] - L[i - 1][1]);
+    const r = find('w' + w.id); len.set(r, (len.get(r) || 0) + l);
+  }
+  // nodes de les vies a cel obert (i dels túnels curts, que es dibuixen com a carrer)
+  const open = new Set();
+  for (const w of ways) { if (isTun(w.tags) && len.get(find('w' + w.id)) >= 26) continue; for (const n of w.nodes) open.add(n); }
+  const comps = new Map();
+  for (const w of tun) {
+    const r = find('w' + w.id);
+    if (len.get(r) < 26) continue;
+    const L = pts.get(w.id);
+    for (const atStart of [true, false]) {
+      const nid = atStart ? w.nodes[0] : w.nodes[w.nodes.length - 1];
+      if (!open.has(nid)) continue;
+      const Q = atStart ? L : L.slice().reverse(), P0 = Q[0];
+      let acc = 0, q = Q[1];
+      for (let i = 1; i < Q.length; i++) { acc += Math.hypot(Q[i][0] - Q[i - 1][0], Q[i][1] - Q[i - 1][1]); q = Q[i]; if (acc >= 8) break; }
+      const dx = q[0] - P0[0], dz = q[1] - P0[1], dl = Math.hypot(dx, dz);
+      if (dl < 0.5) continue;
+      if (!comps.has(r)) comps.set(r, { len: Math.round(len.get(r)), portals: [] });
+      comps.get(r).portals.push({ x: Math.round(P0[0] * 100) / 100, z: Math.round(P0[1] * 100) / 100, d: [dx / dl, dz / dl], hw: w.tags.highway });
+    }
+  }
+  return [...comps.values()].filter((c) => c.portals.length >= 2);
+}
+
 // ---------- 2) graf de carrils ----------
 function offsetLine(L, o) {
   if (!o) return L.map((p) => p.slice());
@@ -336,7 +380,7 @@ function movesOf(v) {
   return m;
 }
 
-export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = null) {
+export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = null, tunnels = []) {
   const ASP = rings && rings.length ? asphaltIndex(rings) : null;
   // carrils de tram: [{ pts, seg, dir, j, n, a(node inici), b(node final) }]
   const nodeSegs = new Map(); // node → [{ seg, hw, w }]
@@ -510,7 +554,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
     let s = 0, last = 0;
     for (let i = 0; i < L.length; i++) {
       if (i) s += Math.hypot(L[i][0] - L[i - 1][0], L[i][1] - L[i - 1][1]);
-      if (s > 60) break;
+      if (s > 150) break;
       let m = Infinity;
       for (const o of others) for (let j = 0; j + 1 < o.L.length; j++) { const d = ptSeg(L[i], o.L[j], o.L[j + 1]); if (d < m) m = d; }
       if (m < 2.6) last = s + 1;
@@ -545,12 +589,12 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
     if (!outAt.has(l.a)) outAt.set(l.a, []); outAt.get(l.a).push(l);
   });
   let conns = []; // { from, to, L, node }
-  let nNoTurn = 0, nTight = 0;
+  let nNoTurn = 0, nTight = 0, nForced = 0;
   let direct = []; // [from, to] sense connector (continuació exacta)
   let nodeId = 0;
   const nodeOf = new Map();
   const buildConns = () => {
-    conns = []; direct = []; nNoTurn = 0; nTight = 0;
+    conns = []; direct = []; nNoTurn = 0; nTight = 0; nForced = 0;
     const directCand = [];
     for (const [k, ins] of inAt) {
       const outs = outAt.get(k) || [];
@@ -587,6 +631,58 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
           if (i === n - 1) m.add('r');
           return m;
         });
+        // Cada carril d'arribada amb alguna sortida possible n'ha de tenir com a mínim una: abans, el carril del mig d'una
+        // via de tres que arriba a una T (només «recte», i no hi ha recte), o un turn:lanes que no quadra amb les sortides,
+        // o un gir descartat per la vorera, deixava el carril sense sortida i els cotxes s'hi esvaïen a mig carrer.
+        // (els cotxes només compten les sortides de cotxe: un carril bici no és una continuació per a ells)
+        const got = new Array(n).fill(0);
+        const emit = (c, i, o, force) => {
+          const m = c.outL.length;
+          const A = inL[i], B = c.outL[Math.min(o, m - 1)];
+          const p0 = A.L[A.L.length - 1], p3 = B.L[0], d = Math.hypot(p3[0] - p0[0], p3[1] - p0[1]);
+          if (d < 0.35 && nWays === 1) { directCand.push([A, B, k, c.mv]); if (!B.seg.bike || A.seg.bike) got[i]++; return; }
+          // obertura de la corba (les dues nanses, que poden ser diferents): la que manté la carrosseria sencera dins
+          // l'asfalt, mirant el centre i els dos costats del vehicle (abans només el centre: als girs tancats el cotxe
+          // passava amb mitja carrosseria per sobre de la vorera)
+          const curve = (f, g = f) => bez(p0, [p0[0] + A.d1[0] * Math.max(0.5, d * f), p0[1] + A.d1[1] * Math.max(0.5, d * f)], [p3[0] - B.d0[0] * Math.max(0.5, d * g), p3[1] - B.d0[1] * Math.max(0.5, d * g)], p3, 12);
+          let kf = 0.4, kf2 = 0.4;
+          if (ASP && d > 2 && !A.seg.bike && !B.seg.bike && !A.seg.layer && !B.seg.layer) {
+            const W = 0.95;
+            const score = (f, g) => {
+              const P = curve(f, g); let m = 9, mc = 9;
+              for (let q = 1; q < P.length - 1; q++) {
+                const tx = P[q + 1][0] - P[q - 1][0], tz = P[q + 1][1] - P[q - 1][1], tl = Math.hypot(tx, tz) || 1, nx = -tz / tl, nz = tx / tl;
+                const c = ASP.depthFar(P[q][0], P[q][1], 4);
+                mc = Math.min(mc, c);
+                m = Math.min(m, c, ASP.depthFar(P[q][0] + nx * W, P[q][1] + nz * W, 4), ASP.depthFar(P[q][0] - nx * W, P[q][1] - nz * W, 4));
+              }
+              return [m, mc];
+            };
+            let [bs, bc] = score(0.4, 0.4);
+            const F = [0.22, 0.3, 0.4, 0.5, 0.6, 0.75, 0.9];
+            if (bs < 0.15) for (const f of F) for (const g of F) {
+              if (f === 0.4 && g === 0.4) continue;
+              const [sc, cc] = score(f, g);
+              // (a igualtat, la més rodona: nanses semblants i a prop de 0,4)
+              if (sc > bs + 0.04) { bs = sc; bc = cc; kf = f; kf2 = g; }
+              if (bs >= 0.15) break;
+            }
+            // el gir passa amb el centre del cotxe per sobre d'una vorera o d'una illa (a la realitat no s'hi pot girar):
+            // no hi ha connexió (llevat que sigui l'única sortida del carril: llavors la menys dolenta)
+            if (bc < -0.6 && !force) { nNoTurn++; return; }
+            if (bs < -0.25) nTight++;
+          }
+          const L = curve(kf, kf2);
+          if (!nodeOf.has(k)) nodeOf.set(k, nodeId++);
+          conns.push({ from: A, to: B, L, node: nodeOf.get(k), mv: c.mv, kf, kf2 });
+          if (!B.seg.bike || A.seg.bike) got[i]++;
+          if (force) nForced++;
+        };
+        const outIdx = (c, i) => {
+          const m = c.outL.length;
+          if (c.outL[0].seg.rb && !ref.seg.rb) return m - 1;
+          return c.mv === 's' ? (n === 1 ? (m === 1 ? 0 : m - 1) : Math.round((i * (m - 1)) / Math.max(1, n - 1))) : c.mv === 'r' ? m - 1 : 0;
+        };
         for (const c of use) {
           const m = c.outL.length;
           // carrils d'arribada que poden fer aquest moviment (si cap, el més proper al costat del gir)
@@ -598,45 +694,19 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
           else idx.forEach((i, q) => pairs.push([i, Math.min(m - 1, q)]));
           // a l'anell de la rotonda: s'hi entra pel carril exterior (dreta) i se'n surt des de qualsevol carril
           if (c.outL[0].seg.rb && !ref.seg.rb) { pairs.length = 0; idx.forEach((i) => pairs.push([i, m - 1])); }
-          for (const [i, o] of pairs) {
-            const A = inL[i], B = c.outL[Math.min(o, m - 1)];
-            const p0 = A.L[A.L.length - 1], p3 = B.L[0], d = Math.hypot(p3[0] - p0[0], p3[1] - p0[1]);
-            if (d < 0.35 && nWays === 1) { directCand.push([A, B, k, c.mv]); continue; }
-            // obertura de la corba (les dues nanses, que poden ser diferents): la que manté la carrosseria sencera dins
-            // l'asfalt, mirant el centre i els dos costats del vehicle (abans només el centre: als girs tancats el cotxe
-            // passava amb mitja carrosseria per sobre de la vorera)
-            const curve = (f, g = f) => bez(p0, [p0[0] + A.d1[0] * Math.max(0.5, d * f), p0[1] + A.d1[1] * Math.max(0.5, d * f)], [p3[0] - B.d0[0] * Math.max(0.5, d * g), p3[1] - B.d0[1] * Math.max(0.5, d * g)], p3, 12);
-            let kf = 0.4, kf2 = 0.4;
-            if (ASP && d > 2 && !A.seg.bike && !B.seg.bike && !A.seg.layer && !B.seg.layer) {
-              const W = 0.95;
-              const score = (f, g) => {
-                const P = curve(f, g); let m = 9, mc = 9;
-                for (let q = 1; q < P.length - 1; q++) {
-                  const tx = P[q + 1][0] - P[q - 1][0], tz = P[q + 1][1] - P[q - 1][1], tl = Math.hypot(tx, tz) || 1, nx = -tz / tl, nz = tx / tl;
-                  const c = ASP.depthFar(P[q][0], P[q][1], 4);
-                  mc = Math.min(mc, c);
-                  m = Math.min(m, c, ASP.depthFar(P[q][0] + nx * W, P[q][1] + nz * W, 4), ASP.depthFar(P[q][0] - nx * W, P[q][1] - nz * W, 4));
-                }
-                return [m, mc];
-              };
-              let [bs, bc] = score(0.4, 0.4);
-              const F = [0.22, 0.3, 0.4, 0.5, 0.6, 0.75, 0.9];
-              if (bs < 0.15) for (const f of F) for (const g of F) {
-                if (f === 0.4 && g === 0.4) continue;
-                const [sc, cc] = score(f, g);
-                // (a igualtat, la més rodona: nanses semblants i a prop de 0,4)
-                if (sc > bs + 0.04) { bs = sc; bc = cc; kf = f; kf2 = g; }
-                if (bs >= 0.15) break;
-              }
-              // el gir passa amb el centre del cotxe per sobre d'una vorera o d'una illa (a la realitat no s'hi pot girar):
-              // no hi ha connexió
-              if (bc < -0.6) { nNoTurn++; continue; }
-              if (bs < -0.25) nTight++;
-            }
-            const L = curve(kf, kf2);
-            if (!nodeOf.has(k)) nodeOf.set(k, nodeId++);
-            conns.push({ from: A, to: B, L, node: nodeOf.get(k), mv: c.mv, kf, kf2 });
-          }
+          for (const [i, o] of pairs) emit(c, i, o, false);
+        }
+        // carrils sense cap sortida: la sortida més natural per a la seva posició (els de l'esquerra, cap a l'esquerra o
+        // recte; els de la dreta, cap a la dreta o recte), sense descartar-la per la vorera
+        for (let i = 0; i < n; i++) {
+          if (got[i]) continue;
+          const opts = use.filter((c) => ref.seg.bike || !c.outL[0].seg.bike);
+          if (!opts.length) continue;
+          const side = n === 1 ? 0 : (i / (n - 1)) * 2 - 1; // −1 esquerra … +1 dreta
+          let best = null, bv = Infinity;
+          for (const c of opts) { const v = Math.abs(c.ang - side * 0.9) + (moves[i].has(c.mv) ? 0 : 0.3); if (v < bv) { bv = v; best = c; } }
+          emit(best, i, outIdx(best, i), false);
+          if (!got[i]) emit(best, i, outIdx(best, i), true);
         }
       }
     }
@@ -803,6 +873,42 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
       sigs.push({ two });
     }
   }
+  // ---------- túnels llargs: tram invisible d'una boca a l'altra ----------
+  // A cada boca, els carrils que hi arriben sense cap sortida s'uneixen amb els que surten per una altra boca del mateix
+  // túnel (sentit de la marxa cap a dins i cap a fora). El tram és recte i invisible (capa −16): el cotxe s'hi perd
+  // retallat per la boca i en surt per l'altra.
+  let nTunL = 0;
+  {
+    const outN = new Map(); for (const c of conns) outN.set(c.from, (outN.get(c.from) || 0) + 1); for (const [A] of direct) outN.set(A, (outN.get(A) || 0) + 1);
+    const inN = new Map(); for (const c of conns) inN.set(c.to, (inN.get(c.to) || 0) + 1); for (const [, B] of direct) inN.set(B, (inN.get(B) || 0) + 1);
+    const car = lanes.filter((l) => !l.seg.bike);
+    const grp = (ls) => { const m = new Map(); for (const l of ls) { const q = l.seg.w + '/' + l.seg.a + '/' + l.dir; if (!m.has(q)) m.set(q, []); m.get(q).push(l); } for (const g of m.values()) g.sort((p, q) => p.j - q.j); return [...m.values()]; };
+    const R = 14;
+    for (const T of tunnels) {
+      const ins = T.portals.map((p) => grp(car.filter((l) => { const e = l.L[l.L.length - 1]; return !outN.get(l) && Math.hypot(e[0] - p.x, e[1] - p.z) < R && l.d1[0] * p.d[0] + l.d1[1] * p.d[1] > 0.5; })));
+      const outs = T.portals.map((p) => grp(car.filter((l) => { const e = l.L[0]; return !inN.get(l) && Math.hypot(e[0] - p.x, e[1] - p.z) < R && -(l.d0[0] * p.d[0] + l.d0[1] * p.d[1]) > 0.5; })));
+      T.portals.forEach((p, a) => T.portals.forEach((q, b) => {
+        if (a === b || Math.hypot(p.x - q.x, p.z - q.z) < 5) return;
+        for (const gi of ins[a]) for (const go of outs[b]) {
+          const n = gi.length, m = go.length;
+          for (let i = 0; i < n; i++) {
+            const A = gi[i], B = go[n === 1 ? (m - 1) >> 1 : Math.round((i * (m - 1)) / (n - 1))];
+            const p0 = A.L[A.L.length - 1], p3 = B.L[0], d = Math.hypot(p3[0] - p0[0], p3[1] - p0[1]);
+            if (d < 3) continue;
+            const k = Math.max(1, Math.ceil(d / 50)), L = [];
+            for (let u = 0; u <= k; u++) L.push([p0[0] + ((p3[0] - p0[0]) * u) / k, p0[1] + ((p3[1] - p0[1]) * u) / k]);
+            const H = { L, seg: { ...A.seg, layer: -16, rb: 0, bike: 0 }, dir: A.dir, j: A.j, n: A.n, a: '', b: '', tl: '', ctl: 0, sig: -1, grp: 0, len: d, id: lanes.length };
+            H.d0 = dirAt(L, false); H.d1 = H.d0;
+            lanes.push(H);
+            direct.push([A, H], [H, B]);
+            outN.set(A, 1);
+            nTunL++;
+          }
+        }
+      }));
+    }
+  }
+  console.log(`  trànsit: ${nTunL} carrils de túnel invisibles (de ${tunnels.length} túnels)`);
   // ---------- sortida binària ----------
   // Columnes, cadascuna alineada a 4 bytes:
   //  capçalera Int32 ×8: magic, versió, nLanes, nDelta, nConf, nSig, nSucc, 0
@@ -866,7 +972,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
   // (el visor llegeix la versió comprimida: si no es refà aquí, en refer només el graf quedava la vella)
   await fs.writeFile(OUT + 'lanes.bin.gz', gz);
   const nCtl = [0, 0, 0, 0]; lanes.forEach((l) => { if ((outAt.get(l.b) || []).length) nCtl[l.ctl]++; });
-  console.log(`  trànsit: ${nNoTurn} girs impossibles (per sobre de vorera) descartats, ${nTight} de justos (la carrosseria frega la vorera)`);
+  console.log(`  trànsit: ${nNoTurn} girs impossibles (per sobre de vorera) descartats, ${nTight} de justos (la carrosseria frega la vorera), ${nForced} de forçats (l'única sortida del carril)`);
   console.log(`  trànsit: ${lanes.length} carrils, ${conns.length} connectors, ${direct.length} unions directes, ${sigs.length} cruïlles amb semàfor`);
   console.log(`  trànsit: controls — cap ${nCtl[0]}, cediu ${nCtl[1]}, stop ${nCtl[2]}, semàfor ${nCtl[3]}`);
   console.log(`  trànsit: lanes.bin ${(out.length / 1e6).toFixed(2)} MB (${(gz.length / 1e3).toFixed(0)} KB gzip), ${D.length / 2 + lanes.length} punts`);
@@ -876,7 +982,18 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { RAW, OUT } = await import('./config.mjs');
   if (!existsSync(RAW + 'lanes_in.json')) { console.error('Cal executar abans: LANES_ONLY=1 node scripts/build-map.mjs'); process.exit(1); }
-  const { segs, nodeCtrl, sigPts } = JSON.parse(await fs.readFile(RAW + 'lanes_in.json', 'utf8'));
+  const { segs, nodeCtrl, sigPts, tunnels: tun0 } = JSON.parse(await fs.readFile(RAW + 'lanes_in.json', 'utf8'));
+  // (un lanes_in.json d'abans dels túnels: es treuen d'OSM aquí mateix)
+  let tunnels = tun0;
+  if (!tunnels) {
+    const { BBOX } = await import('./config.mjs');
+    const proj4 = (await import('proj4')).default;
+    proj4.defs('EPSG:25831', '+proj=utm +zone=31 +ellps=GRS80 +units=m +no_defs');
+    const toUTM = proj4('EPSG:4326', 'EPSG:25831').forward;
+    const P = (pt) => { const [e, n] = toUTM([pt.lon, pt.lat]); return [e - BBOX.minE, BBOX.maxN - n]; };
+    const load = async (n) => (existsSync(RAW + n) ? JSON.parse(await fs.readFile(RAW + n, 'utf8')).elements : []);
+    tunnels = tunnelsFromOSM([...(await load('osm_full.json')), ...(await load('osm.json'))], P);
+  }
   const rings = existsSync(RAW + 'lanes_asph.bin') ? closeSeams(unpackRings(await fs.readFile(RAW + 'lanes_asph.bin'))) : null;
-  await buildLanes(segs, OUT, nodeCtrl, sigPts, rings);
+  await buildLanes(segs, OUT, nodeCtrl, sigPts, rings, tunnels);
 }
