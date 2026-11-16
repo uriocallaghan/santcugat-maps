@@ -26,10 +26,9 @@ const BUDGET = isMobile ? 1.6e6 : 6.5e6;
 let resScale = 1, moving = false;
 const MIN_SCALE = isMobile ? 0.5 : 0.7;
 const fullDpr = () => THREE.MathUtils.clamp(Math.sqrt(BUDGET / (VW() * VH())), 1, Math.min(devicePixelRatio, 2));
-// Mode fluid (tecla M, es recorda): mentre el mapa es mou es dibuixa a 1,5× en lloc de 2× (un 44 % menys de píxels) i,
-// en aturar-se, es torna de seguida a la resolució completa (amb l'antiparpelleig). Desactivat, sempre a resolució completa.
-let motionScale = 1;
-const pickDpr = () => fullDpr() * resScale * motionScale;
+// Sempre la mateixa resolució, quiet o en moviment (abans hi havia un «mode fluid» que la baixava en moure el mapa:
+// la imatge perdia qualitat a cada gest i en començar i acabar es tornaven a crear totes les textures de render)
+const pickDpr = () => fullDpr() * resScale;
 let dpr = pickDpr();
 renderer.setPixelRatio(dpr);
 renderer.setSize(VW(), VH());
@@ -940,7 +939,9 @@ function panBlit(rt, target) {
 // punt, s'intercanvien. Els volums i la passada final són exactes a cada fotograma, i en parar es torna a dibuixar tot.
 // ?nozc la desactiva per comparar.
 OPT.grow = !new URLSearchParams(location.search).has('nogrow');
-OPT.zc = !new URLSearchParams(location.search).has('nozc');
+// Memòria cau del zoom: fent zoom ensenyava una còpia remostrejada (imatge aproximada, menys nítida) i en parar es tornava
+// a dibuixar exacta: un canvi de qualitat a cada gest. Ara sempre es dibuixa exacta (?zc la torna a activar, per proves).
+OPT.zc = new URLSearchParams(location.search).has('zc');
 const ZC_MARGIN = 1.16, ZC_FRAMES = 6, ZC_RANGE = 0.32, ZC_AHEAD = 0.15;
 const zcMake = () => ({ rt: null, irt: null, W: 0, H: 0, x0: 0, z0: 0, mx: 0, mz: 0, h: 0, gen: -1, row: -1, info: false, done: false });
 const zc = { a: zcMake(), b: zcMake(), dir: 0, lastH: 0, stats: {} };
@@ -1095,9 +1096,10 @@ const camZ = new THREE.Vector3();
 const TAA = !new URLSearchParams(location.search).has('notaa');
 const usesClouds = (st) => st.clouds > 0 || (typeof st.mode === 'string' && post.MODES[st.mode].glsl.includes('cloudCover'));
 // ?nocache: sense la memòria cau del pla (per comparar)
-OPT.pan = !new URLSearchParams(location.search).has('nocache');
+// Memòria cau del pla en desplaçar: a l'ordinador, omplir-ne les franges i tornar-la a crear feia més batzegades del que
+// estalviava (la GPU dibuixa la vista sencera a 60 fps); al mòbil sí que compensa (?cache / ?nocache per forçar-ho)
+OPT.pan = new URLSearchParams(location.search).has('cache') || (isMobile && !new URLSearchParams(location.search).has('nocache'));
 OPT.mips = true;
-OPT.fluid = (() => { const q = new URLSearchParams(location.search).get('fluid'); if (q !== null) return q !== '0'; try { return localStorage.getItem('fluid') !== '0'; } catch { return true; } })();
 OPT.lamplist = !new URLSearchParams(location.search).has('nolamplist');
 // (proves) torna la passada d'informació a l'ordre antic: capes una sobre l'altra, sense profunditat
 function infoOrder(fast) {
@@ -1112,15 +1114,18 @@ function infoOrder(fast) {
 }
 let lastSceneKey = '';
 let simT = performance.now(); // rellotge de les animacions (núvols, aigua): s'atura mentre es toca el mapa
+// (diagnosi: window.__fcost = [] recull el temps de CPU de cada fotograma)
 function frame(now = performance.now()) {
+  if (!window.__fcost) return frameInner(now);
+  const a = performance.now();
+  frameInner(now);
+  window.__fcost.push(performance.now() - a);
+}
+function frameInner(now) {
   const dt = Math.min(250, now - (lastNow || now));
   lastNow = now;
   stepZoom(now);
   const busy = pointers.size > 0 || zoomAnim.on || now - lastInput < 220;
-  {
-    const ms = OPT.fluid && busy ? Math.min(1, 1.5 / fullDpr()) : 1;
-    if (ms !== motionScale) { motionScale = ms; setRes(); }
-  }
   if (!busy && !cachesFreed && now - lastInput > 15000) { freeCaches(); cachesFreed = true; }
   moving = busy;
   clampView(goal);
@@ -1148,7 +1153,9 @@ function frame(now = performance.now()) {
   // trànsit: mentre res més no canvia, els cotxes es mouen a 30 fps sobre la darrera imatge acabada (sense refer l'escena)
   const carsOn = !quiet && document.hasFocus() && carsShown;
   // a cada fotograma de la pantalla (el moviment és llis): còpia de la imatge acabada + una crida instanciada
-  const carsIdle = () => { if (carsOn && !busy && settle === 0 && post.hasFinal && now - lastCars >= 4) carsFrame(now); };
+  // (també amb el dit o el ratolí a sobre sense moure'l: l'antiparpelleig sempre deixa una imatge acabada de la vista
+  // actual, així que mai no s'aturen)
+  const carsIdle = () => { if (carsOn && post.hasFinal && now - lastCars >= 4) carsFrame(now); };
   if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
@@ -1237,7 +1244,7 @@ function frame(now = performance.now()) {
     }
   }
   camZ.set(camera.near, camera.far, view.h);
-  post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA && !moving); // en moviment, sense antiparpelleig: la imatge respon a l'instant
+  post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA); // antiparpelleig sempre (amb reprojecció): la imatge és la mateixa quieta o en moviment
   if (carsVisible() && traffic.ready) carsFrame(now, false, true); // (també mentre es mou el mapa: els cotxes no s'aturen)
 }
 // ---------- trànsit ----------
@@ -1536,11 +1543,6 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'x' || e.key === 'X') mark(current, 'out');
   else if (e.key === 'Escape') document.body.classList.remove('list-open');
   else if (e.key === 'c' || e.key === 'C') { setCars(!carsWanted); toast(carsWanted ? 'Cotxes: activats (C per amagar-los)' : 'Cotxes: amagats (C per mostrar-los)'); }
-  else if (e.key === 'm' || e.key === 'M') {
-    OPT.fluid = !OPT.fluid;
-    try { localStorage.setItem('fluid', OPT.fluid ? '1' : '0'); } catch {}
-    toast(OPT.fluid ? 'Moviment fluid: en moure el mapa, 1,5× (M per desactivar)' : 'Resolució completa sempre (M per activar el moviment fluid)');
-  }
 });
 {
   let id = location.hash.slice(1);

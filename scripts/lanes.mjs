@@ -19,12 +19,12 @@ import { fileURLToPath } from 'node:url';
 import ClipperLib from 'clipper-lib';
 
 const CLS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'unclassified', 'residential', 'living_street', 'service',
-  'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link'];
+  'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link', 'cycleway'];
 // pes de ruta (quants cotxes hi van) i velocitat per defecte (km/h)
 const WT = { motorway: 7, trunk: 6, primary: 5, secondary: 4, tertiary: 3, unclassified: 1.4, residential: 1.1, living_street: 0.35, service: 0.12,
-  motorway_link: 2.5, trunk_link: 2.5, primary_link: 2.5, secondary_link: 2, tertiary_link: 1.8 };
+  motorway_link: 2.5, trunk_link: 2.5, primary_link: 2.5, secondary_link: 2, tertiary_link: 1.8, cycleway: 1 };
 const SPD = { motorway: 120, trunk: 100, primary: 50, secondary: 50, tertiary: 40, unclassified: 40, residential: 30, living_street: 20, service: 15,
-  motorway_link: 60, trunk_link: 60, primary_link: 40, secondary_link: 40, tertiary_link: 30 };
+  motorway_link: 60, trunk_link: 60, primary_link: 40, secondary_link: 40, tertiary_link: 30, cycleway: 20 };
 
 const r2 = (v) => Math.round(v * 100) / 100;
 
@@ -48,9 +48,31 @@ export async function exportLaneInput(c) {
   const nodeCtrl = [];
   const segs = [];
   let nOut = 0;
-  for (const w of roads) {
-    if (!isCar(w)) continue;
+  // carrils bici (vies ciclistes i camins per a bicicletes): una xarxa només per a bicicletes, que creua els carrers
+  const isBike = (w) => w.tags.highway === 'cycleway' || (['path', 'footway', 'track'].includes(w.tags.highway) && w.tags.bicycle === 'designated');
+  const net = roads.filter((w) => isCar(w) || isBike(w));
+  // vèrtexs compartits per dues vies de la xarxa (cotxes o bicis): hi ha cruïlla
+  const netVert = new Map();
+  for (const w of net) for (const g of geo(w)) for (const p of g.S) { const k = key(p); let a = netVert.get(k); if (!a) netVert.set(k, (a = new Set())); a.add(w.id); }
+  for (const w of net) {
     const t = w.tags;
+    if (isBike(w)) {
+      const ow = t.oneway === 'yes' || t.oneway === '1' ? 1 : t.oneway === '-1' ? -1 : 0;
+      const wd = Math.min(4, Math.max(1.6, parseFloat(t.width) || (ow ? 1.6 : 2.4)));
+      const base = { w: w.id, cls: 14, rank: -1, spd: 20, wt: 1, rb: 0, hw: r2(wd / 2), lo: r2(-wd / 2), hi: r2(wd / 2), L: ow ? 1 : 2, F: 1, B: ow ? 0 : 1, ow, layer: (t.bridge && t.bridge !== 'no') ? Math.max(1, +t.layer || 1) : +t.layer || 0, tl: '', tlb: '', bike: 1 };
+      for (const g of geo(w)) {
+        if (g.len < 0.5) continue;
+        const cuts = [0];
+        for (let i = 1; i < g.S.length - 1; i++) if ((netVert.get(key(g.S[i])) || new Set()).size > 1) cuts.push(i);
+        cuts.push(g.S.length - 1);
+        for (let k = 0; k + 1 < cuts.length; k++) {
+          const i0 = cuts[k], i1 = cuts[k + 1], s0 = g.cum[i0], s1 = g.cum[i1];
+          if (s1 - s0 < 0.3) continue;
+          segs.push({ ...base, a: key(g.S[i0]), b: key(g.S[i1]), len: r2(s1 - s0), pts: subLine(g, s0, s1).map((p) => [r2(p[0]), r2(p[1])]), ctrl: [] });
+        }
+      }
+      continue;
+    }
     if (t.area === 'yes' || t.service === 'emergency_access') { nOut++; continue; }
     const mv = t.motor_vehicle ?? t.motorcar ?? t.vehicle;
     if (deny(mv) || (deny(t.access) && !allow(mv))) { nOut++; continue; }
@@ -72,8 +94,8 @@ export async function exportLaneInput(c) {
       // talls a cada vèrtex compartit amb una altra via de cotxe (o amb ella mateixa) i als extrems
       const cuts = [0];
       for (let i = 1; i < g.S.length - 1; i++) {
-        const ws = carVert.get(key(g.S[i]));
-        if (ws && ws.length > 1) cuts.push(i);
+        const ws = netVert.get(key(g.S[i]));
+        if (ws && ws.size > 1) cuts.push(i); // (també on hi creua un carril bici)
       }
       cuts.push(g.S.length - 1);
       for (let k = 0; k + 1 < cuts.length; k++) {
@@ -94,7 +116,7 @@ export async function exportLaneInput(c) {
   }
   // stops i cediu el pas situats al vèrtex de la cruïlla mateix
   for (const [k, [kind]] of ctrlAt) if (kind !== 'signals' && (carVert.get(k) || []).length > 1) nodeCtrl.push([k, kind]);
-  console.log(`  trànsit: ${segs.length} trams de via (${nOut} vies privades o prohibides fora)`);
+  console.log(`  trànsit: ${segs.length} trams de via, ${segs.filter((s) => s.bike).length} de carril bici (${nOut} vies privades o prohibides fora)`);
   await fs.writeFile(RAW + 'lanes_in.json', JSON.stringify({ SIZE, segs, nodeCtrl, sigPts }));
   // l'asfalt que es dibuixa (calçades reals de la base municipal, o les d'OSM), unit en un sol contorn: els carrils
   // s'hi encaixen perquè cap cotxe no circuli per sobre de la vorera, del carril bici o de l'aparcament
@@ -310,7 +332,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
     // franja de circulació a cada punt, encaixada a l'asfalt de veritat
     const lo = C.map(() => s.lo), hi = C.map(() => s.hi);
     const wMin = Math.min(s.L * 2.3, 2.3 + (s.L - 1) * 2.6);
-    if (ASP) {
+    if (ASP && !s.bike) {
       const reach = Math.max(-s.lo, s.hi, s.hw) + 6;
       for (let i = 0; i < C.length; i++) {
         const [nx, nz, m] = N[i];
@@ -346,7 +368,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
     // separació mínima entre carrils: 2,05 m entre els dos sentits (es creuen sense tocar-se) i 2,5 m entre carrils
     // del mateix sentit (amb asfalt o sense)
     {
-      const need = Math.max(s.ow === 0 && s.F && s.B ? 4.1 : 0, s.L > 1 ? s.L * 2.5 : 0);
+      const need = s.bike ? 0 : Math.max(s.ow === 0 && s.F && s.B ? 4.1 : 0, s.L > 1 ? s.L * 2.5 : 0);
       for (let i = 0; i < C.length; i++) if (hi[i] - lo[i] < need) { const c = (lo[i] + hi[i]) / 2; lo[i] = c - need / 2; hi[i] = c + need / 2; }
     }
     nPts += C.length;
@@ -369,6 +391,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
   if (ASP) {
     let drop = 0;
     for (let k = lanes.length - 1; k >= 0; k--) {
+      if (lanes[k].seg.bike) continue; // (els carrils bici no són a l'asfalt de la calçada)
       const L = lanes[k].L; let bad = 0, tot = 0;
       for (const q of L) { const d = ASP.depth(q[0], q[1], 6); if (d === null) continue; tot++; if (d < -0.5) bad++; }
       if (tot >= 3 && bad / tot > 0.35) { lanes.splice(k, 1); drop++; }
@@ -396,13 +419,16 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
             const o = lanes[j];
             if (o.seg.w === l.seg.w || o.seg.layer !== l.seg.layer || o.a === l.a || o.a === l.b || o.b === l.a || o.b === l.b) continue;
             let md = Infinity; for (let q = 0; q + 1 < o.L.length; q++) md = Math.min(md, ptSeg(p, o.L[q], o.L[q + 1]));
-            if (md < 2.0) cnt.set(j, (cnt.get(j) || 0) + 1);
+            // (un carril bici i un de cotxes: només si de debò es trepitgen, a menys d'1,5 m)
+            if (md < (!!o.seg.bike !== !!l.seg.bike ? 1.5 : 2.0)) cnt.set(j, (cnt.get(j) || 0) + 1);
           }
         }
       }
       for (const [j, c] of cnt) if (c * 1.5 > 6) {
-        const o = lanes[j], wl = l.seg.wt * (l.seg.rank + 1), wo = o.seg.wt * (o.seg.rank + 1);
-        dropSet.add(wl >= wo ? j : i);
+        const o = lanes[j], wl = l.seg.wt * (l.seg.rank + 2), wo = o.seg.wt * (o.seg.rank + 2);
+        // un carril bici pintat sobre la calçada (contrasentit, vorera): fora el carril bici, la calçada es queda
+        if (!!o.seg.bike !== !!l.seg.bike) dropSet.add(o.seg.bike ? j : i);
+        else dropSet.add(wl >= wo ? j : i);
       }
     });
     for (const i of [...dropSet].sort((a, b) => b - a)) lanes.splice(i, 1);
@@ -416,7 +442,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
   for (const l of lanes) for (const k of [l.a, l.b]) { let e = endsAt.get(k); if (!e) endsAt.set(k, (e = [])); e.push(l); }
   // distància (des del node) fins on el carril deixa de tocar els carrils de les altres vies d'aquest node
   const clearFrom = (l, atEnd, k) => {
-    const others = (endsAt.get(k) || []).filter((o) => o.seg.w !== l.seg.w);
+    const others = (endsAt.get(k) || []).filter((o) => o.seg.w !== l.seg.w && !!o.seg.bike === !!l.seg.bike); // (un carril bici al costat no escurça la calçada)
     if (!others.length) return 0;
     const L = atEnd ? l.L.slice().reverse() : l.L;
     let s = 0, last = 0;
@@ -444,7 +470,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
   for (const l of lanes) {
     const [t0, t1, len] = l._t;
     if (t0 > 0.01 || t1 > 0.01) l.L = cut(l.L, t0, len - t1);
-    l.L = simplify(l.L, 0.06);
+    l.L = simplify(l.L, 0.08);
     l.len = lenOf(l.L);
     l.d0 = dirAt(l.L, false); l.d1 = dirAt(l.L, true);
   }
@@ -517,7 +543,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
             // obertura de la corba: la que la manté més endins de l'asfalt (si n'hi ha), preferint la circular (0,4)
             const curve = (f) => { const k3 = Math.max(0.5, d * f); return bez(p0, [p0[0] + A.d1[0] * k3, p0[1] + A.d1[1] * k3], [p3[0] - B.d0[0] * k3, p3[1] - B.d0[1] * k3], p3, 12); };
             let kf = 0.4;
-            if (ASP && d > 3) {
+            if (ASP && d > 3 && !A.seg.bike && !B.seg.bike) {
               const score = (f) => { let m = 9; for (const q of curve(f).slice(1, -1)) { const dd = ASP.depth(q[0], q[1], 4); m = Math.min(m, dd === null ? 0.5 : dd); } return m; };
               let bs = score(0.4);
               if (bs < 1) for (const f of [0.33, 0.48, 0.27, 0.56, 0.22, 0.65, 0.75]) { const sc = score(f); if (sc > bs + 0.05) { bs = sc; kf = f; } }
@@ -721,28 +747,33 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
   const ptCount = new Uint16Array(N), flags = new Uint8Array(N), cls = new Uint8Array(N), spd = new Uint8Array(N), wt = new Uint8Array(N);
   const sig = new Int16Array(N), grp = new Uint8Array(N), layer = new Int8Array(N), sCount = new Uint8Array(N), cCount = new Uint8Array(N), kq = new Uint8Array(N);
   const first = new Int32Array(lanes.length * 2), D = [], S = [], C = [];
+  const Q = 20; let fx = 0, fz = 0;
   all.forEach((l, i) => {
     const isC = !!l.from, base = isC ? l.to : l;
     if (!isC) {
       ptCount[i] = l.L.length;
-      let px = Math.round(l.L[0][0] * 100), pz = Math.round(l.L[0][1] * 100);
-      first[i * 2] = px; first[i * 2 + 1] = pz;
-      for (let k = 1; k < l.L.length; k++) { const x = Math.round(l.L[k][0] * 100), z = Math.round(l.L[k][1] * 100); D.push(x - px, z - pz); px = x; pz = z; }
+      // unitats de 5 cm; el primer punt, relatiu al del carril anterior (són a prop: un tram rere l'altre)
+      let px = Math.round(l.L[0][0] * Q), pz = Math.round(l.L[0][1] * Q);
+      first[i * 2] = px - fx; first[i * 2 + 1] = pz - fz; fx = px; fz = pz;
+      for (let k = 1; k < l.L.length; k++) { const x = Math.round(l.L[k][0] * Q), z = Math.round(l.L[k][1] * Q); D.push(x - px, z - pz); px = x; pz = z; }
     }
     const sc = succ.get(l);
     // flags: bit0 connector, bit1 rotonda, bits2-3 control, bit4 doble sentit, bit5 sense sortida,
     //        bit6 gir a l'esquerra (o en U): cedeix el pas als que venen de cara
-    flags[i] = (isC ? 1 : 0) | (base.seg.rb ? 2 : 0) | ((isC ? 0 : l.ctl) << 2) | (base.seg.ow === 0 ? 16 : 0) | (sc.length ? 0 : 32) | (isC && (l.mv === 'l' || l.mv === 'u') ? 64 : 0);
+    flags[i] = (isC ? 1 : 0) | (base.seg.rb ? 2 : 0) | ((isC ? 0 : l.ctl) << 2) | (base.seg.ow === 0 ? 16 : 0) | (sc.length ? 0 : 32) | (isC && (l.mv === 'l' || l.mv === 'u') ? 64 : 0) | ((isC ? l.from.seg.bike || l.to.seg.bike : l.seg.bike) ? 128 : 0);
     cls[i] = base.seg.cls; spd[i] = Math.min(255, Math.round(isC ? Math.min(base.seg.spd, l.mv === 's' ? 60 : 30) : base.seg.spd));
     wt[i] = Math.min(255, Math.round(base.seg.wt * 20));
     sig[i] = isC ? -1 : l.sig; grp[i] = isC ? 0 : l.grp; layer[i] = base.seg.layer;
-    sCount[i] = Math.min(255, sc.length); S.push(...sc.slice(0, 255));
+    sCount[i] = Math.min(255, sc.length); S.push(...sc.slice(0, 255).map((x) => x - i)); // (relatius: es comprimeixen molt millor)
     if (isC) kq[i] = Math.round(l.kf * 100);
-    if (isC) { const cf = l.conf.slice(0, 255); cCount[i] = cf.length; C.push(...cf.map((c) => c.id)); }
+    if (isC) { const cf = l.conf.slice(0, 255); cCount[i] = cf.length; C.push(...cf.map((c) => c.id - i)); }
   });
-  const head = new Int32Array([0x4c4e4153 /* SANL */, 4, N, D.length / 2, C.length, sigs.length, S.length, lanes.length]);
+  const head = new Int32Array([0x4c4e4153 /* SANL */, 5, N, D.length / 2, C.length, sigs.length, S.length, lanes.length]);
   const sigTwo = new Uint8Array(sigs.map((s) => (s.two ? 1 : 0)));
-  const parts = [head, ptCount, flags, cls, spd, wt, sig, grp, layer, sCount, cCount, kq, first, new Int16Array(D), new Uint32Array(S), new Uint32Array(C), sigTwo];
+  // increments en plans de bytes (x baix, x alt, z baix, z alt): el gzip hi troba molta més repetició
+  const nd = D.length / 2, planes = new Uint8Array(nd * 4);
+  for (let k = 0; k < nd; k++) { const x = D[k * 2] & 0xffff, z = D[k * 2 + 1] & 0xffff; planes[k] = x & 255; planes[nd + k] = x >> 8; planes[2 * nd + k] = z & 255; planes[3 * nd + k] = z >> 8; }
+  const parts = [head, ptCount, flags, cls, spd, wt, sig, grp, layer, sCount, cCount, kq, first, planes, new Int32Array(S), new Int32Array(C), sigTwo];
   const bufs = [];
   let size = 0;
   for (const a of parts) { const b = Buffer.from(a.buffer, a.byteOffset, a.byteLength); bufs.push(b); size += b.length; const pad = (4 - (size % 4)) % 4; if (pad) { bufs.push(Buffer.alloc(pad)); size += pad; } }

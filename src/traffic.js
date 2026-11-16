@@ -25,7 +25,7 @@ const A_LAT = 2.0; // acceleració lateral còmoda als girs (m/s²)
 // ---------- dades ----------
 function parseLanes(buf) {
   const head = new Int32Array(buf, 0, 8);
-  if (head[0] !== 0x4c4e4153 || head[1] !== 4) throw new Error('lanes.bin no vàlid');
+  if (head[0] !== 0x4c4e4153 || head[1] !== 5) throw new Error('lanes.bin no vàlid');
   const N = head[2], nDelta = head[3], nConf = head[4], nSig = head[5], nSucc = head[6], nSeg = head[7];
   let off = 32;
   const col = (T, n) => { const a = new T(buf, off, n); off += a.byteLength; off += (4 - (off % 4)) % 4; return a; };
@@ -33,12 +33,17 @@ function parseLanes(buf) {
   D.ptCount = col(Uint16Array, N); D.flags = col(Uint8Array, N); D.cls = col(Uint8Array, N); D.spd = col(Uint8Array, N); D.wt = col(Uint8Array, N);
   D.sig = col(Int16Array, N); D.grp = col(Uint8Array, N); D.layer = col(Int8Array, N); D.sCount = col(Uint8Array, N); D.cCount = col(Uint8Array, N);
   const kq = col(Uint8Array, N);
-  const first = col(Int32Array, nSeg * 2), delta = col(Int16Array, nDelta * 2);
-  D.succ = col(Uint32Array, nSucc);
-  D.conf = col(Uint32Array, nConf);
+  const first = col(Int32Array, nSeg * 2), planes = col(Uint8Array, nDelta * 4);
+  const succRel = col(Int32Array, nSucc), confRel = col(Int32Array, nConf);
   D.sigTwo = col(Uint8Array, nSig);
   D.sStart = new Uint32Array(N); D.cStart = new Uint32Array(N);
   for (let l = 1; l < N; l++) { D.sStart[l] = D.sStart[l - 1] + D.sCount[l - 1]; D.cStart[l] = D.cStart[l - 1] + D.cCount[l - 1]; }
+  // índexs relatius al carril que els porta
+  D.succ = new Uint32Array(nSucc); D.conf = new Uint32Array(nConf);
+  for (let l = 0; l < N; l++) {
+    for (let k = 0; k < D.sCount[l]; k++) D.succ[D.sStart[l] + k] = l + succRel[D.sStart[l] + k];
+    for (let k = 0; k < D.cCount[l]; k++) D.conf[D.cStart[l] + k] = l + confRel[D.cStart[l] + k];
+  }
   // predecessor de cada connector (el carril d'on ve)
   D.pred = new Int32Array(N).fill(-1);
   for (let l = 0; l < N; l++) for (let k = 0; k < D.sCount[l]; k++) { const t = D.succ[D.sStart[l] + k]; if (D.flags[t] & 1) D.pred[t] = l; }
@@ -51,12 +56,16 @@ function parseLanes(buf) {
   const CP = 13; // punts per connector (12 trams, com al build)
   D.px = new Float32Array(tot + (N - nSeg) * CP); D.pz = new Float32Array(D.px.length); D.cum = new Float32Array(D.px.length);
   {
-    let di = 0;
+    // punts en unitats de 5 cm; increments en plans de bytes; el primer punt de cada carril, relatiu a l'anterior
+    let di = 0, fx = 0, fz = 0;
+    const dx16 = (k) => { const v = planes[k] | (planes[nDelta + k] << 8); return v > 32767 ? v - 65536 : v; };
+    const dz16 = (k) => { const v = planes[2 * nDelta + k] | (planes[3 * nDelta + k] << 8); return v > 32767 ? v - 65536 : v; };
     for (let l = 0; l < nSeg; l++) {
-      let x = first[l * 2], z = first[l * 2 + 1];
+      fx += first[l * 2]; fz += first[l * 2 + 1];
+      let x = fx, z = fz;
       const a = D.ptStart[l];
-      D.px[a] = x / 100; D.pz[a] = z / 100;
-      for (let k = 1; k < D.ptCount[l]; k++) { x += delta[di * 2]; z += delta[di * 2 + 1]; di++; D.px[a + k] = x / 100; D.pz[a + k] = z / 100; }
+      D.px[a] = x / 20; D.pz[a] = z / 20;
+      for (let k = 1; k < D.ptCount[l]; k++) { x += dx16(di); z += dz16(di); di++; D.px[a + k] = x / 20; D.pz[a + k] = z / 20; }
     }
   }
   const segEnd = (l, end) => {
@@ -132,6 +141,12 @@ const PAINT = [
   ['#1f3f78', 5], ['#2f6db5', 3], ['#a51d24', 5], ['#c8352e', 2], ['#20442f', 2], ['#cbbf9f', 2], ['#6b4a33', 1.5], ['#e2b320', 1], ['#d8692a', 1], ['#7a1e33', 1.5],
 ];
 const PAINT_SUM = PAINT.reduce((a, p) => a + p[1], 0);
+// motos: carenats més vius; bicicletes: el color és el de la samarreta del ciclista
+const MOTO = ['#1d1f22', '#b3202a', '#e8e8e4', '#1f4f9a', '#2b2e33', '#d8a019', '#3d7a3a', '#8d9298'];
+const SHIRT = ['#e04b3a', '#2f6db5', '#f2c230', '#2e9e6b', '#f2f2ef', '#1d1f22', '#e2731f', '#7b4bb3', '#24b0c4'];
+const setHex = (out, o, h) => { const c = new THREE.Color(h); out[o] = c.r; out[o + 1] = c.g; out[o + 2] = c.b; };
+const pickMoto = (out, o) => setHex(out, o, MOTO[(Math.random() * MOTO.length) | 0]);
+const pickShirt = (out, o) => setHex(out, o, SHIRT[(Math.random() * SHIRT.length) | 0]);
 const pickPaint = (out, o) => {
   let r = Math.random() * PAINT_SUM, i = 0;
   while (r > PAINT[i][1] && i < PAINT.length - 1) r -= PAINT[i++][1];
@@ -144,22 +159,24 @@ const vert = /* glsl */ `
 attribute vec4 iPos;   // x, z, dirX, dirZ
 attribute vec4 iBody;  // llargada, amplada, tipus, alfa
 attribute vec3 iCol;
-uniform vec2 uShadowW; // desplaçament de l'ombra per metre d'alçada
+uniform vec2 uShadowW; // desplaçament de l'ombra per metre d'alçada (sentit contrari al sol)
 uniform float uPx;
 varying vec2 vL;       // coordenades locals (m): x endavant, y a l'esquerra
 varying vec4 vBody;
 varying vec3 vCol;
-varying vec2 vSh;      // desplaçament de l'ombra en coordenades locals
+varying vec2 vSh;      // on cau l'ombra del sostre, en coordenades locals
 void main() {
   vec2 d = iPos.zw, n = vec2(-d.y, d.x);
-  float h = iBody.z > 1.5 ? 3.2 : iBody.z > .5 ? 2.2 : 1.5;
-  // el quadre cobreix el cotxe, la seva ombra i un píxel de vora
+  float t = iBody.z;
+  // alçada de qui fa l'ombra: autobús 3,1 m, furgoneta 2,1, cotxe 1,45, moto i bicicleta (amb el conductor) 1,5
+  float h = t > 3.5 ? 1.5 : t > 2.5 ? 1.5 : t > 1.5 ? 3.1 : t > .5 ? 2.1 : 1.45;
   vec2 sh = uShadowW * h;
-  float m = max(abs(sh.x), abs(sh.y)) + uPx * 1.5 + .3;
-  vec2 q = position.xy * (iBody.xy * .5 + m);
-  // l'ombra en coordenades locals
-  vL = q;
   vSh = vec2(dot(sh, d), dot(sh, n));
+  // el quadre cobreix el vehicle i l'ombra (cap al costat on cau, no pas a tots dos) i un píxel de vora
+  vec2 hb = iBody.xy * .5 + uPx * 1.5 + .15;
+  vec2 c = vSh * .5, e = hb + abs(vSh) * .5;
+  vec2 q = c + position.xy * e;
+  vL = q;
   vec2 w = iPos.xy + d * q.x + n * q.y;
   vBody = iBody; vCol = iCol;
   gl_Position = projectionMatrix * viewMatrix * vec4(w.x, 0., w.y, 1.);
@@ -175,51 +192,86 @@ varying vec4 vBody;
 varying vec3 vCol;
 varying vec2 vSh;
 float box(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
+float ell(vec2 p, vec2 r) { return (length(p / r) - 1.) * min(r.x, r.y); }
+// silueta de cada tipus (distància amb signe, metres): la màquina i el conductor per separat (fan ombres diferents)
+float machine(vec2 p, float L, float W, float t) {
+  if (t < 2.5) return box(p, vec2(L, W), min(W * .5, .5));
+  if (t < 3.5) return box(p, vec2(L, W * .38), W * .35); // moto
+  return box(p, vec2(L, .05), .05);                       // bicicleta: quadre i rodes
+}
+float rider(vec2 p, float L, float W, float t) {
+  if (t < 2.5) return 1e3;
+  return ell(p - vec2(-L * .12, 0.), t < 3.5 ? vec2(.36, W * .5) : vec2(.22, W * .5));
+}
+float shape(vec2 p, float L, float W, float t) { return min(machine(p, L, W, t), rider(p, L, W, t)); }
 void main() {
   // tapat per un volum (edifici, arbre, pont): la profunditat de l'escena és més a prop
   if (uDepthOn > .5 && texture2D(tDepth, gl_FragCoord.xy / uRes).r < gl_FragCoord.z - 1e-6) discard;
   float L = vBody.x * .5, W = vBody.y * .5, type = vBody.z, alpha = vBody.w;
   float aa = uPx * .75;
-  float h = type > 1.5 ? 3.2 : type > .5 ? 2.2 : 1.5;
-  float dB = box(vL, vec2(L, W), min(W * .55, .55));
+  float dB = shape(vL, L, W, type);
   float body = 1. - smoothstep(-aa, aa, dB);
-  float shad = (1. - smoothstep(-aa * 2. - .35, aa * 2. + .35, box(vL - vSh * .5, vec2(L + .1 + abs(vSh.x) * .5, W + .1 + abs(vSh.y) * .5), .6))) * .38 * uShade;
+  // ombra: la silueta projectada des de terra fins al sostre (escombrada en el sentit contrari al sol). Només pot caure
+  // on la tira el sol: al costat del sol no n'hi ha. Vora nítida, amb una penombra curta.
+  // Cotxes, furgonetes i autobusos: la caixa sencera, de terra al sostre. Moto i bicicleta: la màquina fa una ombra curta
+  // (fins a mig metre i escaig) i el conductor una de llarga que no toca a terra (el cos és a partir de 0,7 m), com de
+  // debò; no pas un paral·lelogram massís. (16 mostres: prou juntes perquè l'ombra d'una peça prima sigui contínua.)
+  float sd = 1e3;
+  float m0 = 0., m1 = type < 2.5 ? 1. : type < 3.5 ? .5 : .42, r0 = type < 3.5 ? .3 : .45;
+  for (int k = 0; k < 16; k++) {
+    float f = float(k) / 15.;
+    sd = min(sd, machine(vL - vSh * mix(m0, m1, f), L * .97, W * .94, type));
+    if (type > 2.5) sd = min(sd, rider(vL - vSh * mix(r0, 1., f), L, W * .94, type));
+  }
+  float shad = (1. - smoothstep(-aa, aa + .1, sd)) * .36 * uShade;
   vec3 c = vCol;
-  // vidres i sostre
   float x = vL.x / L, y = abs(vL.y) / W;
+  vec3 glass = vec3(.13, .16, .2);
   if (type < .5) {
     float wind = step(.18, x) * step(x, .46) * step(y, .82);   // parabrisa
     float rear = step(-.78, x) * step(x, -.6) * step(y, .8);    // lluneta
     float roof = step(-.6, x) * step(x, .18) * step(y, .78);
-    vec3 glass = vec3(.13, .16, .2);
     c = mix(c, glass, max(wind, rear) * .9);
     c = mix(c, c * 1.08 + .03, roof);
   } else if (type < 1.5) {
     float wind = step(.55, x) * step(x, .72) * step(y, .85);
-    c = mix(c, vec3(.13, .16, .2), wind * .9);
-  } else {
+    c = mix(c, glass, wind * .9);
+  } else if (type < 2.5) {
     // autobús: sostre clar amb climatització
     float ac = step(-.2, x) * step(x, .2) * step(y, .5);
     c = mix(c, c * .82, ac);
-    float wind = step(.9, x) * step(y, .9);
-    c = mix(c, vec3(.13, .16, .2), wind);
+    c = mix(c, glass, step(.9, x) * step(y, .9));
+  } else if (type < 3.5) {
+    // moto: rodes fosques als extrems, conductor amb jaqueta fosca i casc
+    vec2 r = vL - vec2(-L * .12, 0.);
+    float rider = step(length(r / vec2(.36, W * .5)), 1.);
+    float helmet = step(length(vL - vec2(L * .02, 0.)), .15);
+    c = mix(c, vec3(.06), step(.78, abs(x)));
+    c = mix(c, vec3(.12, .12, .14), rider);
+    c = mix(c, mix(vCol, vec3(.95), .35), helmet);
+  } else {
+    // bicicleta: quadre i rodes foscos, ciclista amb la samarreta de color i casc
+    vec2 r = vL - vec2(-L * .12, 0.);
+    float rider = step(length(r / vec2(.22, W * .5)), 1.);
+    float head = step(length(vL - vec2(-L * .02, 0.)), .12);
+    c = mix(vec3(.12), vCol, rider);
+    c = mix(c, vec3(.9, .9, .88), head);
   }
-  // vora fosca suau perquè es llegeixi sobre l'asfalt
-  c *= mix(1., .72, smoothstep(-.25, 0., dB) * body);
+  // vora fosca suau perquè es llegeixi sobre l'asfalt (cotxes, furgonetes i autobusos)
+  if (type < 2.5) c *= mix(1., .72, smoothstep(-.25, 0., dB) * body);
   // nit: llums de davant i de darrere
   vec3 glow = vec3(0.);
   if (uNight > 0.) {
-    float head = smoothstep(.9, 1., x) * step(.55, y) * step(y, .95);
-    float tail = smoothstep(-.9, -1., x) * step(.55, y) * step(y, .95);
+    float head = smoothstep(.9, 1., x) * step(type < 2.5 ? .55 : 0., y) * step(y, .95);
+    float tail = smoothstep(-.9, -1., x) * step(type < 2.5 ? .55 : 0., y) * step(y, .95);
     c = mix(c * (1. - uNight * .55), vec3(1., .95, .8), head * uNight);
     c = mix(c, vec3(.95, .12, .1), tail * uNight);
-    // con de llum davant del cotxe
+    // con de llum davant del vehicle
     vec2 p = vL - vec2(L, 0.);
     float cone = p.x > 0. ? exp(-p.x * .35) * smoothstep(W + p.x * .45, W * .2, abs(p.y)) : 0.;
-    glow = vec3(1., .9, .7) * cone * .35 * uNight;
+    glow = vec3(1., .9, .7) * cone * (type < 2.5 ? .35 : .2) * uNight;
   }
   c = mix(vec3(dot(c, vec3(.299, .587, .114))), c, uSat) * uTint;
-  float a = max(body, shad);
   vec3 outC = body > 0. ? c : vec3(0.);
   gl_FragColor = vec4(outC + glow * (1. - body), (body + shad * (1. - body) + length(glow) * .6 * (1. - body)) * alpha * uAlpha);
 }`;
@@ -233,6 +285,11 @@ export function createTraffic({ renderer, fetchBin }) {
   const clen = new Float32Array(MAX), cwid = new Float32Array(MAX), cwb = new Float32Array(MAX), cfo = new Float32Array(MAX), ctype = new Uint8Array(MAX);
   const hx = new Float32Array(MAX), hz = new Float32Array(MAX), cx = new Float32Array(MAX), cz = new Float32Array(MAX);
   const paint = new Float32Array(MAX * 3);
+  // per vehicle: acceleració màxima i velocitat màxima pròpies (moto àgil, bicicleta lenta)
+  const amax = new Float32Array(MAX), vcap = new Float32Array(MAX);
+  // memòria del límit de corba i del fre d'emergència: es refan cada 3 passos (a 20 Hz), esglaonats entre vehicles
+  const vlim = new Float32Array(MAX), blk = new Uint8Array(MAX);
+  let stepN = 0;
   const acc = new Float32Array(MAX), why = new Uint8Array(MAX); // why: per què s'espera (diagnosi)
   let n = 0;
   // ordre per carril
@@ -242,6 +299,7 @@ export function createTraffic({ renderer, fetchBin }) {
   // bombolla
   const region = [0, 0, 0, 0];
   let cand = null, candW = null, candTot = 0, target = 0, regionKey = '';
+  let bcand = null, bcandW = null, bcandTot = 0, btarget = 0, nBike = 0;
   const vis = [0, 0, 0, 0], RK = new Int32Array(4);
   let filled = false;
   let time = 0;
@@ -319,29 +377,34 @@ export function createTraffic({ renderer, fetchBin }) {
     return ctl === 0 || (ctl === 3 && sigState(D.sig[p], D.grp[p]) === 0);
   };
   const chW = new Float32Array(256);
-  const chooseNext = (l) => {
+  // següent carril: els cotxes i les motos mai no entren a un carril bici; les bicicletes s'hi queden tant com poden
+  const chooseNext = (l, bike) => {
     const c = D.sCount[l];
     if (!c) return -1;
-    if (c === 1) return D.succ[D.sStart[l]];
     let tot = 0;
     for (let k = 0; k < c; k++) {
       const t = D.succ[D.sStart[l] + k];
       // el pes de la via on porta (a través del connector) i preferència per seguir recte
       const to = D.flags[t] & 1 ? D.succ[D.sStart[t]] : t;
+      if (!bike && D.flags[t] & 128) { chW[k] = 0; continue; }
       let q = D.wt[to] / 20 + 0.05;
+      if (bike) q = D.flags[to] & 128 ? 8 : D.cls[to] >= 5 && D.cls[to] <= 8 ? 0.3 : 0.02;
       if (D.flags[t] & 64) q *= 0.6;
       if (D.flags[to] & 32) q *= 0.3;
       if (D.cls[to] === D.cls[l]) q *= 1.6;
       chW[k] = q; tot += q;
     }
+    if (tot <= 0) return -1;
     let r = Math.random() * tot;
-    for (let k = 0; k < c; k++) { r -= chW[k]; if (r <= 0) return D.succ[D.sStart[l] + k]; }
-    return D.succ[D.sStart[l] + c - 1];
+    for (let k = 0; k < c; k++) { if (!chW[k]) continue; r -= chW[k]; if (r <= 0) return D.succ[D.sStart[l] + k]; }
+    for (let k = c - 1; k >= 0; k--) if (chW[k]) return D.succ[D.sStart[l] + k];
+    return -1;
   };
+  const isBike = (i) => ctype[i] === 4;
   const kmh = (l) => D.spd[l] / 3.6;
-  const idm = (vi, v0, gap, dv) => {
-    const ss = S0 + Math.max(0, vi * T_HW + (vi * dv) / (2 * Math.sqrt(A_MAX * B_COMF)));
-    return A_MAX * (1 - Math.pow(vi / Math.max(v0, 0.1), 4) - (ss / Math.max(gap, 0.1)) ** 2);
+  const idm = (vi, v0, gap, dv, am = A_MAX) => {
+    const ss = S0 + Math.max(0, vi * T_HW + (vi * dv) / (2 * Math.sqrt(am * B_COMF)));
+    return am * (1 - Math.pow(vi / Math.max(v0, 0.1), 4) - (ss / Math.max(gap, 0.1)) ** 2);
   };
   const frontB = (i) => s[i] + cfo[i]; // para-xocs del davant
   const rearB = (i) => s[i] - cwb[i] - cfo[i]; // para-xocs del darrere
@@ -355,7 +418,8 @@ export function createTraffic({ renderer, fetchBin }) {
       for (let q = k; q < m; q++) {
         const d = base + D.cum[a + q];
         if (d > H) return best;
-        const lim = Math.min(D.vpt[a + q], kmh(l) * vmul[i]);
+        // (les dues rodes inclinen: tolera més velocitat de corba)
+        const lim = Math.min(D.vpt[a + q] * (ctype[i] >= 3 ? 1.25 : 1), kmh(l) * vmul[i], vcap[i]);
         const vv = Math.sqrt(lim * lim + 2 * B_COMF * Math.max(0, d));
         if (vv < best) best = vv;
       }
@@ -377,11 +441,17 @@ export function createTraffic({ renderer, fetchBin }) {
     for (let z = Math.max(0, Math.floor(region[1] / G)); z <= Math.min(D.gn - 1, Math.floor(region[3] / G)); z++)
       for (let x = Math.max(0, Math.floor(region[0] / G)); x <= Math.min(D.gn - 1, Math.floor(region[2] / G)); x++)
         for (const l of D.cells.get(z * D.gn + x) || []) if (!seen.has(l)) { seen.add(l); ls.push(l); }
-    cand = Int32Array.from(ls); candW = new Float32Array(ls.length);
+    const cl = ls.filter((l) => !(D.flags[l] & 128)), bl = ls.filter((l) => D.flags[l] & 128);
+    cand = Int32Array.from(cl); candW = new Float32Array(cl.length);
     let tot = 0;
-    for (let k = 0; k < ls.length; k++) { tot += D.len[ls[k]] * (D.wt[ls[k]] / 20); candW[k] = tot; }
+    for (let k = 0; k < cl.length; k++) { tot += D.len[cl[k]] * (D.wt[cl[k]] / 20); candW[k] = tot; }
     candTot = tot;
+    bcand = Int32Array.from(bl); bcandW = new Float32Array(bl.length);
+    let bt = 0;
+    for (let k = 0; k < bl.length; k++) { bt += D.len[bl[k]]; bcandW[k] = bt; }
+    bcandTot = bt;
     target = Math.min(MAX, Math.round(tot * DENSITY));
+    btarget = Math.min(MAX >> 3, Math.round(bt / 140)); // una bicicleta cada ~140 m de carril bici
   }
   const inRegion = (x, z, pad = 0) => x > region[0] - pad && x < region[2] + pad && z > region[1] - pad && z < region[3] + pad;
 
@@ -397,47 +467,56 @@ export function createTraffic({ renderer, fetchBin }) {
     return false;
   }
 
-  function spawn(fill) {
-    if (!candTot || n >= MAX) return false;
-    const r = Math.random() * candTot;
-    let lo = 0, hi = cand.length - 1;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (candW[mid] < r) lo = mid + 1; else hi = mid; }
-    const l = cand[lo];
+  function spawn(fill, bike) {
+    const C = bike ? bcand : cand, W = bike ? bcandW : candW, tot = bike ? bcandTot : candTot;
+    if (!tot || n >= MAX) return false;
+    const r = Math.random() * tot;
+    let lo = 0, hi = C.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (W[mid] < r) lo = mid + 1; else hi = mid; }
+    const l = C[lo];
     const L = D.len[l];
-    if (L < 16) return false;
-    const sv = 8 + Math.random() * (L - 14);
+    if (L < (bike ? 8 : 16)) return false;
+    const sv = (bike ? 3 : 8) + Math.random() * (L - (bike ? 6 : 14));
     ptAt(l, sv, 0);
     const x = PT[0], z = PT[1], dx = PT[2], dz = PT[3], k = PT[4];
     if (!inRegion(x, z)) return false;
     const inView = x > vis[0] && x < vis[2] && z > vis[1] && z < vis[3];
     if (!fill && inView && Math.random() < 0.85) return false; // un cop ple, millor que apareguin fora de la vista
     // lloc lliure de veritat (qualsevol carril, connectors inclosos): prou perquè el de darrere pugui frenar
-    if (anyNear(x, z, Math.max(20, kmh(l) * 2.4))) return false;
+    if (anyNear(x, z, bike ? 8 : Math.max(20, kmh(l) * 2.4))) return false;
     const i = n++;
-    // tipus: autobusos a les vies principals, furgonetes de tant en tant
+    // tipus: 0 cotxe, 1 furgoneta, 2 autobús (vies principals), 3 moto, 4 bicicleta
     const c = D.cls[l], main = c <= 3 || (c >= 9 && c <= 12);
     const rr = Math.random();
-    ctype[i] = main && rr < 0.035 ? 2 : rr < 0.12 ? 1 : 0;
-    if (ctype[i] === 2) { clen[i] = c <= 1 && Math.random() < 0.5 ? 13.5 : 12; cwid[i] = 2.5; cwb[i] = clen[i] * 0.55; if (Math.random() < 0.6) { paint[i * 3] = 0.85; paint[i * 3 + 1] = 0.18; paint[i * 3 + 2] = 0.16; } else pickPaint(paint, i * 3); }
-    else if (ctype[i] === 1) { clen[i] = 5 + Math.random() * 1.2; cwid[i] = 2; cwb[i] = clen[i] * 0.62; if (Math.random() < 0.65) { paint[i * 3] = paint[i * 3 + 1] = paint[i * 3 + 2] = 0.92; } else pickPaint(paint, i * 3); }
+    ctype[i] = bike ? 4 : main && rr < 0.035 ? 2 : rr < 0.1 ? 3 : rr < 0.18 ? 1 : 0;
+    // de tant en tant, una bicicleta pel carrer (zones residencials)
+    if (!bike && (c === 6 || c === 7) && Math.random() < 0.03) ctype[i] = 4;
+    amax[i] = A_MAX; vcap[i] = 99;
+    if (ctype[i] === 2) { clen[i] = c <= 1 && Math.random() < 0.5 ? 13.5 : 12; cwid[i] = 2.5; cwb[i] = clen[i] * 0.55; amax[i] = 1.0; if (Math.random() < 0.6) { paint[i * 3] = 0.85; paint[i * 3 + 1] = 0.18; paint[i * 3 + 2] = 0.16; } else pickPaint(paint, i * 3); }
+    else if (ctype[i] === 1) { clen[i] = 5 + Math.random() * 1.2; cwid[i] = 2; cwb[i] = clen[i] * 0.62; amax[i] = 1.3; if (Math.random() < 0.65) { paint[i * 3] = paint[i * 3 + 1] = paint[i * 3 + 2] = 0.92; } else pickPaint(paint, i * 3); }
+    else if (ctype[i] === 3) { clen[i] = 2.1; cwid[i] = 0.8; cwb[i] = 1.42; amax[i] = 2.6; pickMoto(paint, i * 3); }
+    else if (ctype[i] === 4) { clen[i] = 1.75; cwid[i] = 0.62; cwb[i] = 1.08; amax[i] = 0.9; vcap[i] = 4.2 + Math.random() * 2; pickShirt(paint, i * 3); }
     else { clen[i] = 3.9 + Math.random() * 0.9; cwid[i] = 1.75 + Math.random() * 0.12; cwb[i] = clen[i] * 0.6; pickPaint(paint, i * 3); }
     cfo[i] = (clen[i] - cwb[i]) / 2;
-    lane[i] = l; prv[i] = -1; s[i] = Math.max(sv, cwb[i] + cfo[i] + 0.5); seg[i] = k; vmul[i] = 0.9 + Math.random() * 0.18;
-    v[i] = kmh(l) * vmul[i] * (0.4 + Math.random() * 0.3);
+    lane[i] = l; prv[i] = -1; s[i] = Math.max(sv, cwb[i] + cfo[i] + 0.5); seg[i] = k; vmul[i] = (ctype[i] === 3 ? 1.02 : 0.9) + Math.random() * 0.18;
+    v[i] = Math.min(kmh(l) * vmul[i], vcap[i]) * (0.4 + Math.random() * 0.3);
     wait[i] = 0; stuck[i] = 0; commit[i] = -1;
     alpha[i] = fill && !filled ? 1 : 0; fade[i] = 1;
     hx[i] = dx; hz[i] = dz; cx[i] = x; cz[i] = z;
-    nxt[i] = chooseNext(l);
+    nxt[i] = chooseNext(l, ctype[i] === 4);
+    vlim[i] = 0.1; blk[i] = 0; // (es calculen al primer pas)
+    if (ctype[i] === 4) nBike++;
     // el registre a la graella perquè el pròxim no aparegui a sobre
     const kg = gKey(x, z); gNext[i] = gHead[kg]; gHead[kg] = i;
     return true;
   }
   function kill(i) {
     if (commit[i] >= 0 && reserved[commit[i]] > 0) reserved[commit[i]]--;
+    if (ctype[i] === 4) nBike--;
     const j = --n;
     if (i === j) return;
     lane[i] = lane[j]; prv[i] = prv[j]; nxt[i] = nxt[j]; seg[i] = seg[j]; s[i] = s[j]; v[i] = v[j]; vmul[i] = vmul[j]; wait[i] = wait[j]; stuck[i] = stuck[j];
-    alpha[i] = alpha[j]; fade[i] = fade[j]; commit[i] = commit[j]; clen[i] = clen[j]; cwid[i] = cwid[j]; cwb[i] = cwb[j]; cfo[i] = cfo[j]; ctype[i] = ctype[j];
+    alpha[i] = alpha[j]; fade[i] = fade[j]; commit[i] = commit[j]; clen[i] = clen[j]; cwid[i] = cwid[j]; cwb[i] = cwb[j]; cfo[i] = cfo[j]; ctype[i] = ctype[j]; amax[i] = amax[j]; vcap[i] = vcap[j]; vlim[i] = vlim[j]; blk[i] = blk[j];
     hx[i] = hx[j]; hz[i] = hz[j]; cx[i] = cx[j]; cz[i] = cz[j];
     paint[i * 3] = paint[j * 3]; paint[i * 3 + 1] = paint[j * 3 + 1]; paint[i * 3 + 2] = paint[j * 3 + 2];
   }
@@ -530,7 +609,10 @@ export function createTraffic({ renderer, fetchBin }) {
     const W2 = cwid[i] / 2 - 0.1;
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) {
       for (let j = gHead[gKey(px + a * 8, pz + b * 8)]; j >= 0; j = gNext[j]) {
-        if (j === i || j >= n || alpha[j] <= 0.05) continue;
+        if (j === i || j >= n) continue;
+        // descart ràpid: massa lluny perquè la sonda toqui la carrosseria (la majoria de veïns)
+        const ex = px - cx[j], ez = pz - cz[j], R = clen[j] * 0.5 + 1.6;
+        if (ex * ex + ez * ez > R * R || alpha[j] <= 0.05) continue;
         if (D.layer[lane[j]] !== D.layer[lane[i]]) continue; // un pont per sobre (o un pas per sota): no es veuen
         // el que tinc al davant pel meu mateix carril i es mou: n'hi ha prou amb l'IDM
         if ((lane[j] === lane[i] || lane[j] === nxt[i]) && v[j] > 0.5) continue;
@@ -560,12 +642,15 @@ export function createTraffic({ renderer, fetchBin }) {
 
   function step(dt) {
     time += dt;
+    stepN++;
     sortLanes();
     for (let q = 0; q < n; q++) {
       const i = order[q], l = lane[i];
-      const v0 = Math.min(kmh(l) * vmul[i], aheadLimit(i));
+      const fresh = (i + stepN) % 3 === 0;
+      if (fresh) vlim[i] = aheadLimit(i);
+      const v0 = Math.min(kmh(l) * vmul[i], vcap[i], vlim[i]), am = amax[i];
       leader(i, q);
-      let a = idm(v[i], v0, LD[0], v[i] - LD[1]);
+      let a = idm(v[i], v0, LD[0], v[i] - LD[1], am);
       const nc = nxt[i];
       const toEnd = D.len[l] - frontB(i);
       // cruïlla al davant: decidir si s'hi entra
@@ -579,14 +664,15 @@ export function createTraffic({ renderer, fetchBin }) {
           if (canEnter(i, nc, toEnd)) { commit[i] = nc; reserved[nc]++; }
           else stop = true;
         } else if (ctl === 2 || (ctl === 3 && sigState(D.sig[l], D.grp[l]) !== 0)) stop = true;
-        if (stop) a = Math.min(a, idm(v[i], v0, toEnd + S0 - 0.8, v[i]));
+        if (stop) a = Math.min(a, idm(v[i], v0, toEnd + S0 - 0.8, v[i], am));
       }
       // sense sortida (vora del mapa o carrer tancat): s'atura al final i desapareix
       // sense sortida (vora del mapa o carrer tancat): sense frenada en sec (el de darrere s'hi encastaria); el cotxe
       // afluixa i s'esvaeix abans d'arribar al final
       if (nc < 0 && toEnd < Math.max(8, v[i] * 1.5) && fade[i] > 0) fade[i] = -1;
-      if (v[i] > 0.05 && blockedAhead(i)) { a = Math.min(a, -7); why[i] = 7; }
-      acc[i] = Math.max(-8, Math.min(A_MAX, a));
+      blk[i] = v[i] > 0.05 && blockedAhead(i) ? 1 : 0;
+      if (blk[i] && v[i] > 0.05) { a = Math.min(a, -7); why[i] = 7; }
+      acc[i] = Math.max(-8, Math.min(am, a));
     }
     for (let i = 0; i < n; i++) {
       v[i] = Math.max(0, v[i] + acc[i] * dt);
@@ -601,7 +687,7 @@ export function createTraffic({ renderer, fetchBin }) {
         s[i] -= D.len[lane[i]];
         if (commit[i] === nl) { if (reserved[nl] > 0) reserved[nl]--; commit[i] = -1; }
         prv[i] = lane[i]; lane[i] = nl; seg[i] = 0; wait[i] = 0;
-        nxt[i] = chooseNext(nl);
+        nxt[i] = chooseNext(nl, ctype[i] === 4);
       }
     }
     pose();
@@ -644,8 +730,11 @@ export function createTraffic({ renderer, fetchBin }) {
     }
     // com a molt 120 intents d'aparició per fotograma: res de pics en arribar a una zona nova
     buildGrid(); // (els índexs han canviat amb les desaparicions; l'ordre per carril es refà al pas següent)
-    const tries = Math.min(120, Math.max(0, (target - n) * 3));
-    for (let k = 0; k < tries && n < target; k++) spawn(!filled);
+    const nCar = n - nBike;
+    const tries = Math.min(120, Math.max(0, (target - nCar) * 3));
+    for (let k = 0, m = nCar; k < tries && m < target; k++) if (spawn(!filled, false)) m++;
+    const btries = Math.min(30, Math.max(0, (btarget - nBike) * 3));
+    for (let k = 0; k < btries && nBike < btarget; k++) spawn(!filled, true);
     if (!filled && (n >= target * 0.9 || target === 0)) filled = true;
   }
 
@@ -686,7 +775,7 @@ export function createTraffic({ renderer, fetchBin }) {
     update, draw, ensure,
     get ready() { return !!D; },
     get count() { return n; },
-    reset() { n = 0; filled = false; regionKey = ''; if (reserved) reserved.fill(0); },
+    reset() { n = 0; nBike = 0; filled = false; regionKey = ''; if (reserved) reserved.fill(0); },
     // diagnosi (proves sense navegador): cotxes aturats, encallats, encavalcats (rectangles que es toquen)
     debug() {
       let stopped = 0, st = 0, mv = 0, ov = 0, res = 0;
