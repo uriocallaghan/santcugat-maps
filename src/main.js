@@ -3,7 +3,7 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { createPost, OPT } from './post.js';
 import { createTraffic } from './traffic.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
-import { cloudGLSL, groundVert, groundFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
+import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
 
 const DATA = '/data/';
 // versió de les dades (canvia a cada compilació): el navegador no pot barrejar dades antigues amb codi nou
@@ -19,13 +19,16 @@ const canvas = document.getElementById('scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
 // resolució per pressupost de píxels: nítid en pantalles petites, lleuger en les grans
 // (en un portàtil Retina, 2,1 M de píxels feien dibuixar a ~1,2× i el navegador ho estirava a 2×: d'aquí el desenfocament)
-const BUDGET = isMobile ? 1.6e6 : 6.5e6;
+// Al mòbil, la resolució real de la pantalla (un iPhone és 3×: abans es limitava a 2× i el navegador ho estirava, i
+// l'escala adaptativa encara ho podia baixar fins a 1×). 3,8 M de píxels = un iPhone Pro Max sencer a 3×.
+const BUDGET = isMobile ? 3.8e6 : 6.5e6;
+const MAX_DPR = isMobile ? 3 : 2;
 // escala adaptativa: si el dispositiu no arriba a ~40 fps mentre es mou el mapa, es baixa la resolució (i es torna a pujar quan sobra temps)
 // La resolució no canvia en moure el mapa (es veia malament): sempre la real, i només baixa de manera estable si el
 // dispositiu no arriba a ~30 fps movent-lo.
 let resScale = 1, moving = false;
 const MIN_SCALE = isMobile ? 0.5 : 0.7;
-const fullDpr = () => THREE.MathUtils.clamp(Math.sqrt(BUDGET / (VW() * VH())), 1, Math.min(devicePixelRatio, 2));
+const fullDpr = () => THREE.MathUtils.clamp(Math.sqrt(BUDGET / (VW() * VH())), 1, Math.min(devicePixelRatio, MAX_DPR));
 // Sempre la mateixa resolució, quiet o en moviment (abans hi havia un «mode fluid» que la baixava en moure el mapa:
 // la imatge perdia qualitat a cada gest i en començar i acabar es tornaven a crear totes les textures de render)
 const pickDpr = () => fullDpr() * resScale;
@@ -41,6 +44,8 @@ let panGen = 0;
 let latGen = 0;
 let shadowGrow = 1; // marge extra de la caixa del sol mentre es fa zoom (la còpia del zoom en surt una mica)
 const touch = () => { dirty = true; panGen++; };
+// (diagnosi: window.__ev = [] recull què es fa a cada fotograma, per trobar els fotogrames lents; scripts/bench-session.mjs)
+const ev = (k) => { if (window.__ev) window.__ev.push(k); };
 
 const scene = new THREE.Scene();
 const FOV = 26;
@@ -91,7 +96,11 @@ const BIAS = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 
 const palTex = new THREE.DataTexture(new Float32Array(Math.max(1, meta.palette.length) * 4).map((_, k) => (k % 4 === 0 ? meta.palette[k >> 2]?.[0] ?? 0 : k % 4 === 1 ? meta.palette[k >> 2]?.[1] ?? 1 : 0)), Math.max(1, meta.palette.length), 1, THREE.RGBAFormat, THREE.FloatType);
 palTex.needsUpdate = true;
 // alçada de càmera a partir de la qual cada via menor es comença a fondre amb el sòl (quan ja seria més prima que un píxel)
+// (alçada a partir de la qual alguna via de la capa base — no de la de detall — ja és fosa a la passada d'informació:
+// vFade > 0,5 vol dir per sobre d'1,8 × el seu llindar; amb marge)
+const FADE_BASE_ROLES = ['path', 'footway', 'cycleway', 'track', 'sidewalk'];
 const FADE = { sleeper: 230, railsteel: 520, marking: 1100, markingy: 1100, markingg: 1100, markingb: 1100, kerb: 1400, gutter: 1400, path: 2600, footway: 2600, cycleway: 2800, track: 3400, sidewalk: 5200 };
+const FADE_BASE = Math.min(...FADE_BASE_ROLES.map((r) => FADE[r])) * 1.7;
 const shared = {
   uSize: { value: SIZE },
   uSun: { value: toSun },
@@ -110,6 +119,7 @@ const shared = {
   uShadowFade: { value: 1 },
   uShadowWin: { value: new THREE.Vector4(0, 0, 1, 1) },
   uLightVP: { value: lightVP },
+  uInfoOn: { value: 0 }, // 1 = la passada de color escriu també la d'informació (segona sortida, vegeu post.mrt)
   uTime: { value: 0 }, uCloud: { value: 0.3 }, uCloudOff: { value: new THREE.Vector2() }, uCloudTex: { value: null }, uCloudRect: { value: new THREE.Vector3() },
   uLampTex: { value: null }, uLampPx: { value: 0 }, uLampList: { value: null }, uLampListOn: { value: 0 },
   // sòl
@@ -167,6 +177,7 @@ function updateClouds(now, busy = false) {
   if (inside && r.z <= need * 2.2 && (busy || now - cloudLast.t < 200)) { r.x = sx; r.y = sz; cloudLast.ox = off.x; cloudLast.oz = off.y; return; }
   const size = need * 1.6;
   cloudRectNext.set(view.x - size / 2, view.z - size / 2, size);
+  ev('clouds');
   renderer.setRenderTarget(cloudRT);
   renderer.render(cloudScene, cloudCam);
   renderer.setRenderTarget(null);
@@ -219,6 +230,7 @@ function updateTreeH() {
   treeHRT.viewport.set(0, 0, nx, ny);
   shared.uTHUV.value.set(1, 1);
   L.x = R.x; L.z = R.y; L.w = W; L.h = H; L.s = s;
+  ev('treeH');
   renderer.setRenderTarget(treeHRT);
   renderer.render(treeHScene, cloudCam);
   renderer.setRenderTarget(null);
@@ -376,7 +388,7 @@ function ensureHeight() {
   heightLoading = true;
   loadTexture(dataUrl('height.webp'), true).then((t) => { heightTex.value = t; shared.uHeightPx.value = t.image.width; for (const m of groundMats) m.uniforms.uHeight = heightTex; post.bakeRelief(needsRelief(STYLES[current])); touch(); });
 }
-const groundUniforms = { ...shared, uCover: { value: cover }, uFx: { value: fx }, uHeight: heightTex };
+const groundUniforms = { ...shared, uCover: { value: cover }, uFx: { value: fx }, uHeight: heightTex, uMask: { value: mask } };
 treeHMat.uniforms = groundUniforms; // la passada prèvia necessita la densitat d'arbres (uFx), com el shader dels arbres
 const groundMats = [];
 // escena paral·lela per a la passada d'informació (mateixes geometries, materials que escriuen dades)
@@ -407,18 +419,41 @@ const groundMat = new THREE.ShaderMaterial({ vertexShader: groundVert, fragmentS
 infoLayer(plane, new THREE.ShaderMaterial({ vertexShader: groundVert, fragmentShader: groundInfoFrag, uniforms: infoUniforms }), 3);
 groundMats.push(groundMat);
 flatLayer(new THREE.Mesh(plane, groundMat), 1); // després de la capa plana: on hi ha carrers el sòl no s'ombreja
+// (vegeu groundPreInfoFrag: només es fa visible durant la passada amb MRT de lluny)
+const groundPreInfo = new THREE.Mesh(plane, new THREE.ShaderMaterial({ vertexShader: groundVert, fragmentShader: groundPreInfoFrag, uniforms: groundUniforms,
+  blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor }));
+flatLayer(groundPreInfo, -0.5);
+groundPreInfo.visible = false;
 // ---------- Capa plana (carrers, voreres, marques, piscines…), en peces de 1,2 km ----------
 // Cada vèrtex porta el seu nivell de pintat (profunditat): les peces es poden dibuixar en qualsevol ordre i retallar-se
 // fora de la vista, i el sòl (que es dibuixa després) no s'ombreja sota els carrers. Les de detall (marques, vorades,
 // travesses) només es baixen i es dibuixen de prop.
 const DETAIL_SHOW = 3700, DETAIL_LOAD = 4500;
-const flatMat = new THREE.ShaderMaterial({ vertexShader: flatVert, fragmentShader: flatFrag, side: THREE.DoubleSide, uniforms: groundUniforms });
+// (mescla només per a la segona sortida, la informació: vegeu flatInfo a shaders.js; el color porta alfa 1)
+const flatMat = new THREE.ShaderMaterial({ vertexShader: flatVert, fragmentShader: flatFrag, side: THREE.DoubleSide, uniforms: groundUniforms,
+  transparent: false, blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
 const flatInfoMat = new THREE.ShaderMaterial({ vertexShader: flatInfoVert, fragmentShader: flatInfoFrag, side: THREE.DoubleSide, uniforms: infoUniforms });
 groundMats.push(flatMat);
 const detailMeshes = [];
 let detailShown = false;
+// Pujades a la GPU repartides: les peces que arriben (edificis, cobertes, capa plana) s'afegeixen i es pugen d'una en
+// una per fotograma (tres si el mapa és quiet). Abans en podien arribar tres alhora al mateix fotograma i, amb el mapa
+// d'ombres sencer que es tornava a dibuixar per cadascuna, eren salts de 50 a 380 ms en fer zoom.
+// Mentre es toca el mapa només es puja (com a molt una per fotograma) la que ja és a la vista i es veu (el detall de
+// cobertes, si és encès); la resta (peces de fora de la vista, cobertes per a més endavant) espera una pausa.
+const uploadQ = [];
+let loopOn = false; // (abans de començar el bucle, durant la càrrega, es fa tot de seguida)
+// fn: afegeix i puja la peça; x, z, r: on és; layer: 'roof' / 'detail' (capes que només es veuen de prop)
+const enqueue = (fn, x, z, r, layer = '') => { if (loopOn) { uploadQ.push({ fn, x, z, r, layer }); dirty = true; } else fn(); };
+function drainUploads(busy) {
+  if (!busy) { uploadQ.shift().fn(); return; }
+  const hw = halfH * view.h * camera.aspect * 1.2, hh = halfH * view.h * 1.2;
+  const k = uploadQ.findIndex((u) => (u.layer === 'roof' ? roofOn : u.layer === 'detail' ? detailShown : true) && Math.abs(u.x - view.x) < hw + u.r && Math.abs(u.z - view.z) < hh + u.r);
+  if (k >= 0) uploadQ.splice(k, 1)[0].fn();
+}
 async function addFlatTile(t, buf) {
   const { v, idx } = await unpackMesh(buf);
+  ev(t.d ? 'flatD' : 'flat');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 8);
   geo.setAttribute('aPos', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(new Uint16Array(v.buffer, v.byteOffset, v.byteLength / 2), 4), 2, 0, false));
@@ -429,14 +464,18 @@ async function addFlatTile(t, buf) {
   geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(t.x, 0, t.z), t.r);
   freeAfterUpload(geo);
   const m = new THREE.Mesh(geo, flatMat), im = new THREE.Mesh(geo, flatInfoMat);
-  m.renderOrder = 0; im.renderOrder = 2;
+  // el detall (marques, vorades…), després del sòl: amb la informació a la mateixa passada, una marca fosa deixa la
+  // informació del que té a sota, sigui carrer o sòl (el sòl no s'ombreja a sota de les vies de la capa base)
+  m.renderOrder = t.d ? 1.5 : 0; im.renderOrder = 2;
   m.layers.set(PLANAR); im.layers.set(PLANAR);
-  scene.add(m); infoScene.add(im);
-  if (t.d) { m.visible = im.visible = detailShown; detailMeshes.push({ t, m, im }); }
-  // puja la geometria a la GPU ara (i no al primer fotograma que es veu, que s'aturava)
-  // (les primeres peces arriben abans que existeixi la textura d'escalfament: aquelles no cal escalfar-les)
-  if (t.d) { const v = m.visible; m.visible = true; try { warm(m); } catch {} m.visible = v; }
-  touch();
+  enqueue(() => {
+    scene.add(m); infoScene.add(im);
+    if (t.d) { m.visible = im.visible = detailShown; detailMeshes.push({ t, m, im }); }
+    // puja la geometria a la GPU ara (i no al primer fotograma que es veu, que s'aturava)
+    // (les primeres peces arriben abans que existeixi la textura d'escalfament: aquelles no cal escalfar-les)
+    if (t.d || loopOn) { const v = m.visible; m.visible = true; try { warm(m); } catch {} m.visible = v; }
+    touch();
+  }, t.x, t.z, t.r, t.d ? 'detail' : '');
 }
 const loadFlatTile = async (t) => addFlatTile(t, await retry(() => fetchBin(t.f)));
 {
@@ -447,7 +486,11 @@ const loadFlatTile = async (t) => addFlatTile(t, await retry(() => fetchBin(t.f)
 // arbres per sobre dels carrers (els de carrer tapen la calçada)
 {
   // (just per davant de la capa plana: els arbres de carrer tapen la calçada)
-  const m = new THREE.ShaderMaterial({ vertexShader: groundVert.replace('gl_Position.w * .99999', 'gl_Position.w * .99993'), fragmentShader: treesFrag, uniforms: groundUniforms, transparent: true });
+  const m = new THREE.ShaderMaterial({ vertexShader: groundVert.replace('gl_Position.w * .99999', 'gl_Position.w * .99993'), fragmentShader: treesFrag, uniforms: groundUniforms, transparent: true,
+    // color: mescla normal (alfa = cobertura de la capçada). Informació (segona sortida): alfa 1 on hi ha capçada (la
+    // substitueix) i 0 on no (la deixa). L'alfa desat es queda el de sota a totes dues: 1 al color, 0 a la informació,
+    // com si no hi hagués mescla (sota un arbre mai no hi ha un edifici)
+    blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
   groundMats.push(m);
   flatLayer(new THREE.Mesh(plane, m), 2);
   infoLayer(plane, new THREE.ShaderMaterial({ vertexShader: groundVert.replace('gl_Position.w * .99999', 'gl_Position.w * .99993'), fragmentShader: treesInfoFrag, uniforms: infoUniforms }), 1);
@@ -458,6 +501,7 @@ const buildInfoMat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmen
 const depthMat = new THREE.ShaderMaterial({ vertexShader: depthVert, fragmentShader: depthFrag, uniforms: shared, side: THREE.DoubleSide });
 const buildings = [];
 let shadowDirty = true;
+const shadowRegions = []; // zones del món [x0, z0, x1, z1, alçada] amb volums nous: es tornen a dibuixar al mapa d'ombres
 // detall de cobertes (r_*: careners, ràfecs, xemeneies, aparells dels terrats): una capa a part que només es dibuixa
 // de prop; els tres grups (color, ombres, informació) s'encenen i s'apaguen alhora
 const roofLayer = [new THREE.Group(), new THREE.Group(), new THREE.Group()];
@@ -468,12 +512,15 @@ let roofOn = false;
 // metre o menys, ja ocupen un sol píxel quan apareixen o desapareixen). Abans era a 2.500 m fixos: en una pantalla
 // densa encara feien dos píxels i es veia el salt. Al mòbil, com abans.
 // (amb la resolució completa, no la del moviment: el detall no ha d'aparèixer i desaparèixer en començar a moure's)
-const roofH = () => (isMobile ? 1300 : THREE.MathUtils.clamp((0.85 * VH() * fullDpr() * resScale) / (2 * halfH), 2500, 4200));
+// (al mòbil, ara que es dibuixa a la resolució real, el detall de cobertes també arriba més amunt: abans només per sota
+// de 1.300 m i, més amunt, les teulades es veien planes; la vista vertical del mòbil és estreta i n'hi caben poques)
+const roofH = () => THREE.MathUtils.clamp((0.85 * VH() * fullDpr() * resScale) / (2 * halfH), isMobile ? 1300 : 2500, isMobile ? 2600 : 4200);
 function roofLod() {
   const hOn = roofH();
   const on = roofOn ? view.h < hOn * 1.08 : view.h < hOn;
   if (on === roofOn) return;
   roofOn = on;
+  ev('roofLod');
   for (const g of roofLayer) g.visible = on;
   shadowDirty = true;
 }
@@ -491,8 +538,12 @@ function warm(...meshes) {
   }
   renderer.setRenderTarget(prevRT);
 }
+// un sol material per a tots els volums (abans un per peça: el mateix programa, però en canviar de peça three tornava
+// a passar per tots els uniforms compartits, uns 90, a cada peça i a cada passada)
+const buildMat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmentShader: buildFrag, uniforms: shared, side: THREE.DoubleSide });
 async function loadChunk(ch, roof = false) {
   const { v, idx } = await unpackMesh(await fetchBin(ch.f));
+  ev(roof ? 'roofChunk' : 'chunk');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 12);
   geo.setAttribute('aPos', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(new Uint16Array(v.buffer, v.byteOffset, v.byteLength / 2), 6), 3, 0, false));
@@ -501,16 +552,18 @@ async function loadChunk(ch, roof = false) {
   geo.setIndex(new THREE.BufferAttribute(idx, 1));
   geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(ch.x, ch.h / 2, ch.z), ch.r + ch.h);
   freeAfterUpload(geo);
-  const mat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmentShader: buildFrag, uniforms: shared, side: THREE.DoubleSide });
-  const mesh = new THREE.Mesh(geo, mat);
+  const mesh = new THREE.Mesh(geo, buildMat);
   mesh.renderOrder = -1; // primer els volums: omplen la profunditat
   const d = new THREE.Mesh(geo, depthMat);
   const im = new THREE.Mesh(geo, buildInfoMat);
   im.renderOrder = -1; // (es retalla a la vista com les altres: abans la passada d'informació dibuixava sempre les 21 peces)
-  if (roof) { roofLayer[0].add(mesh); roofLayer[1].add(d); roofLayer[2].add(im); warm(mesh, d); }
-  else { scene.add(mesh); shadowScene.add(d); infoScene.add(im); buildings.push(mesh); }
-  shadowDirty = true;
-  touch();
+  enqueue(() => {
+    if (roof) { roofLayer[0].add(mesh); roofLayer[1].add(d); roofLayer[2].add(im); warm(mesh, d); }
+    else { scene.add(mesh); shadowScene.add(d); infoScene.add(im); buildings.push(mesh); if (loopOn) warm(mesh, d); }
+    // al mapa d'ombres només cal tornar a dibuixar la zona d'aquesta peça (abans es refeia sencer, 4096², per cada peça)
+    if (!roof || roofOn) shadowRegions.push([ch.x - ch.r, ch.z - ch.r, ch.x + ch.r, ch.z + ch.r, ch.h]);
+    touch();
+  }, ch.x, ch.z, ch.r, roof ? 'roof' : '');
 }
 // peces que toquen la vista inicial (amb marge per a les ombres): es carreguen abans de mostrar el mapa, perquè no
 // aparegui primer pla i, de cop, els edificis
@@ -571,7 +624,7 @@ let baseDone = false, detailBusy = 0, lastDetail = 0;
 const detailAsked = new Set();
 function wantDetail(now) {
   const show = view.h < DETAIL_SHOW;
-  if (show !== detailShown) { detailShown = show; for (const d of detailMeshes) d.m.visible = d.im.visible = show; panGen++; }
+  if (show !== detailShown) { ev('detailLod'); detailShown = show; for (const d of detailMeshes) d.m.visible = d.im.visible = show; panGen++; }
   if (goal.h > DETAIL_LOAD || !baseDone || detailBusy >= 2 || now - lastDetail < 100) return;
   lastDetail = now;
   const R = Math.hypot(halfH * view.h * camera.aspect, halfH * view.h) + 300, dist = (t) => Math.hypot(t.x - view.x, t.z - view.z);
@@ -779,11 +832,26 @@ function updateShadow() {
   // zona necessària, en texels (amb 2 de marge per a la penombra)
   const ni0 = Math.floor(u0 / tu) - 2, ni1 = Math.ceil(u1 / tu) + 2, nj0 = Math.floor(v0 / tv) - 2, nj1 = Math.ceil(v1 / tv) + 2;
   const full = !sWin.ok || shadowDirty || SU !== lastShadow.SU || SV !== lastShadow.SV;
+  if (full) shadowRegions.length = 0;
+  // peces noves: només la seva zona (amb l'alçada dels volums, vista des del sol), dins la finestra actual
+  while (shadowRegions.length) {
+    const [x0, z0, x1, z1, hh] = shadowRegions.pop();
+    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+    for (const x of [x0, x1]) for (const z of [z0, z1]) for (const y of [0, hh]) {
+      corner.set(x, y, z);
+      const u = corner.dot(right), v = corner.dot(upv);
+      a0 = Math.min(a0, u); a1 = Math.max(a1, u); b0 = Math.min(b0, v); b1 = Math.max(b1, v);
+    }
+    ev('shadowRegion');
+    shadowPaint(Math.max(sWin.i0, Math.floor(a0 / tu) - 2), Math.min(sWin.i0 + SM, Math.ceil(a1 / tu) + 2),
+      Math.max(sWin.j0, Math.floor(b0 / tv) - 2), Math.min(sWin.j0 + SM, Math.ceil(b1 / tv) + 2), tu, tv);
+  }
   if (!full && ni0 >= sWin.i0 && ni1 <= sWin.i0 + SM && nj0 >= sWin.j0 && nj1 <= sWin.j0 + SM) return;
   if (full) {
     // contingut nou o una altra escala: la memòria cau del pla ja no hi coincideix
     if (shadowDirty) panGen++; else if (SU !== lastShadow.SU || SV !== lastShadow.SV) latGen++;
     sWin.i0 = Math.floor((ni0 + ni1) / 2) - SM / 2; sWin.j0 = Math.floor((nj0 + nj1) / 2) - SM / 2; sWin.ok = true;
+    ev(shadowDirty ? 'shadowFullDirty' : 'shadowFullScale');
     shadowPaint(sWin.i0, sWin.i0 + SM, sWin.j0, sWin.j0 + SM, tu, tv);
     const texel = Math.max(tu, tv);
     // si un texel és massa gran, les ombres de les cases no es resolen: s'esvaeixen una mica, però no del tot
@@ -805,6 +873,7 @@ function updateShadow() {
     if (ni0 < i0) i0 = ni0 - lead; else if (ni1 > i0 + SM) i0 = ni1 + lead - SM;
     if (nj0 < j0) j0 = nj0 - leadJ; else if (nj1 > j0 + SM) j0 = nj1 + leadJ - SM;
     const k0 = Math.max(i0, sWin.i0), k1 = Math.min(i0 + SM, sWin.i0 + SM), l0 = Math.max(j0, sWin.j0), l1 = Math.min(j0 + SM, sWin.j0 + SM);
+    ev('shadowStrip');
     if (k1 <= k0 || l1 <= l0) shadowPaint(i0, i0 + SM, j0, j0 + SM, tu, tv);
     else {
       shadowPaint(i0, i0 + SM, j0, l0, tu, tv); shadowPaint(i0, i0 + SM, l1, j0 + SM, tu, tv);
@@ -1072,25 +1141,93 @@ const perf = { last: 0, ema: 16, n: 0, changed: 0, drew: false };
 const FIXRES = new URLSearchParams(location.search).has('fixres'); // (proves: resolució fixa)
 function adaptResolution(now, measure) {
   if (FIXRES) return;
-  const dt = now - perf.last;
-  perf.last = now;
-  if (!measure || !perf.drew || dt > 250) { perf.n = 0; return; }
-  perf.ema = perf.ema * 0.9 + dt * 0.1;
+  if (isMobile) return adaptMobile(now, measure);
+  // Només compta l'interval entre dos tics de pantalla seguits que s'han dibuixat tots dos (com al mòbil). Abans es
+  // mesurava entre dibuixos: un tic sense dibuix (el ratolí quiet a mig arrossegar, un gest lent) semblava un fotograma
+  // lent, i la resolució baixava i pujava sense motiu (i cada canvi tornava a crear totes les textures de render: un salt).
+  const prevTick = tk.cur === now ? tk.prev : tk.cur;
+  if (!measure || !prevTick || lastDraw !== prevTick) return;
+  perf.ema = perf.ema * 0.9 + Math.min(now - prevTick, 100) * 0.1;
   if (++perf.n < 24 || now - perf.changed < 1200) return;
+  // esglaons fixos (0,82^k): pujar i baixar torna sempre a les mateixes mides, que ja són a la memòria de post.js
   let next = resScale;
   if (perf.ema > 34 && resScale > MIN_SCALE) next = Math.max(MIN_SCALE, resScale * 0.82);
-  else if (perf.ema < 20 && resScale < 1) next = Math.min(1, resScale * 1.12);
+  else if (perf.ema < 20 && resScale < 1) next = Math.min(1, resScale / 0.82);
+  if (Math.abs(next - 1) < 0.01) next = 1;
   if (next === resScale) return;
-  resScale = next; perf.changed = now; perf.n = 0;
+  // es canvia quan el mapa queda quiet: tornar a crear les textures de render a mig gest era un salt de mig segon
+  resPending = next; perf.changed = now; perf.n = 0;
+}
+let resPending = 0;
+function applyPendingRes(busy) {
+  if (!resPending || busy) return;
+  resScale = resPending; resPending = 0;
   setRes();
 }
 // canvi de resolució sense tocar l'ombra ni la textura de capçades (les textures de post ja estan guardades per mida)
 function setRes() {
+  ev('setRes');
   dpr = pickDpr();
   renderer.setPixelRatio(dpr);
   renderer.setSize(VW(), VH());
   post.resize();
   touch();
+}
+// ---------- Mòbil: la resolució real de la pantalla, i més baixa només si el telèfon de debò no hi arriba ----------
+// Ritme real: cada tic de pantalla es marca amb un rAF a part (el bucle principal no dibuixa si res no canvia) i només
+// compta l'interval entre dos tics seguits que s'han dibuixat tots dos. Abans també comptaven els tics sense dibuix (el
+// dit quiet a sobre de la pantalla, un gest lent): semblava lentitud i la resolució baixava fins a 1× sense motiu.
+const tk = { prev: 0, cur: 0 };
+const mob = { dts: [], cap: 1, capT: -1e9, key: '', ms: 0, mean: 0 };
+{ const f = (t) => { if (t !== tk.cur) { tk.prev = tk.cur; tk.cur = t; } requestAnimationFrame(f); }; requestAnimationFrame(f); } // (també a l'ordinador: adaptResolution)
+function adaptMobile(now, measure) {
+  const prevTick = tk.cur === now ? tk.prev : tk.cur;
+  if (!measure || !prevTick || lastDraw !== prevTick) return;
+  mob.dts.push(Math.min(50, now - prevTick));
+  if (mob.dts.length < 30) return;
+  mob.mean = mob.dts.reduce((a, b) => a + b, 0) / mob.dts.length;
+  mob.dts.length = 0;
+  // a 60 fps l'interval és de 16,7 ms; amb una mitjana de més de 21 ms es perden massa fotogrames movent el mapa
+  if (mob.mean > 21 && resScale > MIN_SCALE && now - perf.changed > 1000) {
+    mob.cap = resScale; mob.capT = now; // (la resolució que no ha aguantat el moviment: en repòs no s'hi torna de seguida)
+    resScale = Math.max(MIN_SCALE, resScale * 0.82); perf.changed = now;
+    setRes();
+  }
+}
+// cost real d'un fotograma sencer (escena + informació + passada final) a la resolució actual: es llegeix un píxel, que
+// obliga a esperar que la GPU acabi (la mediana de 3, després d'un d'escalfament)
+function frameMs(n = 3) {
+  const gl = renderer.getContext(), px = new Uint8Array(4), t = [];
+  for (let i = 0; i <= n; i++) {
+    const a = performance.now();
+    lastSceneKey = ''; dirty = true; frame(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    if (i) t.push(performance.now() - a);
+  }
+  t.sort((a, b) => a - b);
+  return t[t.length >> 1];
+}
+// En repòs, quan la vista o l'estil canvien prou, es mesura el fotograma sencer i es tria l'escala que hi cap (el cost va
+// amb els píxels). Els fotogrames sencers només es fan en repòs: en moviment el pla surt de la memòria cau i costen
+// la meitat o menys, així que 20 ms per fotograma sencer deixa el moviment per sota dels 16,7 ms.
+const TUNE_MS = 20;
+function tuneMobile() {
+  const now = performance.now();
+  if (pointers.size || zoomAnim.on || now - lastInput < 1500 || document.hidden) return;
+  const span = 2 * halfH * view.h;
+  const key = [current, Math.round(Math.log2(view.h) * 1.5), Math.round(view.x / span), Math.round(view.z / span), VW(), VH(), !!window.__ready].join(':');
+  if (key === mob.key) return;
+  mob.key = key;
+  const ms = (mob.ms = frameMs());
+  let want = THREE.MathUtils.clamp(resScale * Math.sqrt(TUNE_MS / ms), MIN_SCALE, 1);
+  if (now - mob.capT < 180000) want = Math.min(want, Math.max(MIN_SCALE, mob.cap * 0.82));
+  if (want < resScale * 0.93 || want > resScale * 1.1) { resScale = want; perf.changed = now; setRes(); }
+}
+// ?hud: resolució i temps reals (per provar-ho al telèfon)
+if (new URLSearchParams(location.search).has('hud')) {
+  const el = document.createElement('div'), b = new THREE.Vector2();
+  el.style.cssText = 'position:fixed;left:8px;top:calc(env(safe-area-inset-top) + 8px);z-index:99;font:11px/1.35 ui-monospace,monospace;color:#fff;background:#000b;padding:4px 7px;border-radius:5px;pointer-events:none;white-space:pre';
+  document.body.append(el);
+  setInterval(() => { renderer.getDrawingBufferSize(b); el.textContent = `${dpr.toFixed(2)}× (pantalla ${devicePixelRatio}×) · ${b.x}×${b.y}\nsencer ${mob.ms.toFixed(1)} ms · movent ${mob.mean.toFixed(1)} ms`; }, 500);
 }
 function applySize() {
   camera.aspect = VW() / VH();
@@ -1114,6 +1251,7 @@ const usesClouds = (st) => st.clouds > 0 || (typeof st.mode === 'string' && post
 // estalviava (la GPU dibuixa la vista sencera a 60 fps); al mòbil sí que compensa (?cache / ?nocache per forçar-ho)
 OPT.pan = new URLSearchParams(location.search).has('cache') || (isMobile && !new URLSearchParams(location.search).has('nocache'));
 OPT.mips = true;
+OPT.mrt = !new URLSearchParams(location.search).has('nomrt'); // ?nomrt: la informació en una passada a part, com abans
 OPT.lamplist = !new URLSearchParams(location.search).has('nolamplist');
 // (proves) torna la passada d'informació a l'ordre antic: capes una sobre l'altra, sense profunditat
 function infoOrder(fast) {
@@ -1136,10 +1274,13 @@ function frame(now = performance.now()) {
   window.__fcost.push(performance.now() - a);
 }
 function frameInner(now) {
+  if (window.__ev) window.__ev.push('|');
+  if (uploadQ.length) drainUploads(pointers.size > 0 || zoomAnim.on || now - lastInput < 220);
   const dt = Math.min(250, now - (lastNow || now));
   lastNow = now;
   stepZoom(now);
   const busy = pointers.size > 0 || zoomAnim.on || now - lastInput < 220;
+  applyPendingRes(busy);
   if (!busy && !cachesFreed && now - lastInput > 15000) { freeCaches(); cachesFreed = true; }
   moving = busy;
   clampView(goal);
@@ -1173,12 +1314,13 @@ function frameInner(now) {
   if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
+  ev('draw');
   lastDraw = now;
   prev.x = view.x; prev.z = view.z; prev.h = view.h; dirty = false; perf.drew = true;
   if (!busy) pan.ok = false; // en repòs els núvols avancen: la propera arrossegada torna a començar la memòria cau
   shared.uTime.value = t;
   // vent: uns 8 px per segon a qualsevol zoom (mínim 12 m/s), en direcció ESE
-  const wind = busy ? 0 : Math.max(18, view.h * 0.009) * (Math.min(250, now - (lastWind || now)) / 1000);
+  const wind = busy || window.__nowind ? 0 : Math.max(18, view.h * 0.009) * (Math.min(250, now - (lastWind || now)) / 1000);
   lastWind = now;
   // desplaçament pur (sense zoom ni animació): la capa plana surt de la memòria cau
   const stC = STYLES[current], modeC = post.MODES[stC.mode];
@@ -1216,6 +1358,7 @@ function frameInner(now) {
   lastSceneKey = key;
   const useZoom = OPT.zc && busy && !useCache;
   if (reuse) { /* res */ } else if (useZoom && zcFrame(mode, renderer.getDrawingBufferSize(panBuf).x, panBuf.y)) {
+    post.useMRT(false);
     // zoom: la capa plana ve de la còpia remostrejada; els volums, exactes a sobre
     camera.layers.disable(PLANAR);
     renderer.autoClear = false;
@@ -1226,6 +1369,7 @@ function frameInner(now) {
     lastSceneKey = ''; // imatge aproximada: el primer fotograma en repòs es torna a dibuixar sencer
   } else if (useCache) {
     // la capa plana surt de la memòria cau (només s'ombregen les franges noves); a sobre, els volums
+    post.useMRT(false);
     panUpdate(!!mode.color, !!mode.info);
     camera.layers.disable(PLANAR);
     renderer.autoClear = false;
@@ -1242,19 +1386,36 @@ function frameInner(now) {
     renderer.autoClear = true;
     camera.layers.enable(PLANAR);
   } else {
+    // color i informació en una sola passada de l'escena (dues sortides), si es pot
+    const mrt = OPT.mrt && mode.color && mode.info && post.mrt;
+    post.useMRT(mrt);
+    // les mipmaps de la informació només les fan servir els estils que hi llegeixen amb infoLod
+    const infoMips = !OPT.mips || /infoLod|textureLod\(\s*tInfo/.test(mode.glsl || '');
     if (mode.color) {
+      if (mrt) post.mrtInfo.generateMipmaps = infoMips;
+      shared.uInfoOn.value = mrt ? 1 : 0;
+      // de lluny, quan camins i voreres ja es fonen (no compten a la informació), abans de la capa plana s'escriu la
+      // informació del sòl: així a sota d'una via fosa hi queda la del sòl
+      groundPreInfo.visible = mrt && view.h > FADE_BASE;
       renderer.setRenderTarget(post.colorTarget);
       renderer.setClearColor(BG, 1);
       renderer.clear();
+      // la informació es neteja a zero (fora de la geometria no n'hi ha; abans era una textura a part)
+      if (mrt) renderer.getContext().clearBufferfv(renderer.getContext().COLOR, 1, [0, 0, 0, 0]);
+      renderer.autoClear = false; // (ja s'ha netejat: si no, render() ho tornava a fer, i la informació amb el color de fons)
       renderer.render(scene, camera);
+      renderer.autoClear = true;
+      shared.uInfoOn.value = 0;
+      groundPreInfo.visible = false;
     }
-    if (mode.info) {
-      // les mipmaps de la informació només les fan servir els estils que hi llegeixen amb infoLod
-      post.infoTarget.texture.generateMipmaps = !OPT.mips || /infoLod|textureLod\(\s*tInfo/.test(mode.glsl || '');
+    if (mode.info && !mrt) {
+      post.infoTarget.texture.generateMipmaps = infoMips;
       renderer.setRenderTarget(post.infoTarget);
       renderer.setClearColor(0x000000, 0);
       renderer.clear();
+      renderer.autoClear = false;
       renderer.render(infoScene, camera);
+      renderer.autoClear = true;
     }
   }
   camZ.set(camera.near, camera.far, view.h);
@@ -1268,8 +1429,9 @@ const CAR_MPP = 1.3;
 let carsWanted = (() => { try { return localStorage.getItem('cotxes') !== '0'; } catch { return true; } })();
 let lastCars = 0;
 const cssMpp = () => (2 * halfH * view.h) / VH();
+let carsQuiet = false; // (proves A/B)
 function carsVisible() {
-  if (!carsWanted || quiet || STYLES[current].cars === false) return false; // (a les captures automàtiques, mai)
+  if (carsQuiet || !carsWanted || quiet || STYLES[current].cars === false) return false; // (a les captures automàtiques, mai)
   const m = cssMpp();
   if (m < CAR_MPP * 2) traffic.ensure();
   return m < CAR_MPP;
@@ -1286,6 +1448,7 @@ function carsFrame(now, frozen = false, afterFull = false) {
     carsEma = carsEma * 0.95 + gap * 0.05;
     if (++carsN > 90 && carsEma > 21) carsEvery = 30;
   }
+  ev(afterFull ? 'cars' : 'carsIdle');
   traffic.update(frozen ? 0 : dt, view, halfH * view.h * camera.aspect, halfH * view.h);
   // la imatge acabada es posa a la pantalla amb un dibuix (no amb el blit de l'antiparpelleig, que alguns navegadors
   // esborren en dibuixar-hi a sobre); en moviment (sense antiparpelleig) ja s'hi ha dibuixat directament
@@ -1392,7 +1555,7 @@ function prewarmStyles() {
   whenIdle(() => {
     for (const d of [1, -1]) {
       const st = STYLES[(current + d + STYLES.length) % STYLES.length];
-      try { post.compile(st.mode); } catch (e) { console.warn('estil amb error:', st.id, e); }
+      try { post.precompile(st.mode); } catch (e) { console.warn('estil amb error:', st.id, e); }
     }
   });
 }
@@ -1583,19 +1746,26 @@ addEventListener('hashchange', () => {
 // els edificis de la vista abans de treure la pantalla de càrrega (i els programes compilats amb ells)
 await loadFirstBuildings();
 renderer.setRenderTarget(post.colorTarget);
+groundPreInfo.visible = true; // (que també es compili)
 await renderer.compileAsync(scene, camera);
-renderer.setRenderTarget(post.infoTarget);
+groundPreInfo.visible = false;
+// (la passada d'informació a part només es fa servir sense MRT o amb les memòries cau: es compila igualment, però sense
+// crear la seva textura, que amb MRT no cal)
 await renderer.compileAsync(infoScene, camera);
 renderer.setRenderTarget(null);
 bump(1);
 carsBtn?.classList.toggle('is', carsWanted);
 carsBtn?.addEventListener('click', () => setCars(!carsWanted));
+loopOn = true;
 renderer.setAnimationLoop(frame);
 // la pantalla de càrrega es treu quan ja s'han dibuixat els primers fotogrames sencers (ombres i antiparpelleig inclosos)
 await new Promise((r) => { let k = 0; const f = () => (++k >= 3 ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); });
 document.body.classList.add('ready');
 // (el programa dels vehicles, compilat ara que la pantalla de càrrega ja no hi és i no hi ha res a fer)
-setTimeout(() => traffic.precompile(camera), 1500);
+whenIdle(() => traffic.precompile(camera));
+whenIdle(() => post.precompile(STYLES[current].mode));
+// al mòbil, la resolució es tria mesurant aquest telèfon (i es torna a mirar en repòs quan canvien la vista o l'estil)
+if (isMobile && !FIXRES) setTimeout(() => setInterval(tuneMobile, 700), 1200);
 // l'alçada del terreny: de seguida si l'estil la fa servir, si no quan ja hi ha tots els edificis
 if (needsHeight(STYLES[current])) ensureHeight();
 // la resta de la capa plana (fora de la vista inicial), alhora que els edificis
@@ -1605,14 +1775,25 @@ const restFlat = (async () => {
   await Promise.all([0, 1, 2].map(async () => { while (q.length) await loadFlatTile(q.shift()).catch(() => {}); }));
   baseDone = true;
 })();
-Promise.all([loadBuildings(), restFlat]).then(() => { ensureHeight(); window.__ready = true; });
+// (__ready, per a les captures: quan tot ja és a la GPU, no només baixat)
+Promise.all([loadBuildings(), restFlat]).then(async () => { ensureHeight(); while (uploadQ.length) await new Promise((r) => setTimeout(r, 50)); window.__ready = true; });
 // mesura: temps mitjà per fotograma complet (escena + informació + passada final)
-function bench(n = 30) {
+// (full: també l'escena i la informació; sense, només la passada final, perquè l'escena no ha canviat)
+// (full = 'drag' / 'zoom': com un fotograma en moviment, arrossegant uns píxels o fent un pas de zoom)
+let benchK = 0;
+function bench(n = 30, full = false) {
   const gl = renderer.getContext(), px = new Uint8Array(4);
   const sync = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-  dirty = true; frame(); sync();
+  const go = () => {
+    benchK++;
+    if (full === 'drag') { markInput(); goal.x += (benchK % 40 < 20 ? 4 : -4) * (2 * halfH * goal.h) / VH(); }
+    else if (full === 'zoom') { markInput(); goal.h *= benchK % 40 < 20 ? 1.012 : 1 / 1.012; }
+    else if (full) lastSceneKey = '';
+    dirty = true; frame(performance.now()); sync();
+  };
+  go();
   const t0 = performance.now();
-  for (let i = 0; i < n; i++) { dirty = true; frame(); sync(); }
+  for (let i = 0; i < n; i++) go();
   return (performance.now() - t0) / n;
 }
-if (import.meta.env.DEV) window.__app = { bench, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, traffic };
+if (import.meta.env.DEV) window.__app = { bench, cur: () => current, touch, setCarsQuiet(q) { carsQuiet = q; }, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, traffic };

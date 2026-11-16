@@ -278,6 +278,7 @@ ${noiseGLSL}
     const key = mode + ':' + px + ':' + fieldRect.x + ':' + fieldRect.y + ':' + size + ':' + fieldU.uTime.value + ':' + fieldU.uCloudOff.value.x + ':' + fieldU.uShadowW.value.x + ':' + uniforms.uP.value.join(',');
     if (key === fieldKey) return;
     fieldKey = key;
+    window.__ev?.push('field');
     fieldU.uMppF.value = tx;
     quad.material = fieldMat(mode);
     renderer.setRenderTarget(rt); renderer.render(scene, cam);
@@ -354,21 +355,31 @@ void main() {
   const prevView = new THREE.Vector4();
   // alguns mòbils no poden dibuixar en coma flotant: llavors el render il·luminat va en 8 bits
   const halfOk = renderer.extensions.has('EXT_color_buffer_half_float') || renderer.extensions.has('EXT_color_buffer_float');
-  let colorRT, infoRT;
+  let colorRT;
+  let infoMRT = false; // la informació d'aquest fotograma és la segona sortida del render il·luminat
+  const infoRTof = () => (cur.infoRT ??= makeInfoRT(cur.size));
   // MSAA 4× només a densitats baixes: a 1,5× o més els píxels ja són prou petits (i el MSAA de coma flotant amb
   // profunditat és la part més cara del render: memòria ×4 i resolució de color i profunditat a cada fotograma).
   // Els jocs de textures es guarden per mida: en passar de la resolució de moviment a la de repòs (i tornar) no es
   // tornen a crear, així el canvi no costa res.
   const sets = new Map();
+  // Sense MSAA, el render il·luminat té dues sortides (MRT): la segona és la passada d'informació, que així surt de la
+  // mateixa passada de l'escena (vegeu pc_info a shaders.js). Amb MSAA no (els identificadors no es poden promitjar):
+  // llavors, i per a les memòries cau del desplaçament i del zoom, la informació es dibuixa a part a infoRT.
+  const makeInfoRT = (s) => new THREE.WebGLRenderTarget(s.x, s.y, { type: THREE.UnsignedByteType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
   function makeSet(s, msaa) {
-    const colorRT = new THREE.WebGLRenderTarget(s.x, s.y, { type: halfOk ? THREE.HalfFloatType : THREE.UnsignedByteType, samples: msaa ? 4 : 0, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    const colorRT = new THREE.WebGLRenderTarget(s.x, s.y, { type: halfOk ? THREE.HalfFloatType : THREE.UnsignedByteType, samples: msaa ? 4 : 0, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, count: msaa ? 1 : 2 });
+    if (!msaa) {
+      const it = colorRT.textures[1];
+      it.type = THREE.UnsignedByteType; it.generateMipmaps = true; it.minFilter = THREE.LinearMipmapLinearFilter; it.magFilter = THREE.LinearFilter;
+    }
     // profunditat del render il·luminat: serveix per a l'oclusió ambiental
     colorRT.depthTexture = new THREE.DepthTexture(s.x, s.y, THREE.UnsignedIntType);
     const o = { type: THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
     return {
       colorRT, outRT: new THREE.WebGLRenderTarget(s.x, s.y, o),
       hist: [new THREE.WebGLRenderTarget(s.x, s.y, o), new THREE.WebGLRenderTarget(s.x, s.y, o)],
-      infoRT: new THREE.WebGLRenderTarget(s.x, s.y, { type: THREE.UnsignedByteType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }),
+      infoRT: null, size: s.clone(), mrt: !msaa, // (infoRT es crea quan cal: amb MRT gairebé mai)
     };
   }
   function resize() {
@@ -377,12 +388,13 @@ void main() {
     const key = s.x + 'x' + s.y + (msaa ? 'm' : '');
     let set = sets.get(key);
     if (!set) {
+      window.__ev?.push('newRTset');
       // només es guarden dues mides (repòs i moviment): les altres (canvis de finestra) s'alliberen
-      if (sets.size >= 2) for (const [k, v] of sets) { if (v === cur) continue; v.colorRT.dispose(); v.outRT.dispose(); v.infoRT.dispose(); for (const h of v.hist) h.dispose(); sets.delete(k); break; }
+      if (sets.size >= 2) for (const [k, v] of sets) { if (v === cur) continue; v.colorRT.dispose(); v.outRT.dispose(); v.infoRT?.dispose(); for (const h of v.hist) h.dispose(); sets.delete(k); break; }
       set = makeSet(s, msaa); sets.set(key, set);
     }
     cur = set;
-    ({ colorRT, outRT, hist, infoRT } = set);
+    ({ colorRT, outRT, hist } = set);
     histValid = false;
     uniforms.uRes.value.copy(s);
   }
@@ -430,6 +442,7 @@ void main() {
       uniforms.tAO.value = aoRT.texture;
     }
     quad.material = aoMat;
+    window.__ev?.push('aoHalf');
     renderer.setRenderTarget(aoRT); renderer.render(scene, cam);
   }
   function buildMax() {
@@ -457,6 +470,7 @@ void main() {
       reliefRT = new THREE.WebGLRenderTarget(n, n, { type: fl ? THREE.FloatType : THREE.HalfFloatType, format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
     }
     uniforms.uRelief.value = 0;
+    window.__ev?.push('relief');
     quad.material = reliefMat;
     renderer.setRenderTarget(reliefRT); renderer.render(scene, cam); renderer.setRenderTarget(null);
     uniforms.tRelief.value = reliefRT.texture; uniforms.uRelief.value = 1; reliefKey = key;
@@ -466,8 +480,17 @@ void main() {
     bakeRelief,
     uniforms, resize, MODES,
     get colorTarget() { return colorRT; },
-    get infoTarget() { return infoRT; },
+    get infoTarget() { return infoRTof(); },
+    // MRT disponible amb la mida actual; la textura d'informació que en surt; i si aquest fotograma l'ha feta servir
+    get mrt() { return cur.mrt; },
+    get mrtInfo() { return cur.mrt ? colorRT.textures[1] : null; },
+    useMRT(on) { infoMRT = on && cur.mrt; },
     compile(mode) { quad.material = matFor(mode); renderer.compile(scene, cam); },
+    // els programes auxiliars (oclusió a mitja resolució, antiparpelleig, còpia, camp de l'estil): abans el de l'oclusió es
+    // compilava el primer cop que t'acostaves (un salt de ~80 ms a mig zoom)
+    precompile(mode) {
+      for (const m of [aoMat, taaMat, copyMat, matFor(mode), MODES[mode].field ? fieldMat(mode) : null]) if (m) { quad.material = m; renderer.compile(scene, cam); }
+    },
     resetHistory() { histValid = false; },
     // la darrera imatge acabada (després de l'antiparpelleig) encara és a la història: es pot tornar a posar a la
     // pantalla sense refer res (els fotogrames que només mouen els cotxes)
@@ -481,8 +504,8 @@ void main() {
     // sobre: abans es copiava dues vegades, una passada sencera de més a cada fotograma en moviment)
     render(mode, view, halfW, halfH, time, camZ, ao, taa, toScreen = true) {
       if (MODES[mode].field) renderField(mode, view, halfW, halfH);
-      uniforms.tColor.value = colorRT.texture;
-      uniforms.tInfo.value = infoRT.texture;
+      uniforms.tColor.value = colorRT.textures[0];
+      uniforms.tInfo.value = infoMRT ? colorRT.textures[1] : MODES[mode].info ? infoRTof().texture : null;
       uniforms.tDepth.value = colorRT.depthTexture;
       uniforms.uView.value.set(view.x, view.z, halfW, halfH);
       uniforms.uMpp.value = (2 * halfH) / uniforms.uRes.value.y;

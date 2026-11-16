@@ -110,6 +110,11 @@ float lampsAt(vec2 p, float r, float px) {
 `;
 
 const common = /* glsl */ `
+// Segona sortida (MRT): la passada d'informació es fa dins la mateixa passada de color (uInfoOn = 1). Abans era un segon
+// recorregut sencer de l'escena (geometria, capçades i ombres calculades dues vegades per píxel). El contingut és
+// idèntic al de les passades d'informació d'abaix (groundInfoFrag, flatInfoFrag, treesInfoFrag, buildInfoFrag).
+layout(location = 1) out highp vec4 pc_info;
+uniform float uInfoOn;
 uniform float uSize;
 uniform vec3 uSun;
 uniform vec2 uShadow;
@@ -174,10 +179,29 @@ uniform vec3 uLampCol;
 // metres per píxel a terra. La càmera és zenital i no gira: és constant a tota la pantalla. (Abans es treia de
 // fwidth(p.x), que amb coordenades de fins a 12.000 m té soroll de coma flotant de prop: blocs de 2×2 i formigueig.)
 uniform float uPx;
+uniform sampler2D uMask;   // terme municipal (passada d'informació)
 varying vec2 vP;
 
 vec2 uvOf(vec2 p) { return vec2(p.x / uSize, 1. - p.y / uSize); }
 int clsAt(ivec2 t) { return int(texelFetch(uCover, clamp(t, ivec2(0), ivec2(int(uCoverPx) - 1)), 0).r * 255. + .5); }
+// informació del sòl: fora del terme, 0; si no, la classe amb més pes bilineal entre les quatre cel·les veïnes (les vores
+// entre classes surten en diagonals suaus en lloc dels quadrats de 4 m del ràster) i l'ombra sh
+vec4 groundInfo(vec2 p, float sh) {
+  if (texture2D(uMask, uvOf(p)).r < .5) return vec4(0.);
+  vec2 cu = uvOf(p) * uCoverPx - .5;
+  ivec2 ci = ivec2(floor(cu)); vec2 cf = fract(cu);
+  int k0 = clsAt(ci), k1 = clsAt(ci + ivec2(1, 0)), k2 = clsAt(ci + ivec2(0, 1)), k3 = clsAt(ci + ivec2(1, 1));
+  float w0 = (1. - cf.x) * (1. - cf.y), w1 = cf.x * (1. - cf.y), w2 = (1. - cf.x) * cf.y, w3 = cf.x * cf.y;
+  float s0 = w0 + (k1 == k0 ? w1 : 0.) + (k2 == k0 ? w2 : 0.) + (k3 == k0 ? w3 : 0.);
+  float s1 = w1 + (k0 == k1 ? w0 : 0.) + (k2 == k1 ? w2 : 0.) + (k3 == k1 ? w3 : 0.);
+  float s2 = w2 + (k0 == k2 ? w0 : 0.) + (k1 == k2 ? w1 : 0.) + (k3 == k2 ? w3 : 0.);
+  float s3 = w3 + (k0 == k3 ? w0 : 0.) + (k1 == k3 ? w1 : 0.) + (k2 == k3 ? w2 : 0.);
+  int k = k0; float sb = s0;
+  if (s1 > sb) { k = k1; sb = s1; }
+  if (s2 > sb) { k = k2; sb = s2; }
+  if (s3 > sb) { k = k3; }
+  return vec4(float(k + 1) / 255., 0., sh, 0.);
+}
 // color del sòl amb fusió bilineal entre classes (vores suaus sense perdre la classe exacta)
 vec3 groundColor(vec2 p) {
   vec2 uv = uvOf(p) * uCoverPx - .5;
@@ -297,6 +321,7 @@ void main() {
   }
   if (uLamps > 0.) c += uLampCol * uLamps * lampsAt(p, 4.2, uPx) * .8;
   gl_FragColor = outc(c, p);
+  pc_info = uInfoOn > .5 ? groundInfo(p, gsh) : vec4(0.);
 }
 `;
 
@@ -369,20 +394,36 @@ float crownH(vec2 p, float CELL) {
   }
   return best;
 }
+// informació de l'arbre a l'alçada h (alfa 1: la mescla substitueix el que hi ha a sota; alfa 0: no hi toca)
+vec4 treeInfo(vec2 p, float h) { return vec4(64. / 255., h / 100., shadowAt(vec3(p.x, h, p.y)), 1.); }
 void main() {
   if (uTreeOn < .5) discard;
   vec2 p = vP;
   float CELL = 3.3 * uTreeScale;
   float px = uPx;
   vec4 fx = texture2D(uFx, uvOf(p));
+  // (la passada d'informació hi té arbre on la densitat d'aquest punt és ≥ 0,01 i hi ha capçada, o de lluny ≥ 0,5)
+  bool wantI = uInfoOn > .5 && fx.r >= .01;
   // descart ràpid amb la densitat difuminada (~20 m): així les ombres de la vora del bosc no es tallen a la quadrícula
-  if (textureLod(uFx, uvOf(p), 2.3).r < .004) discard;
+  if (textureLod(uFx, uvOf(p), 2.3).r < .004) {
+    if (!wantI) discard;
+    // (cas límit: aquí no es pinta res, però la informació sí que hi pot tenir una capçada)
+    float hI = 0.;
+    if (px > 2. * uTreeScale) hI = fx.r >= .5 ? 9. : 0.;
+    else { vec3 nI; float idI, rimI, pineI; hI = crown(p, CELL, nI, idI, rimI, pineI); }
+    if (hI <= 0.) discard;
+    gl_FragColor = vec4(0.);
+    pc_info = treeInfo(p, hI);
+    return;
+  }
   float e = edge(p);
   float hs = mix(1., .15 + 1.3 * fx.g, uHill);
-  float bsh = mix(.35, 1., shadowAt(vec3(p.x, 7., p.y)));
   // de lluny: la capçada es llegeix com un relleu (la densitat fa d'alçada) amb grumolls a una escala estable
   // (potència de 2 de la mida del píxel, amb fosa entre octaves): es manté el detall sense parpelleig
   float far = smoothstep(.9, 2., px / uTreeScale);
+  // ombra del sol a 7 m: només on es fa servir (capçada de lluny o de prop), no als píxels que només porten l'ombra dels
+  // arbres a terra (9 lectures del mapa d'ombres menys en molts píxels)
+  float bsh = far > 0. ? mix(.35, 1., shadowAt(vec3(p.x, 7., p.y))) : 1.;
   vec3 farc = vec3(0.);
   float farA = smoothstep(.05, .7, fx.r) * .95;
   if (far > 0.) {
@@ -398,6 +439,7 @@ void main() {
   }
   if (px > 2. * uTreeScale) {
     gl_FragColor = vec4(mix(uBg, farc, e), farA * e);
+    pc_info = wantI && fx.r >= .5 ? treeInfo(p, 9.) : vec4(0.);
     return;
   }
   vec3 n; float id, rim, pine;
@@ -418,8 +460,10 @@ void main() {
     float a = mix(sh * .55, farA, far);
     if (a <= 0.01) discard;
     gl_FragColor = vec4(mix(uBg, mix(uAmb * .08, farc, far), e), a * e);
+    pc_info = vec4(0.);
     return;
   }
+  if (far <= 0.) bsh = mix(.35, 1., shadowAt(vec3(p.x, 7., p.y)));
   vec3 base = mix(uTreeA, uTreeB, id);
   base = mix(base, uTreeC, step(.9, id));
   // pins: verd més clar i grisós; frondoses: el to de l'estil
@@ -451,6 +495,7 @@ void main() {
   float cover = clamp((1. - sqrt(rim)) * 2.1 / max(px, .04), 0., 1.);
   cover = mix(cover, 1., far);
   gl_FragColor = vec4(mix(uBg, mix(c, farc, far), e), cover);
+  pc_info = wantI ? treeInfo(p, h) : vec4(0.);
 }
 `;
 
@@ -468,6 +513,7 @@ uniform float uH;
 varying vec3 vC;
 varying vec2 vP;
 varying float vFade, vEmit, vLamp;
+varying float vRole;
 varying float vPool;
 varying float vGarden;
 uniform float uGardenRole;
@@ -481,6 +527,7 @@ void main() {
   int r = int(pe.r + .5);
   vC = uRole[r] * pe.g;
   vEmit = uRoleEx[r].x;
+  vRole = float(r);
   vLamp = (r == 8 || r == 5 || r == 18) ? 1. : 0.; // calçada, vorera i places
   vPool = r == 11 ? 1. : 0.;
   vGarden = float(r) == uGardenRole ? 1. : 0.;
@@ -498,6 +545,18 @@ export const flatFrag = /* glsl */ `
 ${groundCommon}
 varying vec3 vC;
 varying float vFade, vEmit, vLamp;
+varying float vRole;
+// informació: el rol del carrer; on la via s'ha fos (de lluny) o fora del terme, el sòl de sota (com abans, quan aquests
+// píxels es descartaven a la passada d'informació i s'hi veia el sòl)
+// (la capa plana es dibuixa amb mescla: alfa 1 substitueix la informació de sota, alfa 0 la deixa; el color sempre
+// porta alfa 1 i, per tant, es substitueix com sense mescla). Una via fosa deixa la que hi ha a sota: per això el detall
+// es dibuixa després del sòl i, de lluny (quan es fonen camins i voreres), el sòl abans de la capa plana (main.js).
+vec4 flatInfo(float sh) {
+  if (uInfoOn < .5) return vec4(0.);
+  if (texture2D(uMask, uvOf(vP)).r < .5) return vec4(0., 0., 0., 1.);
+  if (vFade > .5) return vec4(0.);
+  return vec4((32. + vRole) / 255., 0., sh, 1.);
+}
 varying float vPool;
 varying float vGarden;
 varying float vRail;
@@ -517,6 +576,7 @@ void main() {
     vec3 w = b * (uAmb * .95 + uSunCol * uSun.y * sh * .85) + uAmb * .07;
     w = mix(w, b * .55, min(vEmit, .22));
     gl_FragColor = outc(w, vP);
+    pc_info = flatInfo(sh);
     return;
   }
   vec3 c = vC * mix(1., .93 + .12 * vnoise(vP * .09), uGrain);
@@ -550,6 +610,7 @@ void main() {
     c += uLampCol * uLamps * (lampsAt(vP, 4.2, px) * .85 + lampsAt(vP, .55, px) * 2.2 + .012);
   }
   gl_FragColor = outc(c, vP);
+  pc_info = flatInfo(gsh);
 }
 `;
 
@@ -753,6 +814,11 @@ float windowsAt(vec3 n, vec3 w) {
 // materials reals de coberta (sRGB → lineal), triats per edifici: teula envellida, rajola catalana, tela asfàltica,
 // grava, formigó, planxa. Cap blanc pur: a la realitat els terrats són terrosos i grisos.
 vec3 lin(vec3 c) { return pow(c, vec3(2.2)); }
+// informació d'un edifici (la de buildInfoFrag)
+vec4 buildInfo(int kind, vec3 n, float sh) {
+  float id = kind == 6 ? 64. : kind == 7 ? 43. : kind == 8 ? 42. : n.y > .4 ? 80. + float(kind) : 90.;
+  return vec4(id / 255., clamp(vW.y / 100., 0., 1.), sh, 1.);
+}
 vec3 realRoof(int kind, float r) {
   float k = floor(r * 6.);
   if (kind == 0) return lin(k < 1. ? vec3(.80, .41, .24) : k < 2. ? vec3(.71, .33, .21) : k < 3. ? vec3(.84, .50, .31) : k < 4. ? vec3(.64, .30, .21) : k < 5. ? vec3(.76, .45, .33) : vec3(.56, .31, .24));
@@ -793,6 +859,8 @@ void main() {
     float shw = shadowAt(vW + vec3(0., .05, 0.));
     vec3 w = b * (uAmb * .9 + uSunCol * uSun.y * shw * (.8 + .55 * caus)) + uAmb * .06;
     gl_FragColor = outc(w, vW.xz);
+    if (uInfoOn > .5) { float lamI = max(dot(n, uSun), 0.); pc_info = buildInfo(kind, n, shadowAt(vW + n * (n.y > .4 ? .18 + .9 * (1. - lamI) : .5 + 1.5 * (1. - lamI)))); }
+    else pc_info = vec4(0.);
     return;
   }
   if (uBuildMode > .5 && uBuildMode < 1.5 && kind < 5) col = ramp(vW.y / uRampMax);
@@ -822,6 +890,7 @@ void main() {
     c = mix(lw, wall * mix(.55, .8, lam), uBuildFlat);
   }
   gl_FragColor = outc(c, vW.xz);
+  pc_info = uInfoOn > .5 ? buildInfo(kind, n, sh) : vec4(0.);
 }
 `;
 
@@ -840,31 +909,26 @@ export const depthFrag = /* glsl */ `void main() { gl_FragColor = vec4(1.); }`;
 // Identificadors: 0 fora del terme, 1..15 classe del sòl + 1, 32 + rol de carrer, 64 arbre, 80 + tipus de coberta, 90 façana.
 export const groundInfoFrag = /* glsl */ `
 ${groundCommon}
-uniform sampler2D uMask;
 void main() {
   vec2 p = vP;
   if (texture2D(uMask, uvOf(p)).r < .5) { gl_FragColor = vec4(0.); return; }
-  // classe amb més pes bilineal entre les quatre cel·les veïnes: les vores entre classes surten en diagonals suaus en
-  // lloc dels quadrats de 4 m del ràster (es veien com una escala als estils que pinten per classe)
-  vec2 cu = uvOf(p) * uCoverPx - .5;
-  ivec2 ci = ivec2(floor(cu)); vec2 cf = fract(cu);
-  int k0 = clsAt(ci), k1 = clsAt(ci + ivec2(1, 0)), k2 = clsAt(ci + ivec2(0, 1)), k3 = clsAt(ci + ivec2(1, 1));
-  float w0 = (1. - cf.x) * (1. - cf.y), w1 = cf.x * (1. - cf.y), w2 = (1. - cf.x) * cf.y, w3 = cf.x * cf.y;
-  float s0 = w0 + (k1 == k0 ? w1 : 0.) + (k2 == k0 ? w2 : 0.) + (k3 == k0 ? w3 : 0.);
-  float s1 = w1 + (k0 == k1 ? w0 : 0.) + (k2 == k1 ? w2 : 0.) + (k3 == k1 ? w3 : 0.);
-  float s2 = w2 + (k0 == k2 ? w0 : 0.) + (k1 == k2 ? w1 : 0.) + (k3 == k2 ? w3 : 0.);
-  float s3 = w3 + (k0 == k3 ? w0 : 0.) + (k1 == k3 ? w1 : 0.) + (k2 == k3 ? w2 : 0.);
-  int k = k0; float sb = s0;
-  if (s1 > sb) { k = k1; sb = s1; }
-  if (s2 > sb) { k = k2; sb = s2; }
-  if (s3 > sb) { k = k3; }
-  gl_FragColor = vec4(float(k + 1) / 255., 0., shadowAt(vec3(p.x, 0., p.y)), 0.);
+  gl_FragColor = groundInfo(p, shadowAt(vec3(p.x, 0., p.y)));
 }
 `;
-export const flatInfoVert = flatVert.replace('varying float vFade, vEmit, vLamp;', 'varying float vFade, vEmit, vLamp;\nvarying float vRole;').replace('  vLamp =', '  vRole = float(r);\n  vLamp =');
+// Pre-passada de la informació del sòl (només amb MRT i de lluny, quan camins i voreres ja es fonen): escriu la
+// informació del sòl abans de la capa plana, i el color no el toca (alfa 0 a la primera sortida). Així a sota d'una via
+// fosa (que deixa la informació de sota) hi ha la del sòl, sense haver d'ombrejar el color del sòl sota els carrers.
+export const groundPreInfoFrag = /* glsl */ `
+${groundCommon}
+void main() {
+  vec2 p = vP;
+  gl_FragColor = vec4(0.);
+  pc_info = texture2D(uMask, uvOf(p)).r < .5 ? vec4(0., 0., 0., 1.) : vec4(groundInfo(p, shadowAt(vec3(p.x, 0., p.y))).rgb, 1.);
+}
+`;
+export const flatInfoVert = flatVert;
 export const flatInfoFrag = /* glsl */ `
 ${groundCommon}
-uniform sampler2D uMask;
 varying float vRole;
 varying float vFade;
 void main() {
