@@ -1286,7 +1286,7 @@ canvas.addEventListener('webglcontextrestored', () => location.reload());
 
 // ---------- Estils ----------
 const post = createPost(renderer, shared);
-const traffic = createTraffic({ renderer, dataUrl, isMobile });
+const traffic = createTraffic({ renderer, fetchBin });
 const carsBtn = document.getElementById('cars');
 post.uniforms.tFx.value = fx;
 post.uniforms.tMask.value = mask;

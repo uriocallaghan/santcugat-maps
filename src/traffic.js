@@ -18,12 +18,7 @@ const DENSITY = 1 / 200; // cotxes per metre de carril i per unitat de pes (prim
 const A_MAX = 1.6, B_COMF = 2.4, S0 = 2.2, T_HW = 1.2;
 
 // ---------- dades ----------
-async function loadLanes(url) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(r.status + ' ' + url);
-  let buf;
-  if (url.includes('.gz') && typeof DecompressionStream !== 'undefined') buf = await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-  else buf = await r.arrayBuffer();
+function parseLanes(buf) {
   const head = new Int32Array(buf, 0, 8);
   if (head[0] !== 0x4c4e4153 || head[1] !== 2) throw new Error('lanes.bin no vàlid');
   const N = head[2], nDelta = head[3], nConf = head[4], nSig = head[5], nSucc = head[6], nSeg = head[7];
@@ -208,7 +203,7 @@ void main() {
   gl_FragColor = vec4(outC + glow * (1. - body), (body + shad * (1. - body) + length(glow) * .6 * (1. - body)) * alpha);
 }`;
 
-export function createTraffic({ renderer, dataUrl, isMobile }) {
+export function createTraffic({ renderer, fetchBin }) {
   let D = null, loading = false, failed = false;
   // estat dels cotxes (estructura de vectors)
   const lane = new Int32Array(MAX), nxt = new Int32Array(MAX), seg = new Uint16Array(MAX);
@@ -250,9 +245,9 @@ export function createTraffic({ renderer, dataUrl, isMobile }) {
   const ensure = () => {
     if (D || loading || failed) return;
     loading = true;
-    loadLanes(dataUrl('lanes.bin' + (import.meta.env?.DEV ? '' : '.gz')))
-      .then((d) => {
-        D = d;
+    fetchBin('lanes.bin')
+      .then((buf) => {
+        D = parseLanes(buf);
         laneFirst = new Int32Array(D.N).fill(-1); laneLast = new Int32Array(D.N).fill(-1); reserved = new Uint8Array(D.N);
         for (let i = 0; i < D.nSig; i++) sigOff.push(Math.random() * 50);
       })
