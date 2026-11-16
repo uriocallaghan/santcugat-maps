@@ -1145,9 +1145,7 @@ function frame(now = performance.now()) {
   // trànsit: mentre res més no canvia, els cotxes es mouen a 30 fps sobre la darrera imatge acabada (sense refer l'escena)
   const carsOn = !quiet && document.hasFocus() && carsVisible();
   const carsIdle = () => { if (carsOn && traffic.ready && !busy && settle === 0 && post.hasFinal && now - lastCars >= 31) carsFrame(now); };
-  // (amb el dit o el ratolí a sobre però quiet no hi ha imatge acabada per reaprofitar: fotograma complet a 30 fps)
-  const carsHold = carsOn && traffic.ready && busy && now - lastCars >= 31;
-  if (!dirty && !moved && !carsHold && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
+  if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
   lastDraw = now;
@@ -1255,7 +1253,9 @@ function carsFrame(now, frozen = false, afterFull = false) {
   const dt = lastCars ? Math.min(0.25, (now - lastCars) / 1000) : 0;
   lastCars = now;
   traffic.update(frozen ? 0 : dt, view, halfH * view.h * camera.aspect, halfH * view.h, shared.uPx.value, frozen);
-  if (!afterFull) post.present();
+  // la imatge acabada es posa a la pantalla amb un dibuix (no amb el blit de l'antiparpelleig, que alguns navegadors
+  // esborren en dibuixar-hi a sobre); en moviment (sense antiparpelleig) ja s'hi ha dibuixat directament
+  if (!afterFull || post.hasFinal) post.present();
   const st = STYLES[current], mode = post.MODES[st.mode];
   renderer.getDrawingBufferSize(_res);
   // cada estil pot ajustar els cotxes: cars: false (cap), o { sat, tint, night }; de nit (fanals o «nit» al nom), llums

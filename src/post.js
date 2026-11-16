@@ -467,16 +467,9 @@ void main() {
     // pantalla sense refer res (els fotogrames que només mouen els cotxes)
     get hasFinal() { return histValid; },
     present() {
-      const src = hist[hi];
-      const gl = renderer.getContext(), fb = renderer.properties.get(src).__webglFramebuffer;
-      if (gl.blitFramebuffer && fb && OPT.blit) {
-        const w = src.width, h = src.height;
-        // l'estat que hagi deixat la passada anterior (retall, màscara de color…) també afecta la còpia: fora
-        renderer.resetState();
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        renderer.resetState();
-      } else { copyU.t.value = src.texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam); }
+      // còpia amb una passada de shader (no blit): a Chrome, una còpia per blit al framebuffer de la pantalla no compta
+      // com a dibuix, i el primer dibuix de després (els cotxes) n'esborrava el resultat (flaixos del color de fons)
+      copyU.t.value = hist[hi].texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam);
     },
     render(mode, view, halfW, halfH, time, camZ, ao, taa) {
       if (MODES[mode].field) renderField(mode, view, halfW, halfH);
