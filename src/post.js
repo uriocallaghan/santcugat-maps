@@ -314,7 +314,10 @@ void main() {
   // antiparpelleig temporal: cada fotograma es barreja amb l'anterior reprojectat al món (la càmera només es desplaça
   // i fa zoom), limitat al rang de colors del veïnat del píxel perquè no deixi rastres. Treu el centelleig del balanceig.
   const taaU = { tCur: { value: null }, tHist: { value: null }, uView: uniforms.uView, uViewPrev: { value: new THREE.Vector4() }, uRes: uniforms.uRes, uBlend: { value: 0 } };
-  const taaMat = new THREE.ShaderMaterial({ uniforms: taaU, vertexShader: vert, depthTest: false, depthWrite: false, fragmentShader: `
+  // Al mòbil, el límit del veïnatge amb la creu (4 lectures) en lloc del quadrat de 3 × 3 (8): la passada d'antiparpelleig
+  // es fa a cada fotograma en moviment i a resolució sencera; la diferència no es veu a densitats de 2× o més.
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  const taaMat = new THREE.ShaderMaterial({ uniforms: taaU, vertexShader: vert, depthTest: false, depthWrite: false, defines: coarse ? { TAA_CROSS: 1 } : {}, fragmentShader: `
 uniform sampler2D tCur, tHist; uniform vec4 uView, uViewPrev; uniform vec2 uRes; uniform float uBlend; varying vec2 vUv;
 // historial amb Catmull-Rom (5 lectures): la lectura bilineal es tornava a filtrar a cada fotograma i, amb la càmera
 // sempre en moviment, acumulava desenfocament
@@ -333,6 +336,9 @@ void main() {
   vec2 px = 1. / uRes;
   for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
     if (i == 0 && j == 0) continue;
+#ifdef TAA_CROSS
+    if (i != 0 && j != 0) continue;
+#endif
     vec3 s = texture2D(tCur, vUv + vec2(i, j) * px).rgb; mn = min(mn, s); mx = max(mx, s);
   }
   vec2 w = uView.xy + (vUv * 2. - 1.) * uView.zw * vec2(1., -1.);
@@ -471,7 +477,9 @@ void main() {
       // com a dibuix, i el primer dibuix de després (els cotxes) n'esborrava el resultat (flaixos del color de fons)
       copyU.t.value = hist[hi].texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam);
     },
-    render(mode, view, halfW, halfH, time, camZ, ao, taa) {
+    // toScreen = false: no es copia a la pantalla (qui crida ho farà amb present(), p. ex. per dibuixar-hi els cotxes a
+    // sobre: abans es copiava dues vegades, una passada sencera de més a cada fotograma en moviment)
+    render(mode, view, halfW, halfH, time, camZ, ao, taa, toScreen = true) {
       if (MODES[mode].field) renderField(mode, view, halfW, halfH);
       uniforms.tColor.value = colorRT.texture;
       uniforms.tInfo.value = infoRT.texture;
@@ -500,7 +508,7 @@ void main() {
       renderer.setRenderTarget(next); renderer.render(scene, cam);
       // a la pantalla: còpia directa del framebuffer (blit), sense una altra passada de shader
       const gl = renderer.getContext(), fb = renderer.properties.get(next).__webglFramebuffer;
-      if (gl.blitFramebuffer && fb && OPT.blit) {
+      if (!toScreen) { /* res */ } else if (gl.blitFramebuffer && fb && OPT.blit) {
         const w = next.width, h = next.height;
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
         gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);

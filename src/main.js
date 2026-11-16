@@ -1157,7 +1157,7 @@ function frameInner(now) {
   // a cada fotograma de la pantalla (el moviment és llis): còpia de la imatge acabada + una crida instanciada
   // (també amb el dit o el ratolí a sobre sense moure'l: l'antiparpelleig sempre deixa una imatge acabada de la vista
   // actual, així que mai no s'aturen)
-  const carsIdle = () => { if (carsOn && post.hasFinal && now - lastCars >= 4) carsFrame(now); };
+  const carsIdle = () => { if (carsOn && post.hasFinal && now - lastCars >= carsEvery) carsFrame(now); };
   if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
@@ -1246,8 +1246,9 @@ function frameInner(now) {
     }
   }
   camZ.set(camera.near, camera.far, view.h);
-  post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA); // antiparpelleig sempre (amb reprojecció): la imatge és la mateixa quieta o en moviment
-  if (carsVisible() && traffic.ready) carsFrame(now, false, true); // (també mentre es mou el mapa: els cotxes no s'aturen)
+  const withCars = carsVisible() && traffic.ready;
+  post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA, !withCars); // antiparpelleig sempre (amb reprojecció): la imatge és la mateixa quieta o en moviment
+  if (withCars) carsFrame(now, false, true); // (també mentre es mou el mapa: els cotxes no s'aturen; la imatge la posa a la pantalla carsFrame)
 }
 // ---------- trànsit ----------
 // Visibles quan un cotxe fa uns quants píxels (≤ 1,3 m per píxel de pantalla); lanes.bin es baixa una mica abans.
@@ -1262,9 +1263,17 @@ function carsVisible() {
   return m < CAR_MPP;
 }
 const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
+// Al mòbil, si el dispositiu no arriba a fer els fotogrames dels cotxes a 60 per segon (en salta algun de tant en tant),
+// es passa a 30 regulars: els cotxes es mouen igual de llisos (la simulació s'interpola) i la imatge no va a batzegades.
+let carsEvery = 4, carsEma = 16.7, carsN = 0;
 function carsFrame(now, frozen = false, afterFull = false) {
-  const dt = lastCars ? Math.min(0.25, (now - lastCars) / 1000) : 0;
+  const gap = now - lastCars;
+  const dt = lastCars ? Math.min(0.25, gap / 1000) : 0;
   lastCars = now;
+  if (isMobile && !afterFull && carsEvery < 30 && gap < 100) {
+    carsEma = carsEma * 0.95 + gap * 0.05;
+    if (++carsN > 90 && carsEma > 21) carsEvery = 30;
+  }
   traffic.update(frozen ? 0 : dt, view, halfH * view.h * camera.aspect, halfH * view.h);
   // la imatge acabada es posa a la pantalla amb un dibuix (no amb el blit de l'antiparpelleig, que alguns navegadors
   // esborren en dibuixar-hi a sobre); en moviment (sense antiparpelleig) ja s'hi ha dibuixat directament
