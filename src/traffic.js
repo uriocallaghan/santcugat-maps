@@ -167,6 +167,7 @@ varying vec2 vL;       // coordenades locals (m): x endavant, y a l'esquerra
 varying vec4 vBody;
 varying vec3 vCol;
 varying vec2 vSh;      // on cau l'ombra del sostre, en coordenades locals
+varying vec2 vW;       // posició a terra (m)
 void main() {
   vec2 d = iPos.zw, n = vec2(-d.y, d.x);
   float t = iBody.z;
@@ -180,6 +181,7 @@ void main() {
   vec2 q = c + position.xy * e;
   vL = q;
   vec2 w = iPos.xy + d * q.x + n * q.y;
+  vW = w;
   vBody = iBody; vCol = iCol;
   gl_Position = projectionMatrix * viewMatrix * vec4(w.x, 0., w.y, 1.);
   gl_Position.z = gl_Position.w * .99994; // per sobre de tot el pla, per sota de qualsevol volum
@@ -189,10 +191,16 @@ uniform sampler2D tDepth;
 uniform vec2 uRes, uShadowW;
 uniform float uPx, uNight, uDepthOn, uShade, uSat, uAlpha;
 uniform vec3 uTint;
+// alçada de les capçades (la mateixa textura que amaga tanques i mobiliari sota els arbres)
+uniform sampler2D uTreeH;
+uniform vec4 uTHRect;
+uniform vec2 uTHUV;
+uniform float uTreeScale;
 varying vec2 vL;
 varying vec4 vBody;
 varying vec3 vCol;
 varying vec2 vSh;
+varying vec2 vW;
 float box(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
 float ell(vec2 p, vec2 r) { return (length(p / r) - 1.) * min(r.x, r.y); }
 // silueta de cada tipus (distància amb signe, metres): la màquina i el conductor per separat (fan ombres diferents)
@@ -210,6 +218,15 @@ void main() {
   // tapat per un volum (edifici, arbre, pont): la profunditat de l'escena és més a prop
   if (uDepthOn > .5 && texture2D(tDepth, gl_FragCoord.xy / uRes).r < gl_FragCoord.z - 1e-6) discard;
   float L = vBody.x * .5, W = vBody.y * .5, type = vBody.z, alpha = vBody.w;
+  // sota la copa d'un arbre no es veu (ni el vehicle ni la seva ombra): de dalt estant, la capçada el tapa
+  if (uTHRect.z > 0.) {
+    vec2 tu = (vW - uTHRect.xy) / uTHRect.zw;
+    if (min(tu.x, tu.y) > 0. && max(tu.x, tu.y) < 1.) {
+      float ch = texture2D(uTreeH, tu * uTHUV).r * 9. * uTreeScale;
+      alpha *= 1. - smoothstep(.6, 1.6, ch);
+      if (alpha <= .003) discard;
+    }
+  }
   float aa = uPx * .75;
   float dB = shape(vL, L, W, type);
   float body = 1. - smoothstep(-aa, aa, dB);
@@ -291,6 +308,8 @@ export function createTraffic({ renderer, fetchBin }) {
   const amax = new Float32Array(MAX), vcap = new Float32Array(MAX);
   // memòria del límit de corba i del fre d'emergència: es refan cada 3 passos (a 20 Hz), esglaonats entre vehicles
   const vlim = new Float32Array(MAX), blk = new Uint8Array(MAX);
+  // pas de bicicletes: el connector de després del tram curt que creua el carrer (es decideix a la vorera)
+  const nx2 = new Int32Array(MAX).fill(-1), commit2 = new Int32Array(MAX).fill(-1);
   let stepN = 0;
   const acc = new Float32Array(MAX), why = new Uint8Array(MAX); // why: per què s'espera (diagnosi)
   let n = 0;
@@ -328,6 +347,7 @@ export function createTraffic({ renderer, fetchBin }) {
   const uniforms = {
     tDepth: { value: null }, uRes: { value: new THREE.Vector2(1, 1) }, uShadowW: { value: new THREE.Vector2() }, uPx: { value: 1 },
     uNight: { value: 0 }, uDepthOn: { value: 0 }, uShade: { value: 1 }, uSat: { value: 1 }, uTint: { value: new THREE.Vector3(1, 1, 1) }, uAlpha: { value: 1 },
+    uTreeH: { value: null }, uTHRect: { value: new THREE.Vector4() }, uTHUV: { value: new THREE.Vector2(1, 1) }, uTreeScale: { value: 1 },
   };
   const mat = new THREE.ShaderMaterial({ vertexShader: vert, fragmentShader: frag, uniforms, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
   const mesh = new THREE.Mesh(geo, mat);
@@ -516,7 +536,7 @@ export function createTraffic({ renderer, fetchBin }) {
     while (lo < hi) { const mid = (lo + hi) >> 1; if (W[mid] < r) lo = mid + 1; else hi = mid; }
     const l = C[lo];
     const L = D.len[l];
-    if (L < (bike ? 8 : 16)) return false;
+    if (L < (bike ? 14 : 16)) return false; // (mai sobre el tram curt d'un pas que creua el carrer)
     const sv = (bike ? 3 : 8) + Math.random() * (L - (bike ? 6 : 14));
     ptAt(l, sv, 0);
     const x = PT[0], z = PT[1], dx = PT[2], dz = PT[3], k = PT[4];
@@ -545,7 +565,7 @@ export function createTraffic({ renderer, fetchBin }) {
     alpha[i] = fill && !filled ? 1 : 0; fade[i] = 1;
     hx[i] = dx; hz[i] = dz; cx[i] = x; cz[i] = z;
     nxt[i] = chooseNext(l, ctype[i] === 4);
-    vlim[i] = 0.1; blk[i] = 0; lineWait[i] = 0; // (es calculen al primer pas)
+    vlim[i] = 0.1; blk[i] = 0; lineWait[i] = 0; nx2[i] = -1; commit2[i] = -1; // (es calculen al primer pas)
     if (ctype[i] === 4) nBike++;
     // el registre a la graella perquè el pròxim no aparegui a sobre
     const kg = gKey(x, z); gNext[i] = gHead[kg]; gHead[kg] = i;
@@ -553,11 +573,12 @@ export function createTraffic({ renderer, fetchBin }) {
   }
   function kill(i) {
     if (commit[i] >= 0 && reserved[commit[i]] > 0) reserved[commit[i]]--;
+    if (commit2[i] >= 0 && reserved[commit2[i]] > 0) reserved[commit2[i]]--;
     if (ctype[i] === 4) nBike--;
     const j = --n;
     if (i === j) return;
     lane[i] = lane[j]; prv[i] = prv[j]; nxt[i] = nxt[j]; seg[i] = seg[j]; s[i] = s[j]; v[i] = v[j]; vmul[i] = vmul[j]; wait[i] = wait[j]; stuck[i] = stuck[j];
-    alpha[i] = alpha[j]; fade[i] = fade[j]; commit[i] = commit[j]; clen[i] = clen[j]; cwid[i] = cwid[j]; cwb[i] = cwb[j]; cfo[i] = cfo[j]; ctype[i] = ctype[j]; amax[i] = amax[j]; vcap[i] = vcap[j]; vlim[i] = vlim[j]; blk[i] = blk[j]; lineWait[i] = lineWait[j];
+    alpha[i] = alpha[j]; fade[i] = fade[j]; commit[i] = commit[j]; clen[i] = clen[j]; cwid[i] = cwid[j]; cwb[i] = cwb[j]; cfo[i] = cfo[j]; ctype[i] = ctype[j]; amax[i] = amax[j]; vcap[i] = vcap[j]; vlim[i] = vlim[j]; blk[i] = blk[j]; lineWait[i] = lineWait[j]; nx2[i] = nx2[j]; commit2[i] = commit2[j];
     hx[i] = hx[j]; hz[i] = hz[j]; cx[i] = cx[j]; cz[i] = cz[j];
     paint[i * 3] = paint[j * 3]; paint[i * 3 + 1] = paint[j * 3 + 1]; paint[i * 3 + 2] = paint[j * 3 + 2];
   }
@@ -612,8 +633,8 @@ export function createTraffic({ renderer, fetchBin }) {
   }
   const conflicts = (c, cc) => { const a = D.cStart[c], m = D.cCount[c]; for (let k = 0; k < m; k++) if (D.conf[a + k] === cc) return true; return false; };
   // pot entrar al connector c (la cruïlla)? (el cotxe i és a d metres de la línia)
-  function canEnter(i, c, d) {
-    const l = lane[i], ctl = (D.flags[l] >> 2) & 3;
+  function canEnter(i, c, d, cl = lane[i]) {
+    const l = cl, ctl = (D.flags[l] >> 2) & 3;
     if (ctl === 3) {
       const st = sigState(D.sig[l], D.grp[l]);
       if (st === 2) { why[i] = 1; return false; }
@@ -733,6 +754,17 @@ export function createTraffic({ renderer, fetchBin }) {
       const eta = time + Math.max(0, D.len[lane[j]] - frontB(j)) / Math.max(v[j], 1.5);
       if (resStamp[c] !== stamp || eta < resETA[c]) { resStamp[c] = stamp; resETA[c] = eta; }
     }
+    // (i la segona reserva de qui fa dues cruïlles d'una tirada: hi arribarà després de la primera i del tram curt)
+    for (let j = 0; j < n; j++) {
+      const c2 = commit2[j];
+      if (c2 < 0) continue;
+      const c1 = commit[j];
+      let d = Math.max(0, D.len[lane[j]] - frontB(j));
+      if (c1 >= 0 && lane[j] !== c1) d += D.len[c1] + D.len[D.succ[D.sStart[c1]]];
+      else if (D.flags[lane[j]] & 1) d += D.len[D.succ[D.sStart[lane[j]]]];
+      const eta = time + d / Math.max(v[j], 1.5);
+      if (resStamp[c2] !== stamp || eta < resETA[c2]) { resStamp[c2] = stamp; resETA[c2] = eta; }
+    }
     for (let q = 0; q < n; q++) {
       const i = order[q], l = lane[i];
       const fresh = (i + stepN) % 3 === 0;
@@ -742,9 +774,23 @@ export function createTraffic({ renderer, fetchBin }) {
       let a = idm(v[i], v0, LD[0], v[i] - LD[1], am);
       const nc = nxt[i];
       const toEnd = D.len[l] - frontB(i);
+      // Dues cruïlles seguides amb un tram entremig massa curt per esperar-hi (el mig d'un carrer de doble calçada, el
+      // pas de bicis que OSM talla a cada sentit): o es poden fer totes dues d'una tirada, o no s'entra a la primera.
+      // Així ningú no queda aturat a mig pas de vianants ni a mitja calçada.
+      let gate2 = -1, gate2D = 0, gate2L = -1;
+      if (!XO.noKerb && nc >= 0 && D.flags[nc] & 1 && commit[i] !== nc) {
+        const n2 = D.succ[D.sStart[nc]];
+        const short = ctype[i] === 4 ? 14 : clen[i] + 3;
+        if (n2 >= 0 && !(D.flags[n2] & 1) && D.len[n2] < short && D.sCount[n2]) {
+          if (nx2[i] < 0) nx2[i] = chooseNext(n2, ctype[i] === 4);
+          const g = nx2[i];
+          if (g >= 0 && D.flags[g] & 1 && D.cCount[g] > 0) { gate2 = g; gate2D = toEnd + D.len[nc] + D.len[n2]; gate2L = n2; }
+        }
+      }
+      const gate = nc, gateD = toEnd, gateL = l;
       // cruïlla al davant: decidir si s'hi entra
-      if (nc >= 0 && D.flags[nc] & 1 && commit[i] !== nc) {
-        const ctl = (D.flags[l] >> 2) & 3;
+      if (gate >= 0 && D.flags[gate] & 1 && commit[i] !== gate) {
+        const ctl = (D.flags[gateL] >> 2) & 3;
         // es decideix amb prou antelació per poder frenar suaument si no es pot passar (el de darrere no s'hi encasta)
         const dDec = Math.max(5, (v[i] * v[i]) / (2 * 1.8) + 5);
         let stop = false;
@@ -753,9 +799,12 @@ export function createTraffic({ renderer, fetchBin }) {
         // bloquejava els altres moviments i acabava en embussos encreuats)
         const first = !(q + 1 < n && lane[order[q + 1]] === l);
         if (toEnd < dDec && first) {
-          if (canEnter(i, nc, toEnd)) { commit[i] = nc; reserved[nc]++; lineWait[i] = 0; }
+          if (canEnter(i, gate, gateD, gateL) && (gate2 < 0 || canEnter(i, gate2, gate2D, gate2L))) {
+            commit[i] = gate; reserved[gate]++; lineWait[i] = 0;
+            if (gate2 >= 0) { commit2[i] = gate2; reserved[gate2]++; }
+          }
           else { stop = true; if (v[i] < 0.5 && toEnd < 6 && why[i] !== 1) lineWait[i] += dt; }
-        } else if (toEnd < dDec) { why[i] = 0; } else if (ctl === 2 || (ctl === 3 && sigState(D.sig[l], D.grp[l]) !== 0)) stop = true;
+        } else if (toEnd < dDec) { why[i] = 0; } else if (ctl === 2 || (ctl === 3 && sigState(D.sig[gateL], D.grp[gateL]) !== 0)) stop = true;
         if (stop) a = Math.min(a, idm(v[i], v0, toEnd + S0 - 0.8, v[i], am));
       }
       // sense sortida (vora del mapa o carrer tancat): s'atura al final i desapareix
@@ -775,11 +824,17 @@ export function createTraffic({ renderer, fetchBin }) {
         const nl = nxt[i];
         if (nl < 0) { s[i] = D.len[lane[i]]; fade[i] = -1; alpha[i] = Math.min(alpha[i], 0.3); break; }
         // mai no s'entra a una cruïlla sense haver-la reservada (encara que calgui frenar en sec a la línia)
-        if (D.flags[nl] & 1 && commit[i] !== nl) { s[i] = D.len[lane[i]]; v[i] = 0; break; }
+        // (un connector sense cap conflicte, com l'accés de la vorera a un pas de bicis, no cal reservar-lo)
+        if (D.flags[nl] & 1 && D.cCount[nl] > 0 && commit[i] !== nl && commit2[i] !== nl) { s[i] = D.len[lane[i]]; v[i] = 0; break; }
         s[i] -= D.len[lane[i]];
         if (commit[i] === nl) { if (reserved[nl] > 0) reserved[nl]--; commit[i] = -1; }
+        // (en sortir del primer connector, la segona reserva passa a ser la reserva del pròxim: no s'hi torna a decidir)
+        if (commit[i] < 0 && commit2[i] >= 0 && !(D.flags[nl] & 1)) { commit[i] = commit2[i]; commit2[i] = -1; }
+        else if (commit2[i] === nl) { if (reserved[nl] > 0) reserved[nl]--; commit2[i] = -1; }
         prv[i] = lane[i]; lane[i] = nl; seg[i] = 0; wait[i] = 0; lineWait[i] = 0;
-        nxt[i] = chooseNext(nl, ctype[i] === 4);
+        // (al tram del pas, la sortida ja triada a la vorera)
+        if (nx2[i] >= 0 && !(D.flags[nl] & 1)) { nxt[i] = nx2[i]; nx2[i] = -1; }
+        else nxt[i] = chooseNext(nl, ctype[i] === 4);
       }
     }
     pose();
@@ -856,6 +911,8 @@ export function createTraffic({ renderer, fetchBin }) {
     uniforms.uTint.value.copy(opts.tint);
     uniforms.uSat.value = opts.sat ?? 1;
     uniforms.uAlpha.value = opts.alpha ?? 1;
+    if (opts.trees) { uniforms.uTreeH.value = opts.trees.tex; uniforms.uTHRect.value.copy(opts.trees.rect); uniforms.uTHUV.value.copy(opts.trees.uv); uniforms.uTreeScale.value = opts.trees.scale; }
+    else uniforms.uTHRect.value.set(0, 0, 0, 0);
     const ac = renderer.autoClear;
     renderer.autoClear = false;
     renderer.setRenderTarget(null);

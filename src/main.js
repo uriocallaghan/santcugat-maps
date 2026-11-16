@@ -202,7 +202,9 @@ function updateTreeH() {
   const mpp = (2 * halfH * view.h) / bh;
   shared.uPx.value = mpp;
   // de lluny el shader dels arbres ja no calcula l'ombra (px > 2 × escala)
-  if (shared.uTreeOn.value < 0.5 || shared.uTreeShadow.value <= 0 || mpp > 2 * s) { R.z = 0; thLast.x = NaN; return; }
+  // (també sense ombres d'arbres si hi ha vehicles a la vista: les capçades els han de tapar)
+  const forCars = carsWanted && cssMpp() < CAR_MPP;
+  if (shared.uTreeOn.value < 0.5 || (shared.uTreeShadow.value <= 0 && !forCars) || (mpp > 2 * s && !forCars)) { R.z = 0; thLast.x = NaN; return; }
   const t = Math.pow(2, Math.ceil(Math.log2(mpp * 2) * 4) / 4);
   // Es calcula tota la textura (la vista més el marge de TH_PAD texels a cada costat) i es reaprofita mentre la vista,
   // amb el marge de l'ombra més llarga (17 m), hi càpiga: en arrossegar el mapa només es refà cada pocs centenars de
@@ -1279,6 +1281,8 @@ function carsFrame(now, frozen = false, afterFull = false) {
     night, shade: st.shadow, tint: _tint, sat: cs.sat ?? 1,
     // apareixen de mica en mica en acostar-s'hi (res d'aparició de cop al llindar)
     alpha: Math.min(1, Math.max(0, (CAR_MPP - cssMpp()) / (CAR_MPP * 0.3))),
+    // les capçades dels arbres tapen els vehicles (si l'estil té arbres i n'hi ha l'alçada calculada)
+    trees: shared.uTreeOn.value > 0.5 ? { tex: shared.uTreeH.value, rect: shared.uTHRect.value, uv: shared.uTHUV.value, scale: shared.uTreeScale.value } : null,
   });
 }
 function setCars(on) {
