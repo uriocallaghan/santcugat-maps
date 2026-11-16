@@ -636,7 +636,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
       const parallel = sd(a.from) === sd(b.from) && sd(a.to) === sd(b.to);
       // (en un gir la carrosseria escombra més que la línia: l'eix del darrere talla cap a dins)
       const both = a.mv === 's' && b.mv === 's';
-      if (a.to === b.to || cr || minDist(a.L, b.L) < (parallel && both ? 2.4 : parallel ? 3.3 : 3.2)) { a.conf.push(b); b.conf.push(a); }
+      if (a.to === b.to || cr || minDist(a.L, b.L) < (parallel && both ? 2.4 : parallel ? 3.0 : 2.8)) { a.conf.push(b); b.conf.push(a); }
     }
   }
   // ---------- controls dels carrils d'arribada ----------
