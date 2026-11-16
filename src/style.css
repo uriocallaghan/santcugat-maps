@@ -176,7 +176,7 @@ html, body { background: var(--bg, #14181d); transition: background .3s; }
   .styles .current { min-width: 0; flex: 1; }
   .styles .current small { display: none; }
   .styles .current span { font-size: 17px; }
-  .scalebar { bottom: calc(max(14px, env(safe-area-inset-bottom)) + 74px); }
+  .scalebar { bottom: calc(max(14px, env(safe-area-inset-bottom)) + 112px); } /* (per sobre dels crèdits, que al mòbil fan dues línies) */
   .credits { bottom: calc(max(14px, env(safe-area-inset-bottom)) + 62px); }
   #style-list { grid-template-columns: repeat(2, 1fr); bottom: calc(max(14px, env(safe-area-inset-bottom)) + 66px); max-height: 56vh; }
   /* el desenfocament de fons és car en mòbil quan el mapa es redibuixa a sota */
@@ -185,9 +185,8 @@ html, body { background: var(--bg, #14181d); transition: background .3s; }
 }
 #style-list { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 
-/* Netlify (pla gratuït) hi posa una insígnia fixa a baix a la dreta: la interfície se n'aparta */
+/* (abans s'apartava 58 px d'una insígnia de Netlify al mòbil; amb el domini propi no n'hi ha: la barra va a baix de tot) */
 :root { --nf: 0px; }
-@media (max-width: 760px) { :root { --nf: 58px; } }
 .styles { margin-bottom: var(--nf); }
 #style-list { margin-bottom: var(--nf); }
 .scalebar, .credits { margin-bottom: var(--nf); }
