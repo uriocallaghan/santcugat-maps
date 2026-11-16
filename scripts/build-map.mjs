@@ -1896,7 +1896,7 @@ console.log('Marques vials…');
   // ---------- trànsit: trams de via entre cruïlles, amb els carrils tal com s'han pintat (scripts/lanes.mjs) ----------
   {
     const { exportLaneInput } = await import('./lanes.mjs');
-    await exportLaneInput({ roads, isCar, geo, subLine, bandOf, carWidth, carVert, rankOf, key, elements, P, RAW, OUT, SIZE });
+    await exportLaneInput({ roads, isCar, geo, subLine, bandOf, carWidth, carVert, rankOf, key, elements, P, RAW, OUT, SIZE, asphalt: [...[...SURF.road.values()].flat(), ...[...SURF.under.values()].flat(), ...SURF.gore] });
     if (process.env.LANES_ONLY) process.exit(0);
   }
   stage('ponts');

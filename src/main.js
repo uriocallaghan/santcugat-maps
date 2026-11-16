@@ -1133,7 +1133,10 @@ function frame(now = performance.now()) {
   // segon, passos d'un píxel i escaig amb vores suaus) o pels estils animats (30 fps). Al mòbil i a les captures, mai.
   const st0 = STYLES[current];
   // (i si la finestra no té el focus, res: el mapa queda obert al darrere mentre es treballa en una altra aplicació)
-  const idleEvery = !quiet && !document.hasFocus() ? 0 : st0.animate ? 31 : !quiet && !isMobile && usesClouds(st0) ? 166 : 0;
+  // (amb cotxes a la vista, les ombres dels núvols s'aturen: cada fotograma complet costa ~25 ms i feia anar els cotxes a
+  // batzegades; de tan a prop, el núvol gairebé no es mou)
+  const carsShown = carsVisible() && traffic.ready; // (carsVisible també demana lanes.bin en acostar-s'hi)
+  const idleEvery = !quiet && !document.hasFocus() ? 0 : st0.animate ? 31 : !quiet && !isMobile && usesClouds(st0) && !carsShown ? 166 : 0;
   // en parar de moure's, uns quants fotogrames més perquè l'antiparpelleig i l'oclusió convergeixin; després, res
   // (també després de cada canvi: una peça que arriba, un canvi d'estil)
   let force = false;
@@ -1143,8 +1146,9 @@ function frame(now = performance.now()) {
   if (force) dirty = true;
   const moved = view.x !== prev.x || view.z !== prev.z || view.h !== prev.h;
   // trànsit: mentre res més no canvia, els cotxes es mouen a 30 fps sobre la darrera imatge acabada (sense refer l'escena)
-  const carsOn = !quiet && document.hasFocus() && carsVisible();
-  const carsIdle = () => { if (carsOn && traffic.ready && !busy && settle === 0 && post.hasFinal && now - lastCars >= 31) carsFrame(now); };
+  const carsOn = !quiet && document.hasFocus() && carsShown;
+  // a cada fotograma de la pantalla (el moviment és llis): còpia de la imatge acabada + una crida instanciada
+  const carsIdle = () => { if (carsOn && !busy && settle === 0 && post.hasFinal && now - lastCars >= 4) carsFrame(now); };
   if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
@@ -1252,7 +1256,7 @@ const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
 function carsFrame(now, frozen = false, afterFull = false) {
   const dt = lastCars ? Math.min(0.25, (now - lastCars) / 1000) : 0;
   lastCars = now;
-  traffic.update(frozen ? 0 : dt, view, halfH * view.h * camera.aspect, halfH * view.h, shared.uPx.value, frozen);
+  traffic.update(frozen ? 0 : dt, view, halfH * view.h * camera.aspect, halfH * view.h);
   // la imatge acabada es posa a la pantalla amb un dibuix (no amb el blit de l'antiparpelleig, que alguns navegadors
   // esborren en dibuixar-hi a sobre); en moviment (sense antiparpelleig) ja s'hi ha dibuixat directament
   if (!afterFull || post.hasFinal) post.present();
@@ -1266,6 +1270,8 @@ function carsFrame(now, frozen = false, afterFull = false) {
   traffic.draw(camera, {
     depth: mode.color ? post.colorTarget.depthTexture : null, res: _res, px: shared.uPx.value, shadow: shared.uShadow.value,
     night, shade: st.shadow, tint: _tint, sat: cs.sat ?? 1,
+    // apareixen de mica en mica en acostar-s'hi (res d'aparició de cop al llindar)
+    alpha: Math.min(1, Math.max(0, (CAR_MPP - cssMpp()) / (CAR_MPP * 0.3))),
   });
 }
 function setCars(on) {
