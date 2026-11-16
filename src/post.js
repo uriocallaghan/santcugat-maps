@@ -1,0 +1,504 @@
+// Passada final. Cada estil és un "mode": un shader de pantalla que redibuixa el mapa a partir de
+//   tColor: el render il·luminat de l'escena (HDR lineal),
+//   tInfo:  què hi ha a cada píxel (identificador, alçada, ombra, edifici),
+//   tFx / tHeight / tMask: densitat d'arbres i relleu, alçada del terreny i terme municipal.
+// Tot el que té forma (cel·les, línies, punts) s'ancora a coordenades del món: no "neda" en desplaçar.
+import * as THREE from 'three';
+import { OWN_MODES } from './styles.js';
+import { cloudGLSL, lampsGLSL, treeGLSL, MOBILE } from './shaders.js';
+
+const vert = /* glsl */ `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }`;
+
+// hash i soroll de valor, compartits per la passada final, el camp i la textura de detall
+const noiseGLSL = /* glsl */ `
+float h12(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 h22(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(h12(i), h12(i + vec2(1, 0)), f.x), mix(h12(i + vec2(0, 1)), h12(i + vec2(1, 1)), f.x), f.y);
+}
+float cn(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * f * (f * (f * 6. - 15.) + 10.);
+  return mix(mix(h12(i), h12(i + vec2(1, 0)), f.x), mix(h12(i + vec2(0, 1)), h12(i + vec2(1, 1)), f.x), f.y);
+}
+`;
+const head = /* glsl */ `
+uniform sampler2D tColor, tInfo, tFx, tHeight, tMask, tDepth;
+// camp precalculat de l'estil (mode.field) a baixa resolució, i textura de detall tileable (128², 4 octaves)
+uniform sampler2D tField, tDetail;
+uniform vec3 uFieldRect;   // x0, z0 i mida (m) del camp
+vec4 fieldAt(vec2 w) { return texture2D(tField, (w - uFieldRect.xy) / uFieldRect.z); }
+vec4 detailAt(vec2 p) { return texture2D(tDetail, p); }
+uniform vec3 uCamZ;      // near, far, alçada de càmera (per passar de profunditat a alçada)
+uniform float uAO;       // força de l'oclusió ambiental entre volums (0 = cap)
+uniform float uAOJit;    // llavor del soroll de l'AO: canvia a cada fotograma només amb l'antiparpelleig (sense, quiet)
+uniform vec2 uRes;
+uniform vec4 uView;      // centre (x, z) i mitja amplada / alçada visibles, en metres
+uniform float uMpp;      // metres per píxel
+uniform float uSize;
+uniform float uHeightPx;
+uniform vec3 uBgD;       // fons fora del terme (sRGB)
+uniform vec2 uLight;     // direcció cap al sol, a la pantalla (x dreta, y amunt)
+uniform vec2 uShadowW;   // desplaçament de l'ombra per metre d'alçada, al món
+uniform vec3 uC[12];
+uniform float uP[8];
+uniform float uExposure, uContrast, uSat, uGrain, uVignette;
+uniform vec3 uTint;
+varying vec2 vUv;
+// capa opcional per sobre de tot (núvols): rgb premultiplicat en sRGB i opacitat. Es compon després de l'AO i del retall al terme.
+vec4 gOver = vec4(0.);
+
+float h12(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 h22(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(h12(i), h12(i + vec2(1, 0)), f.x), mix(h12(i + vec2(0, 1)), h12(i + vec2(1, 1)), f.x), f.y);
+}
+${cloudGLSL}
+${lampsGLSL}
+${treeGLSL}
+vec2 worldOf(vec2 uv) { return uView.xy + (uv * 2. - 1.) * uView.zw * vec2(1., -1.); }
+vec2 uvOfW(vec2 w) { return ((w - uView.xy) / uView.zw * vec2(1., -1.) + 1.) * .5; }
+vec2 texUV(vec2 w) { return vec2(w.x / uSize, 1. - w.y / uSize); }
+float maskAt(vec2 w) { return texture2D(tMask, texUV(w)).r; }
+vec3 tone(vec3 c) {
+  c *= uExposure;
+  c = c * (1. + c * .15) / (1. + c * .52) * 1.17;
+  c = mix(c, c * c * (3. - 2. * c), uContrast);
+  return pow(max(c, 0.), vec3(1. / 2.2));
+}
+vec3 colorUV(vec2 uv) { return tone(texture2D(tColor, uv).rgb); }
+vec3 colorAt(vec2 w) { return colorUV(uvOfW(w)); }
+vec4 infoUV(vec2 uv) { return texelFetch(tInfo, clamp(ivec2(uv * uRes), ivec2(0), ivec2(uRes) - 1), 0); }
+vec4 infoAt(vec2 w) { return infoUV(uvOfW(w)); }
+vec4 infoLod(vec2 w, float lod) { return textureLod(tInfo, uvOfW(w), lod); }
+int idOf(vec4 i) { return int(i.r * 255. + .5); }
+bool isBuild(int id) { return id >= 80; }
+bool isTree(int id) { return id == 64; }
+bool isWater(int id) { return id == 15 || id == 32 || id == 43; }
+bool isGreenGround(int id) { return id == 3 || id == 4 || id == 6 || id == 10 || id == 11 || id == 12 || id == 46; }
+bool isGreen(int id) { return isTree(id) || isGreenGround(id); }
+bool isRoad(int id) { return id == 40 || id == 44 || id == 50 || id == 41; }
+bool isPaved(int id) { return (id >= 33 && id <= 41) || id == 44 || id == 45 || id == 50; }
+float lumOf(vec3 c) { return dot(c, vec3(.2126, .7152, .0722)); }
+float hgt(ivec2 t) { vec3 v = texelFetch(tHeight, clamp(t, ivec2(0), ivec2(int(uHeightPx) - 1)), 0).rgb; return (v.g * 65280. + v.b * 255.) * .1; }
+float elevAt(vec2 w) {
+  vec2 uv = texUV(w) * uHeightPx - .5;
+  ivec2 i = ivec2(floor(uv)); vec2 f = fract(uv);
+  return mix(mix(hgt(i), hgt(i + ivec2(1, 0)), f.x), mix(hgt(i + ivec2(0, 1)), hgt(i + ivec2(1, 1)), f.x), f.y);
+}
+// ombra del relleu: el terreny que hi ha entre el punt i el sol el tapa (Collserola sobre les valls).
+// e0 = altitud del punt (m) més l'alçada de l'objecte; retorna 1 al sol, 0 a l'ombra.
+// min(1 − smoothstep(elev_s − s − e0)) = 1 − smoothstep(max(elev_s − s) − e0): el màxim només depèn del lloc i del sol,
+// i es precalcula un cop per estil (tRelief, ~4 m per texel). Així és una lectura en lloc de 40.
+uniform sampler2D tRelief;
+uniform float uRelief;
+float reliefHorizon(vec2 w) {
+  float H = -1e4, s = 4.;
+  for (int i = 0; i < 10; i++) { H = max(H, elevAt(w - uShadowW * s) - s); s *= 1.55; }
+  return H;
+}
+float reliefShadow(vec2 w, float e0) {
+  if (uRelief > .5) return 1. - smoothstep(-2., 6., texture2D(tRelief, texUV(w)).r - e0);
+  float sh = 1., s = 4.;
+  for (int i = 0; i < 10; i++) {
+    float d = elevAt(w - uShadowW * s) - (e0 + s);
+    sh = min(sh, 1. - smoothstep(-2., 6., d));
+    s *= 1.55;
+  }
+  return sh;
+}
+// alçada sobre el terreny de cada píxel, a partir de la profunditat del render (càmera zenital)
+float heightUV(vec2 uv) {
+  float d = texture2D(tDepth, uv).r;
+  return uCamZ.z - uCamZ.x * uCamZ.y / (uCamZ.y - d * (uCamZ.y - uCamZ.x));
+}
+// oclusió ambiental per camp d'alçades: quant tapen els volums del voltant (2 radis × 8 direccions)
+// Piràmide de l'alçada màxima (blocs de 8, 32, 128 i 512 píxels): si res dins el radi de l'oclusió no és més alt que
+// el píxel, totes les mostres donen pendent ≤ 0 i l'oclusió és exactament 1. Quatre lectures en lloc de 24.
+uniform sampler2D tMax0, tMax1, tMax2, tMax3;
+uniform float uAOSkip;
+float mx4(sampler2D t, vec2 p, float r, float B) {
+  ivec2 n = textureSize(t, 0) - 1, a = clamp(ivec2(floor((p - r) / B)), ivec2(0), n), b = clamp(ivec2(floor((p + r) / B)), ivec2(0), n);
+  return max(max(texelFetch(t, a, 0).r, texelFetch(t, ivec2(b.x, a.y), 0).r), max(texelFetch(t, ivec2(a.x, b.y), 0).r, texelFetch(t, b, 0).r));
+}
+float maxAround(vec2 uv, float r) {
+  vec2 p = uv * uRes;
+  if (r * 2. <= 8.) return mx4(tMax0, p, r, 8.);
+  if (r * 2. <= 32.) return mx4(tMax1, p, r, 32.);
+  if (r * 2. <= 128.) return mx4(tMax2, p, r, 128.);
+  if (r * 2. <= 512.) return mx4(tMax3, p, r, 512.);
+  return 1e9;
+}
+float aoAt(vec2 uv) {
+  if (uAO <= 0.) return 1.;
+  // oclusió per horitzó: a cada direcció, el pendent màxim cap als volums del costat (3 passos fins a R).
+  // Es sumen les dues direccions oposades: un pla inclinat s'anul·la (vessants nets) i la foscor baixa contínuament
+  // amb la distància al mur (sense "ecos" a distàncies fixes).
+  float h0 = heightUV(uv), occ = 0.;
+  float R = max(3.2, uMpp * 4.);
+  if (uAOSkip > .5 && maxAround(uv, R / uMpp * 1.03 + 2.) <= h0) return 1.;
+  vec2 rp = vec2(R / uMpp) / uRes;
+  // soroll de gradient intercalat, diferent a cada fotograma: l'antiparpelleig el promedia i no queden bandes
+  float jt = fract(52.9829 * fract(dot(gl_FragCoord.xy, vec2(.06711, .00584))) + fract(uAOJit * 7.31) * 61.8);
+  for (int i = 0; i < ${MOBILE ? 2 : 4}; i++) {
+    float a = (float(i) + jt) * ${MOBILE ? '1.5708' : '.7854'};
+    vec2 d = vec2(cos(a), sin(a)) * rp;
+    float t2 = 0.;
+    for (int k = 1; k <= 3; k++) {
+      float f = (float(k) - fract(jt * 3.7)) / 3. + .02;
+      // El pes baixa fins a zero al radi: abans un mur alt (pendent sempre > 2) enfosquia igual fins a R i allà es
+      // tallava de cop (una banda a 3 m de cada façana, amb el soroll del mostreig a la vora). Les dues direccions
+      // oposades se sumen a cada pas, amb el mateix pes: un pla inclinat continua anul·lant-se exactament.
+      float wf = clamp(1. - f * f, 0., 1.);
+      t2 = max(t2, (clamp((heightUV(uv + d * f) - h0) / (R * f), -2., 2.) + clamp((heightUV(uv - d * f) - h0) / (R * f), -2., 2.)) * wf);
+    }
+    occ += clamp(t2 * .5, 0., 1.);
+  }
+  return 1. - clamp(occ / ${MOBILE ? '2.' : '4.'}, 0., 1.) * .7;
+}
+// Oclusió a mitja resolució quan el radi és gran (≥ 8 píxels, és a dir, de prop): és un efecte suau i amb una quarta
+// part de les mostres n'hi ha prou. Es reconstrueix amb un filtre conjunt (bilateral) amb l'alçada: els texels de mitja
+// resolució que són a una altra alçada (un mur, un terrat) no compten, i l'enfosquiment no travessa les vores.
+uniform sampler2D tAO;
+uniform float uAOHalf;
+float aoFull(vec2 uv) {
+  if (uAOHalf < .5) return aoAt(uv);
+  vec2 hs = vec2(textureSize(tAO, 0));
+  vec2 p = uv * hs - .5, f = fract(p);
+  vec2 b = (floor(p) + .5) / hs;
+  float h0 = heightUV(uv), sw = 0., sa = 0.;
+  for (int j = 0; j <= 1; j++) for (int i = 0; i <= 1; i++) {
+    vec2 q = b + vec2(i, j) / hs;
+    float wb = (i == 0 ? 1. - f.x : f.x) * (j == 0 ? 1. - f.y : f.y) + 1e-4;
+    float w = wb / (.05 + abs(heightUV(q) - h0));
+    sa += texture2D(tAO, q).r * w; sw += w;
+  }
+  return sa / sw;
+}
+// línia antialiàsing: distància d en unitats de la funció, amb gruix en píxels
+float aaLine(float d, float fw, float px) { return 1. - smoothstep(px * .5 * fw, (px * .5 + 1.) * fw, abs(d)); }
+// mida de cel·la al món: com a mínim n píxels, arrodonida a potència de 2 perquè no salti contínuament
+float cellSize(float minMeters, float minPx) { return max(minMeters, exp2(ceil(log2(minPx * uMpp)))); }
+// retall al terme, amb ombra de l'illa sobre el fons
+vec3 finish(vec3 c, vec2 w) {
+  float m = smoothstep(.42, .58, maskAt(w));
+  float sh = smoothstep(.2, .8, maskAt(w - vec2(-1., 1.) * uMpp * 9.));
+  vec3 bg = uBgD * (1. - .16 * sh * (1. - m));
+  c = mix(bg, c, m);
+  c += (h12(gl_FragCoord.xy) - .5) * uGrain; // gra fix: amb la càmera sempre en moviment, un gra animat semblaria soroll
+  vec2 q = (vUv - .5) * vec2(uRes.x / uRes.y, 1.);
+  c *= 1. - uVignette * smoothstep(.35, 1.1, length(q));
+  c += (h12(gl_FragCoord.xy * 1.37 + 17.) - .5) / 255.; // tramat imperceptible: evita anells als degradats
+  return clamp(c, 0., 1.);
+}
+`;
+
+// ---------------------------------------------------------------------------------------------
+// Cada mode: color = necessita el render il·luminat, info = necessita la passada d'informació.
+export const MODES = {
+  // Els estils de paleta: el render il·luminat, amb to i retall
+  tone: { color: true, info: false, glsl: `
+vec3 run(vec2 uv, vec2 w) {
+  vec3 c = colorUV(uv);
+  c = mix(vec3(lumOf(c)), c, uSat) * uTint;
+  return c;
+}` },
+};
+
+// ---------------------------------------------------------------------------------------------
+// optimitzacions que es poden apagar (per comparar): ?noblit, ?noaoskip, ?norelief, o en viu amb OPT
+const _q = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
+// (la piràmide de l'oclusió queda apagada: construir-la costa més del que estalvia, mesurat amb la GPU lliure)
+export const OPT = { blit: !_q.has('noblit'), aoskip: _q.has('aoskip'), relief: !_q.has('norelief'), aohalf: !_q.has('noaohalf') };
+export function createPost(renderer, shared) {
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+  quad.frustumCulled = false;
+  const scene = new THREE.Scene();
+  scene.add(quad);
+  const cam = new THREE.Camera();
+  const C = Array.from({ length: 12 }, () => new THREE.Vector3());
+  const uniforms = {
+    tRelief: { value: null }, uRelief: { value: 0 },
+    tAO: { value: null }, uAOHalf: { value: 0 },
+    tMax0: { value: null }, tMax1: { value: null }, tMax2: { value: null }, tMax3: { value: null }, uAOSkip: { value: 0 },
+    tColor: { value: null }, tInfo: { value: null }, tFx: { value: null }, tHeight: { value: null }, tMask: { value: null }, tDepth: { value: null },
+    uCamZ: { value: new THREE.Vector3(1, 2, 1) }, uAO: { value: 0 }, uAOJit: { value: 0 },
+    uRes: { value: new THREE.Vector2() }, uView: { value: new THREE.Vector4() }, uMpp: { value: 1 }, uSize: shared.uSize, uHeightPx: shared.uHeightPx,
+    uBgD: { value: new THREE.Vector3() }, uLight: { value: new THREE.Vector2() }, uShadowW: shared.uShadow,
+    uC: { value: C }, uP: { value: [0, 0, 0, 0, 0, 0, 0, 0] },
+    uExposure: { value: 1 }, uContrast: { value: 0.28 }, uSat: { value: 1 }, uGrain: { value: 0 }, uVignette: { value: 0 }, uTime: shared.uTime, uCloud: shared.uCloud, uCloudOff: shared.uCloudOff, uCloudTex: shared.uCloudTex, uCloudRect: shared.uCloudRect, uLampTex: shared.uLampTex, uLampPx: shared.uLampPx, uLampList: shared.uLampList, uLampListOn: shared.uLampListOn,
+    uTint: { value: new THREE.Vector3(1, 1, 1) },
+    tField: { value: null }, tDetail: { value: null }, uFieldRect: { value: new THREE.Vector3(0, 0, 1) },
+  };
+  const mats = {};
+  const matFor = (mode) =>
+    (mats[mode] ??= new THREE.ShaderMaterial({
+      vertexShader: vert,
+      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); vec3 c = run(vUv, w); c *= mix(1., aoFull(vUv), uAO); c = finish(c, w); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, 1.); }`,
+      uniforms, depthTest: false, depthWrite: false,
+    }));
+  Object.assign(MODES, OWN_MODES);
+
+  // ---- Camp precalculat (mode.field): una textura petita que cobreix la vista amb marge, recalculada a cada fotograma.
+  // L'estil hi posa el que és car i suau (forma dels núvols, llum cap al sol...) i la passada final només hi llegeix.
+  const FPX = MOBILE ? 192 : 256;   // 256² RGBA8 = 256 KB (192² = 144 KB al mòbil): el camp és suau, el detall el posa la textura de 128²
+  // (un estil pot demanar-ne més resolució amb fieldPx; una textura per mida)
+  const fieldRTs = new Map();
+  const fieldRTof = (px) => {
+    if (!fieldRTs.has(px)) fieldRTs.set(px, new THREE.WebGLRenderTarget(px, px, { type: THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false }));
+    return fieldRTs.get(px);
+  };
+  uniforms.tField.value = fieldRTof(FPX).texture;
+  let fieldKey = '';
+  const fieldRect = new THREE.Vector3();
+  const fieldU = { uTime: shared.uTime, uCloudOff: shared.uCloudOff, uShadowW: shared.uShadow, uP: uniforms.uP, uRect: { value: fieldRect }, tDetail: uniforms.tDetail, uMppF: { value: 1 } };
+  const fieldMats = {};
+  const fieldHead = /* glsl */ `
+uniform float uTime; uniform vec2 uCloudOff, uShadowW; uniform float uP[8]; uniform vec3 uRect; uniform float uMppF;
+uniform sampler2D tDetail;
+varying vec2 vUv;
+${noiseGLSL}
+`;
+  const fieldMat = (mode) => (fieldMats[mode] ??= new THREE.ShaderMaterial({
+    uniforms: fieldU, vertexShader: vert, depthTest: false, depthWrite: false,
+    fragmentShader: fieldHead + MODES[mode].field + '\nvoid main() { gl_FragColor = field(uRect.xy + vUv * uRect.z); }',
+  }));
+  function renderField(mode, view, halfW, halfH) {
+    // mida quantitzada (salts de 2^¼) i origen ajustat a la graella de texels: el camp no tremola en moure's
+    const px = MODES[mode].fieldPx ? Math.round(MODES[mode].fieldPx * (MOBILE ? 0.75 : 1)) : FPX;
+    const want = 2 * Math.max(halfW, halfH) + 2 * (MODES[mode].fieldMargin ?? 2500);
+    const size = Math.pow(2, Math.ceil(Math.log2(want) * 4) / 4), tx = size / px;
+    fieldRect.set(Math.floor((view.x - size / 2) / tx) * tx, Math.floor((view.z - size / 2) / tx) * tx, size);
+    const rt = fieldRTof(px);
+    uniforms.tField.value = rt.texture;
+    uniforms.uFieldRect.value.copy(fieldRect);
+    // el mateix camp que el fotograma anterior (mateixa zona, mateix moment i mateix sol): no cal tornar-lo a calcular
+    const key = mode + ':' + px + ':' + fieldRect.x + ':' + fieldRect.y + ':' + size + ':' + fieldU.uTime.value + ':' + fieldU.uCloudOff.value.x + ':' + fieldU.uShadowW.value.x + ':' + uniforms.uP.value.join(',');
+    if (key === fieldKey) return;
+    fieldKey = key;
+    fieldU.uMppF.value = tx;
+    quad.material = fieldMat(mode);
+    renderer.setRenderTarget(rt); renderer.render(scene, cam);
+  }
+  // ---- Textura de detall: 128² RGBA, tileable, amb mipmaps (de lluny es fon sola, sense parpelleig). Es genera un cop.
+  // R, G, A: "bombolles" (Worley invertit) de 4, 8 i 16 cel·les per tessel·la; B: fbm de 8 (vels i filaments).
+  const detailRT = new THREE.WebGLRenderTarget(128, 128, { type: THREE.UnsignedByteType, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping,
+    generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+  quad.material = new THREE.ShaderMaterial({ vertexShader: vert, depthTest: false, depthWrite: false, fragmentShader: /* glsl */ `
+varying vec2 vUv;
+${noiseGLSL}
+float wor(vec2 p, float P) {
+  vec2 i = floor(p), f = fract(p); float m = 9.;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 g = vec2(x, y); vec2 o = h22(mod(i + g, P) + 3.7);
+    m = min(m, length(g + o - f));
+  }
+  return clamp(1. - m, 0., 1.);
+}
+float vnT(vec2 p, float P) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(h12(mod(i, P)), h12(mod(i + vec2(1, 0), P)), f.x), mix(h12(mod(i + vec2(0, 1), P)), h12(mod(i + vec2(1, 1), P)), f.x), f.y);
+}
+void main() {
+  vec2 u = vUv;
+  float r = wor(u * 4., 4.) * .75 + wor(u * 8., 8.) * .25;
+  float g = wor(u * 8., 8.) * .7 + wor(u * 16., 16.) * .3;
+  float b = vnT(u * 8., 8.) * .5 + vnT(u * 16., 16.) * .3 + vnT(u * 32., 32.) * .2;
+  float a = wor(u * 16., 16.) * .7 + wor(u * 32., 32.) * .3;
+  gl_FragColor = vec4(r, g, b, a);
+}` });
+  renderer.setRenderTarget(detailRT); renderer.render(scene, cam); renderer.setRenderTarget(null);
+  uniforms.tDetail.value = detailRT.texture;
+  // antiparpelleig temporal: cada fotograma es barreja amb l'anterior reprojectat al món (la càmera només es desplaça
+  // i fa zoom), limitat al rang de colors del veïnat del píxel perquè no deixi rastres. Treu el centelleig del balanceig.
+  const taaU = { tCur: { value: null }, tHist: { value: null }, uView: uniforms.uView, uViewPrev: { value: new THREE.Vector4() }, uRes: uniforms.uRes, uBlend: { value: 0 } };
+  const taaMat = new THREE.ShaderMaterial({ uniforms: taaU, vertexShader: vert, depthTest: false, depthWrite: false, fragmentShader: `
+uniform sampler2D tCur, tHist; uniform vec4 uView, uViewPrev; uniform vec2 uRes; uniform float uBlend; varying vec2 vUv;
+// historial amb Catmull-Rom (5 lectures): la lectura bilineal es tornava a filtrar a cada fotograma i, amb la càmera
+// sempre en moviment, acumulava desenfocament
+vec3 histCR(vec2 uv) {
+  vec2 sp = uv * uRes, tp = floor(sp - .5) + .5, f = sp - tp;
+  vec2 w0 = f * (-.5 + f * (1. - .5 * f)), w1 = 1. + f * f * (-2.5 + 1.5 * f), w2 = f * (.5 + f * (2. - 1.5 * f)), w3 = f * f * (-.5 + .5 * f);
+  vec2 w12 = w1 + w2, tc12 = (tp + w2 / w12) / uRes, tc0 = (tp - 1.) / uRes, tc3 = (tp + 2.) / uRes;
+  vec3 r = texture2D(tHist, vec2(tc12.x, tc0.y)).rgb * w12.x * w0.y
+    + texture2D(tHist, vec2(tc0.x, tc12.y)).rgb * w0.x * w12.y + texture2D(tHist, tc12).rgb * w12.x * w12.y + texture2D(tHist, vec2(tc3.x, tc12.y)).rgb * w3.x * w12.y
+    + texture2D(tHist, vec2(tc12.x, tc3.y)).rgb * w12.x * w3.y;
+  float n = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return max(r / n, 0.);
+}
+void main() {
+  vec3 c = texture2D(tCur, vUv).rgb, mn = c, mx = c;
+  vec2 px = 1. / uRes;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    if (i == 0 && j == 0) continue;
+    vec3 s = texture2D(tCur, vUv + vec2(i, j) * px).rgb; mn = min(mn, s); mx = max(mx, s);
+  }
+  vec2 w = uView.xy + (vUv * 2. - 1.) * uView.zw * vec2(1., -1.);
+  vec2 pu = ((w - uViewPrev.xy) / uViewPrev.zw * vec2(1., -1.) + 1.) * .5;
+  float ok = step(0., pu.x) * step(pu.x, 1.) * step(0., pu.y) * step(pu.y, 1.);
+  vec3 h = clamp(histCR(pu), mn, mx);
+  gl_FragColor = vec4(mix(c, h, uBlend * ok), 1.);
+}` });
+  const copyU = { t: { value: null } };
+  const copyMat = new THREE.ShaderMaterial({ uniforms: copyU, vertexShader: vert, depthTest: false, depthWrite: false,
+    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main() { gl_FragColor = texture2D(t, vUv); }' });
+  let outRT, hist = [], hi = 0, histValid = false;
+  const prevView = new THREE.Vector4();
+  // alguns mòbils no poden dibuixar en coma flotant: llavors el render il·luminat va en 8 bits
+  const halfOk = renderer.extensions.has('EXT_color_buffer_half_float') || renderer.extensions.has('EXT_color_buffer_float');
+  let colorRT, infoRT;
+  // MSAA 4× només a densitats baixes: a 1,5× o més els píxels ja són prou petits (i el MSAA de coma flotant amb
+  // profunditat és la part més cara del render: memòria ×4 i resolució de color i profunditat a cada fotograma).
+  // Els jocs de textures es guarden per mida: en passar de la resolució de moviment a la de repòs (i tornar) no es
+  // tornen a crear, així el canvi no costa res.
+  const sets = new Map();
+  function makeSet(s, msaa) {
+    const colorRT = new THREE.WebGLRenderTarget(s.x, s.y, { type: halfOk ? THREE.HalfFloatType : THREE.UnsignedByteType, samples: msaa ? 4 : 0, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    // profunditat del render il·luminat: serveix per a l'oclusió ambiental
+    colorRT.depthTexture = new THREE.DepthTexture(s.x, s.y, THREE.UnsignedIntType);
+    const o = { type: THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
+    return {
+      colorRT, outRT: new THREE.WebGLRenderTarget(s.x, s.y, o),
+      hist: [new THREE.WebGLRenderTarget(s.x, s.y, o), new THREE.WebGLRenderTarget(s.x, s.y, o)],
+      infoRT: new THREE.WebGLRenderTarget(s.x, s.y, { type: THREE.UnsignedByteType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }),
+    };
+  }
+  function resize() {
+    const s = renderer.getDrawingBufferSize(new THREE.Vector2());
+    const msaa = renderer.getPixelRatio() < 1.5;
+    const key = s.x + 'x' + s.y + (msaa ? 'm' : '');
+    let set = sets.get(key);
+    if (!set) {
+      // només es guarden dues mides (repòs i moviment): les altres (canvis de finestra) s'alliberen
+      if (sets.size >= 2) for (const [k, v] of sets) { if (v === cur) continue; v.colorRT.dispose(); v.outRT.dispose(); v.infoRT.dispose(); for (const h of v.hist) h.dispose(); sets.delete(k); break; }
+      set = makeSet(s, msaa); sets.set(key, set);
+    }
+    cur = set;
+    ({ colorRT, outRT, hist, infoRT } = set);
+    histValid = false;
+    uniforms.uRes.value.copy(s);
+  }
+  let cur = null;
+  // ---- Piràmide de l'alçada màxima per a l'oclusió (vegeu maxAround); només amb textures de coma flotant de 32 bits:
+  // amb 16 bits el màxim arrodonit per sota podria saltar-se una oclusió de veritat
+  const maxOk = renderer.extensions.has('EXT_color_buffer_float');
+  const maxRT = [], maxMat = [];
+  const maxU = { tDepth: uniforms.tDepth, uCamZ: uniforms.uCamZ, tSrc: { value: null }, uN: { value: 8 } };
+  maxMat[0] = new THREE.ShaderMaterial({ uniforms: maxU, vertexShader: vert, depthTest: false, depthWrite: false, fragmentShader: `
+uniform sampler2D tDepth; uniform vec3 uCamZ; varying vec2 vUv;
+float hOf(float d) { return uCamZ.z - uCamZ.x * uCamZ.y / (uCamZ.y - d * (uCamZ.y - uCamZ.x)); }
+void main() {
+  ivec2 o = ivec2(gl_FragCoord.xy) * 8, n = textureSize(tDepth, 0) - 1;
+  float m = -1e9;
+  for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) m = max(m, hOf(texelFetch(tDepth, min(o + ivec2(i, j), n), 0).r));
+  gl_FragColor = vec4(m, 0., 0., 1.);
+}` });
+  maxMat[1] = new THREE.ShaderMaterial({ uniforms: maxU, vertexShader: vert, depthTest: false, depthWrite: false, fragmentShader: `
+uniform sampler2D tSrc; varying vec2 vUv;
+void main() {
+  ivec2 o = ivec2(gl_FragCoord.xy) * 4, n = textureSize(tSrc, 0) - 1;
+  float m = -1e9;
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) m = max(m, texelFetch(tSrc, min(o + ivec2(i, j), n), 0).r);
+  gl_FragColor = vec4(m, 0., 0., 1.);
+}` });
+  function sizeMax() {
+    const s = uniforms.uRes.value;
+    [8, 32, 128, 512].forEach((B, k) => {
+      const w = Math.ceil(s.x / B), h = Math.ceil(s.y / B);
+      if (maxRT[k]?.width === w && maxRT[k]?.height === h) return;
+      maxRT[k]?.dispose();
+      maxRT[k] = new THREE.WebGLRenderTarget(w, h, { type: THREE.FloatType, format: THREE.RedFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false });
+      uniforms['tMax' + k].value = maxRT[k].texture;
+    });
+  }
+  let aoRT = null;
+  const aoMat = new THREE.ShaderMaterial({ uniforms, vertexShader: vert, depthTest: false, depthWrite: false,
+    fragmentShader: head + '\nvoid main() { gl_FragColor = vec4(aoAt(vUv), 0., 0., 1.); }' });
+  function buildAO() {
+    const s = uniforms.uRes.value, w = Math.ceil(s.x / 2), h = Math.ceil(s.y / 2);
+    if (!aoRT || aoRT.width !== w || aoRT.height !== h) {
+      aoRT?.dispose();
+      aoRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.UnsignedByteType, format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+      uniforms.tAO.value = aoRT.texture;
+    }
+    quad.material = aoMat;
+    renderer.setRenderTarget(aoRT); renderer.render(scene, cam);
+  }
+  function buildMax() {
+    sizeMax();
+    for (let k = 0; k < 4; k++) {
+      if (k) maxU.tSrc.value = maxRT[k - 1].texture;
+      quad.material = maxMat[k ? 1 : 0];
+      renderer.setRenderTarget(maxRT[k]); renderer.render(scene, cam);
+    }
+  }
+  resize();
+  // ---- Horitzó del relleu precalculat (vegeu reliefShadow): es refà quan canvia el sol o arriba l'alçada del terreny
+  const fl = renderer.extensions.has('EXT_color_buffer_float');
+  let reliefRT = null, reliefKey = '';
+  const reliefMat = new THREE.ShaderMaterial({ uniforms, vertexShader: vert, depthTest: false, depthWrite: false,
+    fragmentShader: head + `\nvoid main() { vec2 w = vec2(vUv.x, 1. - vUv.y) * uSize; gl_FragColor = vec4(reliefHorizon(w), 0., 0., 1.); }` });
+  function bakeRelief(needed) {
+    const px = uniforms.uHeightPx.value;
+    if (!needed || px < 2 || !uniforms.tHeight.value) { uniforms.uRelief.value = 0; return; }
+    const sw = uniforms.uShadowW.value, key = px + ':' + sw.x.toFixed(5) + ':' + sw.y.toFixed(5);
+    if (key === reliefKey) { uniforms.uRelief.value = 1; return; }
+    const n = Math.min(4096, px);
+    if (!reliefRT || reliefRT.width !== n) {
+      reliefRT?.dispose();
+      reliefRT = new THREE.WebGLRenderTarget(n, n, { type: fl ? THREE.FloatType : THREE.HalfFloatType, format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+    }
+    uniforms.uRelief.value = 0;
+    quad.material = reliefMat;
+    renderer.setRenderTarget(reliefRT); renderer.render(scene, cam); renderer.setRenderTarget(null);
+    uniforms.tRelief.value = reliefRT.texture; uniforms.uRelief.value = 1; reliefKey = key;
+  }
+  return {
+    _matFor: matFor, _quadScene: scene, _cam: cam, _quad: quad,
+    bakeRelief,
+    uniforms, resize, MODES,
+    get colorTarget() { return colorRT; },
+    get infoTarget() { return infoRT; },
+    compile(mode) { quad.material = matFor(mode); renderer.compile(scene, cam); },
+    resetHistory() { histValid = false; },
+    render(mode, view, halfW, halfH, time, camZ, ao, taa) {
+      if (MODES[mode].field) renderField(mode, view, halfW, halfH);
+      uniforms.tColor.value = colorRT.texture;
+      uniforms.tInfo.value = infoRT.texture;
+      uniforms.tDepth.value = colorRT.depthTexture;
+      uniforms.uView.value.set(view.x, view.z, halfW, halfH);
+      uniforms.uMpp.value = (2 * halfH) / uniforms.uRes.value.y;
+      uniforms.uTime.value = time;
+      uniforms.uAOJit.value = taa ? time : 0;
+      uniforms.uCamZ.value.copy(camZ);
+      uniforms.uAO.value = MODES[mode].color ? ao : 0; // sense render il·luminat no hi ha profunditat
+      uniforms.uAOSkip.value = 0;
+      uniforms.uRelief.value = OPT.relief && reliefKey ? 1 : 0;
+      if (maxOk && uniforms.uAO.value > 0 && OPT.aoskip) { buildMax(); uniforms.uAOSkip.value = 1; }
+      // radi de l'oclusió en píxels (el mateix càlcul que aoAt): de prop, a mitja resolució
+      uniforms.uAOHalf.value = 0;
+      if (uniforms.uAO.value > 0 && OPT.aohalf && Math.max(3.2, uniforms.uMpp.value * 4) / uniforms.uMpp.value >= 8) { buildAO(); uniforms.uAOHalf.value = 1; }
+      quad.material = matFor(mode);
+      if (!taa) { renderer.setRenderTarget(null); renderer.render(scene, cam); histValid = false; return; }
+      renderer.setRenderTarget(outRT);
+      renderer.render(scene, cam);
+      const next = hist[hi ^ 1];
+      taaU.tCur.value = outRT.texture; taaU.tHist.value = hist[hi].texture;
+      taaU.uViewPrev.value.copy(histValid ? prevView : uniforms.uView.value);
+      taaU.uBlend.value = histValid ? 0.75 : 0;
+      quad.material = taaMat;
+      renderer.setRenderTarget(next); renderer.render(scene, cam);
+      // a la pantalla: còpia directa del framebuffer (blit), sense una altra passada de shader
+      const gl = renderer.getContext(), fb = renderer.properties.get(next).__webglFramebuffer;
+      if (gl.blitFramebuffer && fb && OPT.blit) {
+        const w = next.width, h = next.height;
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        renderer.resetState(); // three no sap que hem tocat els framebuffers
+      } else { copyU.t.value = next.texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam); }
+      prevView.copy(uniforms.uView.value); hi ^= 1; histValid = true;
+    },
+  };
+}

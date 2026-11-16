@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ca">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Sant Cugat des de dalt</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%2314181d%22/%3E%3Cpath d=%22M8 22h16M11 18h10M14 14h4%22 stroke=%22%23e8c79a%22 stroke-width=%222.4%22 stroke-linecap=%22round%22/%3E%3C/svg%3E" />
+    <meta name="description" content="Sant Cugat del Vallès i Collserola vistos des de dalt, reconstruïts a partir de dades obertes." />
+    <link rel="preload" href="/data/fx_r.webp?v=__DATA_V__" as="fetch" crossorigin />
+    <link rel="preload" href="/data/fx_gb.webp?v=__DATA_V__" as="fetch" crossorigin />
+    
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+    <div class="scalebar"><i id="scale" data-label=""></i></div>
+
+    <nav class="styles" aria-label="Estils del mapa">
+      <button id="prev" class="arrow" aria-label="Estil anterior">&#8249;</button>
+      <button id="style-toggle" class="current" aria-label="Llista d'estils">
+        <b id="style-num"></b>
+        <span id="style-name"></span>
+        <small id="style-sub"></small>
+      </button>
+      <button id="next" class="arrow" aria-label="Estil següent">&#8250;</button>
+      <button id="fav" class="mark" aria-label="Preferit (F)" title="Preferit (F)">&#9734;</button>
+      <button id="out" class="mark" aria-label="Descarta (X)" title="Descarta (X)">&#10005;</button>
+    </nav>
+    <div id="style-list" aria-label="Tots els estils">
+      <div class="list-bar">
+        <button data-f="all" class="on">Tots</button><button data-f="fav">Preferits</button><button data-f="out">Descartats</button>
+        <button id="copy" class="copy">Copia la tria</button>
+      </div>
+      <div id="style-items" role="listbox"></div>
+    </div>
+
+    <footer class="credits">
+      Reconstrucció a partir de dades © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> , arbres i espais verds de l'<a href="https://geociutat.santcugat.cat" target="_blank" rel="noopener">Ajuntament de Sant Cugat</a> i relleu © <a href="https://www.icgc.cat" target="_blank" rel="noopener">ICGC</a>
+    </footer>
+
+    <div id="loader"><div class="bar"><i></i></div><p>Carregant el territori…</p></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

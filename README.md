@@ -1,0 +1,110 @@
+# Sant Cugat des de dalt
+
+Sant Cugat i Collserola vistos des de dalt, **reconstruïts a partir de dades** (sense cap fotografia): 135.000 volums d'edifici i 8.000 piscines del cadastre (INSPIRE), carrers, usos del sòl i arbres d'OpenStreetMap, i relleu de 5 m de l'ICGC. Render zenital amb Three.js i shaders propis.
+
+```bash
+npm install
+npm run dev          # http://localhost:5173
+npm run build        # web estàtica a dist/
+```
+
+## Dades
+
+```bash
+npm run data:fetch   # relleu (ICGC) i capes d'OSM a data-raw/ (no es versiona)
+npm run data:build   # genera public/data/ (i el comprimeix: scripts/pack-data.mjs)
+```
+
+`node scripts/fetch-santcugat.mjs` baixa del geoportal de l'Ajuntament (geociutat.santcugat.cat) l'inventari d'arbres (41.964) i els espais verds a `data-raw/santcugat/`.
+
+- Via del tren: esplanada, balast, travesses cada 60 cm i carrils amb l'ample real; andanes; pals de catenària cada 50 m (capa de prop).
+- Fletxes de sentit a cada carril (abans de la cruïlla i en entrar al tram), a més de les de `turn:lanes`.
+- Mobiliari en 3D a la capa de prop (`RD.props` a `scripts/roofs.mjs`, tipus 9): fanals d'OSM amb el braç cap a la calçada, bancs, papereres, fonts, contenidors, marquesines i pals de parada, pilones.
+- Gespa: els parcs i prats d'OSM i els espais verds municipals són polígons de vora nítida (rol `garden`), no el ràster de 4 m.
+Base topogràfica municipal 1:500 (`data-raw/santcugat-carto/carto_sc.gpkg`, 659 MB, del núvol públic de l'Ajuntament: `https://elnuvol.santcugat.cat/s/ZxCFlZ9QXA8fZOK`, carpeta «Geopackage»). `node scripts/carto.mjs` n'extreu `data-raw/santcugat/carto.json` (fanals per tipus, arbres, papereres, pilones, senyals, pals, contenidors, bancs, tapes, embornals i fletxes pintades) i `carto_streets.json` (voreres, illes, escocells, passos de vianants, franges i línies pintades). Si hi són, substitueixen el que es deduïa d'OSM: la calçada és l'espai entre les voreres i les illes reals (`realSurfaces` a `scripts/streets.mjs`), la vorada n'és el contorn, i les marques vials són les pintades. `STREETS=0` torna als carrers deduïts.
+
+- `cover.webp`: color del sòl per usos (bosc, camps, prats, parcs, zones urbanes…), a 4 m/px.
+- `fx.webp`: densitat d'arbres (R) i ombrejat del relleu (G).
+- `flat.bin`: carrers amb voreres, camins, vies del tren, marques vials, rieres i piscines, en ordre de pintat.
+- `b_x_z.bin`: edificis en 36 peces de 2 km, amb les plantes reals de cada volum, teulades de teula a quatre aigües o terrats amb volums de coberta.
+
+El cadastre es baixa a mà a `data-raw/catastro/` (un zip per municipi, del servei ATOM d'INSPIRE Buildings) i es descomprimeix a `data-raw/catastro/x/<codi>/`. El servidor no envia el certificat intermedi de la FNMT; cal afegir-lo al bundle de CA per verificar la connexió.
+
+- `r_x_z.bin`: detall de coberta (carenes, ràfecs, xemeneies, aparells d'aire, dipòsits, claraboies, lluernes de nau), generat a `scripts/roofs.mjs`; només es dibuixa de prop (càmera per sota de ~2.500 m).
+
+Direcció de les cobertes (`scripts/roofdir.mjs`): el dibuix de teules i planxa es col·loca amb la coordenada «al llarg del pendent». Treure aquesta direcció de la normal calculada per píxel no serveix: amb coordenades de fins a 12 km, un error de mil·lèsimes de grau desplaça el dibuix metres i les fileres surten com a soroll. Per això cada cara de coberta de teula o de planxa porta la direcció del pendent al byte d'oclusió del vèrtex (256 passos; triangles coplanars veïns comparteixen direcció) i el visor en calcula les coordenades del dibuix per vèrtex. `map.json` ho indica amb `roofAz`. El pas s'aplica en generar les peces i també es pot aplicar a peces ja generades amb `node scripts/roofdir.mjs`.
+
+Les malles es comprimeixen amb meshoptimizer. Les coordenades X/Z de tota la geometria es guarden amb passos de 7,6 mm: cada vèrtex porta la peça de 500 m on cau (1 byte per eix) i la posició dins la peça (16 bits) (`scripts/config.mjs`, `qvx`).
+
+Carrers (`scripts/streets.mjs`): la calçada és la unió de polígons (Clipper) de totes les franges i cantonades arrodonides; el seu contorn, simplificat una sola vegada (3 cm), dona la vora de la calçada, la vora interior de la vorera, la vorada (18 cm cap a fora, on hi ha vorera o una illa) i la rigola (35 cm cap a dins). Piscines: coronament i aigua amb desplaçaments exactes de Clipper (cantonades en mitra). L'àrea és a `scripts/config.mjs` i la paleta de colors a `scripts/build-map.mjs`.
+
+## Mòbil
+
+- La capa plana va en peces de 1,2 km (`scripts/flattiles.mjs`): la base (calçades, voreres, jardins, piscines) es baixa per les peces de la vista inicial i la resta després; el detall (marques, vorades, rigoles, travesses, tapes) només per sota de 4.500 m i es dibuixa per sota de 3.700 m. Cada vèrtex porta el nivell de pintat com a profunditat, així que les peces es dibuixen en qualsevol ordre, es retallen fora de la vista i el sòl no s'ombreja sota els carrers.
+- Al mòbil: sense balanceig ni redibuix en repòs (només uns fotogrames en parar perquè l'antiparpelleig convergeixi), detall de cobertes i mobiliari per sota de 1.300 m, com a molt 16 peces de detall a la memòria, i les còpies de les malles a JavaScript s'alliberen en pujar-les a la GPU.
+- `node scripts/bench-mobile.mjs` mesura com un iPhone (390×844 a 3×, 20 Mbps): primer mapa 2,2 s i 3,9 MB (abans ~9 s i 21 MB).
+
+## Estils
+
+Hi ha 42 estils, **un fitxer per estil** a `src/estils/NN-id.js` (l'ordre és el del prefix, agrupat per categories a `src/categories.js`; el número que es veu és la posició). Cada fitxer combina paràmetres de l'escena il·luminada (sol, colors, arbres, edificis) i, si cal, una passada final pròpia en GLSL. El contracte complet i les ajudes disponibles (incloses les ombres del relleu i els estils animats) són a [`src/estils/README.md`](src/estils/README.md). Si un fitxer té un error, només cau aquell estil. Els estils retirats es guarden a `data-raw/estils-retirats/`.
+
+- Maqueta · Paper retallat · Guix · Neu · Llums de l'espai · Hora daurada · Illa de calor · Píxel · Núvols · Hora blava · Concurs · Permeable · Campanya · Alba daurada · Daurada suau · Ciutat verda · Ciutat bosc · Mediterrani · Utopia verda · Estiu verd · Llum de maig · Tarda de juliol · Hivern clar · Capvespre rosa · Alba rosada · Nit càlida · Capvespre rosat · Capvespre d'arquitecte · Lumen · Després de la pluja · Pluja de nit · Boira a la vall · Ombra de Collserola · Tardor · Arbres en flor · Verd de Ghibli · Calitja d'agost · Lluna i fanals · Nevada de nit · Posta de foc · Gebrada · Dissabte al matí · Contrallum · Primera llum · Tempesta que passa · Cúmuls
+
+Per comparar píxels, mesurar A/B o caçar errors de shader: `node scripts/probe.mjs '<json>'` (les instruccions són a la capçalera del fitxer). Les captures d'un sol fotograma mostren el soroll de l'oclusió ambiental sense convergir; per veure el que es veu en repòs cal dibuixar uns quants fotogrames abans.
+
+Per provar un estil sense navegador: `node scripts/shot-server.mjs` (amb `npm run dev` en marxa) i `node scripts/shot.mjs <id> [x z h]`, que desa una captura a `shots/` i mesura el temps per fotograma.
+
+Per fer-ho possible, l'escena es dibuixa també en una **passada d'informació**: cada píxel guarda el tipus de superfície, l'alçada, si és a l'ombra i si és edifici. Els modes llegeixen aquesta informació (i el render il·luminat, si en necessiten) i redibuixen el mapa. Totes les cel·les, punts i línies s'ancoren a coordenades del món, perquè no "nedin" en desplaçar.
+
+Es canvia d'estil amb les fletxes de la barra inferior, amb ← → del teclat, obrint la llista, o amb l'àncora de l'URL (`#neu`, `#daurada`…). Amb ☆ (o `F`) es marca un preferit i amb ✕ (o `X`) es descarta; els descartats se salten. La llista té filtres (tots, preferits, descartats) i el botó «Copia la tria» copia la tria al porta-retalls. Tot es desa al navegador.
+
+## Àrea
+
+Només es mostra el **terme municipal de Sant Cugat** (límit d'OSM, `data-raw/osm_muni.json`). Les dades d'edificis i arbres es retallen al terme en generar-les, i el visor fa la resta amb una màscara (`mask.webp`). La càmera no pot sortir del terme ni allunyar-se més del que cal per veure'l sencer.
+
+## Com es dibuixa
+
+1. Sòl: color per usos, amb soroll a diverses escales, ombrejat del relleu i oclusió ambiental al voltant dels edificis.
+2. Carrers, voreres, aparcaments, pistes i piscines (geometria plana). De lluny, els camins es fonen amb el sòl.
+   Boques de túnel: llosa de formigó sobre els primers 6 m, parets i murs d'ala a la trinxera (fan l'ombra que entra al túnel). Coronaments de piscina d'1 m de gruix constant.
+3. Arbres procedurals: cada cel·la de 4,6 m pot tenir una copa segons la densitat, amb llum i ombra pròpies. De lluny es passa a un to mitjà. A més dels usos del sòl i dels arbres d'OSM, les copes que es veuen a l'ortofoto (places, rambles, voreres, jardins) també hi posen arbres, on són de debò.
+4. Edificis amb sol de tarda del sud-oest a 40°. Les ombres surten d'un mapa d'ombres de 4096 px que s'ajusta a la zona visible i cauen sobre terra, carrers, arbres i altres teulades.
+
+Estil de maqueta: edificis quasi monocroms (crema, gris clar, teula pàl·lida), verds oliva, asfalt gris blavós, i la forma la donen les ombres. No hi ha postprocés; la corba de to es fa a cada shader.
+
+Vista d'helicòpter: la càmera es balanceja molt lentament (mig per cent de l'alçada com a molt) i els núvols passen fent ombra, així que es dibuixa contínuament (al mòbil, en repòs, a 30 fps). El zoom amb la roda és suau; el desplaçament és directe. `?quiet` (i les captures automàtiques) treuen el balanceig.
+
+Les ombres del sol fan servir un mapa d'ombres ajustat a la vista tal com la veu el sol, amb comparació per maquinari i 3×3 lectures (vores suaus). Els fanals són reals (`lamps.webp`). Els arbres tenen grumolls de fulles i llum a contrallum de prop, i de lluny un relleu de capçades que no perd detall.
+
+Càrrega: els binaris es serveixen comprimits amb gzip (`*.bin.gz`, descomprimits amb `DecompressionStream`), `fx` va en dues parts (`fx_r.webp` sense pèrdua i `fx_gb.webp`) que es combinen a la GPU, el detall de cobertes només es baixa per a les peces que es veuen de prop i l'alçada del terreny només quan l'estil la necessita. A 30 Mbps el mapa surt en ~2,6 s i tots els edificis hi són en ~5 s.
+
+Les teulades de planta irregular es fan amb l'esquelet recte sobre la planta real (aiguavessos i llimes); una teulada feta sobre el rectangle i retallada no es fa servir si deixaria una paret de més de 60 cm per sobre del ràfec. Les teules tenen relleu (normal pertorbada: canals i esglaó de filera).
+
+Cobertes amb material real per edifici (teula, rajola catalana, tela asfàltica, grava, planxa; `roofReal`), oclusió ambiental entre volums calculada amb la profunditat (`ssao`) i antiparpelleig temporal reprojectat (`?notaa` el desactiva).
+
+Robustesa:
+
+- La mida del píxel a terra és una dada (`uPx`), no una derivada de pantalla: la càmera és zenital i no gira, i `fwidth` de coordenades de quilòmetres té soroll de coma flotant de prop.
+- La caixa del mapa d'ombres arriba fins al volum més alt que pot fer ombra dins la vista (segons les peces d'1 km), i el pla proper de la càmera mai no talla el volum més alt.
+- L'oclusió ambiental entre volums perd força amb la distància fins a zero al radi (sense banda ni soroll a 3 m de les façanes) i un pla inclinat s'anul·la exactament.
+- Tanques, bardisses i mobiliari que queden sota una capçada no es dibuixen per sobre (es compara amb la textura d'alçada de capçades).
+- El detall de cobertes apareix quan un píxel fa menys de ~0,85 m a terra (entre 2.500 i 4.200 m d'alçada segons la pantalla), no a una alçada fixa.
+- Càrrega: reintents amb espera creixent; una peça que no arriba no atura la resta; les precàrregues de l'`index.html` porten la mateixa versió que les peticions del visor (sense, `flat.bin.gz` es baixava dues vegades); si la GPU perd el context, la pàgina es recarrega.
+- Passos a diferent nivell: un túnel de menys de 26 m és un pas sota un pont (es dibuixa a cel obert, sense boques); els ponts del tren i les passeres es tornen a pintar per sobre del que creuen.
+- Edificis: els d'OSM només s'afegeixen on el cadastre no cobreix la planta; plantes absurdes del cadastre (50 o 100) es descarten; una teulada d'esquelet que no cobreix tota la planta passa al mètode següent; la màscara del terme inclou sencers els edificis de la vora.
+
+Rendiment: es dibuixa sempre a la resolució real de la pantalla (fins a 2×); mentre es mou el mapa no hi ha antiparpelleig (la imatge respon a l'instant) i torna en parar. Si no s’arriba a ~30 fps movent el mapa, la resolució baixa una mica i de manera estable. El detall de cobertes es baixa per sota de 5.000 m i es puja a la GPU en arribar, així que en creuar els 2.500 m no hi ha aturades. En repòs (només balanceig i núvols) es dibuixa a 30 fps. Els edificis es dibuixen primer i el sòl, els carrers i els arbres fan prova de profunditat, així que no s'ombreja res que quedi tapat. L'ombra que es fan els arbres llegeix una textura d'alçada de capçades calculada a mitja resolució a cada fotograma (abans recalculava 4 capçades per píxel). Amb densitat de 1,5× o més no hi ha MSAA. El desplaçament és directe; el zoom de roda és lleugerament suau.
+
+## Navegació ràpida
+
+- **Memòria cau del pla en desplaçar**: sòl, carrers i arbres (capa 1 de la càmera) es desen en una textura circular (pantalla + 256 px de marge). Mentre s'arrossega, la vista s'enganxa a la graella de píxels i només s'ombregen les franges noves; els volums i la passada final es dibuixen sempre. `?nocache` la desactiva per comparar.
+- Mentre es toca el mapa i fins que la imatge s'assenta, les animacions (núvols, aigua) s'aturen; els fotogrames d'assentament només refan la passada final.
+- Sense balanceig: en repòs no es dibuixa res (o 8 fps si l'estil té ombres de núvols).
+- **Memòria cau del zoom** (doble còpia): fent zoom, la capa plana es dibuixa des d'una còpia a una escala propera (±0,32 octaves, Catmull-Rom; la informació al píxel més proper) mentre se'n prepara una altra a l'escala cap on va el zoom, en franges. En parar, fotograma exacte. `?nozc` la desactiva.
+- **Passada d'informació de davant cap enrere** amb profunditat (volums, arbres, carrers, sòl): cada píxel s'ombreja un cop (idèntic bit a bit).
+- **Horitzó del relleu precalculat** (`reliefShadow`, 20 estils): una lectura en lloc de 40 (`?norelief`).
+- **Oclusió amb piràmide d'alçada màxima**: on res del voltant és més alt, l'AO és exactament 1 i no es mostreja (`?noaoskip`).
+- Blit directe de l'antiparpelleig a la pantalla (`?noblit`), mipmaps d'informació només si l'estil en llegeix, camps d'estil reaprofitats si no canvien, `fieldPx` per estil (Tempesta: 6 de les 7 avaluacions del núvol surten del camp).
+- En repòs: núvols a 6 fps, res si la finestra no té el focus; les còpies es buiden després de 15 s quiets.
+- **Comparativa** (tecla `.`): quadrat de la vista al costat de l'ortofoto de l'ICGC del mateix rectangle UTM.
+- **Preferits i descartats**: al servidor (`netlify/functions/valoracio.mjs`, Netlify Blobs), comuns a totes les adreces.
