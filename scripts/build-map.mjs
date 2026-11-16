@@ -1893,6 +1893,28 @@ console.log('Marques vials…');
       }
     }
   }
+  // ---------- trens: les vies tal com s'han dibuixat, les andanes i les estacions (scripts/rails.mjs) ----------
+  {
+    const out = { SIZE, lines: [], platforms: [], stations: [] };
+    for (const { w, lines } of railW) {
+      const t = w.tags;
+      const fgc = /Generalitat|FGC/i.test(t.operator || '');
+      for (const l of lines) out.lines.push({ id: w.id, fgc, usage: t.usage || '', service: t.service || '', name: t.name || '', layer: (t.bridge && t.bridge !== 'no') ? Math.max(1, +t.layer || 1) : +t.layer || 0, pts: l.map((p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100]) });
+    }
+    for (const el of elements) {
+      const t = el.tags || {};
+      if (el.type === 'node' && ['station', 'halt', 'stop'].includes(t.railway || t.public_transport === 'stop_position' && t.train === 'yes' && 'stop')) out.stations.push([...P(el).map((v) => Math.round(v * 100) / 100), t.name || '', t.operator || t.network || '']);
+      if (el.type === 'node' || !(t.railway === 'platform' || (t.public_transport === 'platform' && (t.train === 'yes' || t.subway === 'yes' || t.light_rail === 'yes')))) continue;
+      if (t.tunnel === 'yes' || t.location === 'underground' || +t.layer < 0 || +t.level < 0) continue;
+      for (const poly of polygons(el) || []) { const r = openRing(poly.outer); if (r.length > 2) out.platforms.push(r.map((p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100])); }
+      if (!(polygons(el) || []).length) for (const l of linesOf(el)) { const q = dedupe(l); if (q.length > 1) out.platforms.push(q.map((p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100])); }
+    }
+    await fs.writeFile(RAW + 'rails_in.json', JSON.stringify(out));
+    console.log(`  trens: ${out.lines.length} línies de via, ${out.platforms.length} andanes, ${out.stations.length} estacions`);
+    const { buildRails } = await import('./rails.mjs');
+    await buildRails(out, OUT);
+    if (process.env.RAILS_ONLY) process.exit(0);
+  }
   // ---------- trànsit: trams de via entre cruïlles, amb els carrils tal com s'han pintat (scripts/lanes.mjs) ----------
   {
     const { exportLaneInput } = await import('./lanes.mjs');

@@ -16,126 +16,15 @@
 //  - no s'entra a la cruïlla si a la sortida no hi ha lloc (no es bloqueja la cruïlla);
 //  - fre d'emergència: si davant del morro hi ha la carrosseria d'un altre cotxe, s'atura (mai no es travessen).
 import * as THREE from 'three';
+import { createTrains } from './trains.js';
 
 const MAX = 2400;
 // (proves sense navegador: globalThis.__trafficOpt pot canviar paràmetres)
 const XO = globalThis.__trafficOpt || {};
 const DENSITY = XO.density ?? 0.0036; // (un cotxe cada ~55 m de carril d'una primària; més, i la ciutat s'embussa) // cotxes per metre de carril i per unitat de pes (primària, pes 5: un cada 40 m)
 const A_MAX = 1.6, B_COMF = 2.4, S0 = 2.2, T_HW = 1.2;
-const A_LAT = 2.0; // acceleració lateral còmoda als girs (m/s²)
 
-// ---------- dades ----------
-function parseLanes(buf) {
-  const head = new Int32Array(buf, 0, 8);
-  if (head[0] !== 0x4c4e4153 || head[1] !== 6) throw new Error('lanes.bin no vàlid');
-  const N = head[2], nDelta = head[3], nConf = head[4], nSig = head[5], nSucc = head[6], nSeg = head[7];
-  let off = 32;
-  const col = (T, n) => { const a = new T(buf, off, n); off += a.byteLength; off += (4 - (off % 4)) % 4; return a; };
-  const D = { N, nSig, nSeg };
-  D.ptCount = col(Uint16Array, N); D.flags = col(Uint8Array, N); D.cls = col(Uint8Array, N); D.spd = col(Uint8Array, N); D.wt = col(Uint8Array, N);
-  D.sig = col(Int16Array, N); D.grp = col(Uint8Array, N); D.layer = col(Int8Array, N); D.sCount = col(Uint8Array, N); D.cCount = col(Uint8Array, N);
-  const kq = col(Uint8Array, N), kq2 = col(Uint8Array, N);
-  const first = col(Int32Array, nSeg * 2), planes = col(Uint8Array, nDelta * 4);
-  const succRel = col(Int32Array, nSucc), confRel = col(Int32Array, nConf);
-  D.sigTwo = col(Uint8Array, nSig);
-  D.sStart = new Uint32Array(N); D.cStart = new Uint32Array(N);
-  for (let l = 1; l < N; l++) { D.sStart[l] = D.sStart[l - 1] + D.sCount[l - 1]; D.cStart[l] = D.cStart[l - 1] + D.cCount[l - 1]; }
-  // índexs relatius al carril que els porta
-  D.succ = new Uint32Array(nSucc); D.conf = new Uint32Array(nConf);
-  for (let l = 0; l < N; l++) {
-    for (let k = 0; k < D.sCount[l]; k++) D.succ[D.sStart[l] + k] = l + succRel[D.sStart[l] + k];
-    for (let k = 0; k < D.cCount[l]; k++) D.conf[D.cStart[l] + k] = l + confRel[D.cStart[l] + k];
-  }
-  // predecessor de cada connector (el carril d'on ve)
-  D.pred = new Int32Array(N).fill(-1);
-  for (let l = 0; l < N; l++) for (let k = 0; k < D.sCount[l]; k++) { const t = D.succ[D.sStart[l] + k]; if (D.flags[t] & 1) D.pred[t] = l; }
-  // punts: els carrils de tram del fitxer; els connectors, la mateixa corba de Bézier que scripts/lanes.mjs
-  let tot = 0;
-  for (let l = 0; l < nSeg; l++) tot += D.ptCount[l];
-  D.ptStart = new Uint32Array(N);
-  let q = 0;
-  for (let l = 0; l < nSeg; l++) { D.ptStart[l] = q; q += D.ptCount[l]; }
-  const CP = 13; // punts per connector (12 trams, com al build)
-  D.px = new Float32Array(tot + (N - nSeg) * CP); D.pz = new Float32Array(D.px.length); D.cum = new Float32Array(D.px.length);
-  {
-    // punts en unitats de 5 cm; increments en plans de bytes; el primer punt de cada carril, relatiu a l'anterior
-    let di = 0, fx = 0, fz = 0;
-    const dx16 = (k) => { const v = planes[k] | (planes[nDelta + k] << 8); return v > 32767 ? v - 65536 : v; };
-    const dz16 = (k) => { const v = planes[2 * nDelta + k] | (planes[3 * nDelta + k] << 8); return v > 32767 ? v - 65536 : v; };
-    for (let l = 0; l < nSeg; l++) {
-      fx += first[l * 2]; fz += first[l * 2 + 1];
-      let x = fx, z = fz;
-      const a = D.ptStart[l];
-      D.px[a] = x / 20; D.pz[a] = z / 20;
-      for (let k = 1; k < D.ptCount[l]; k++) { x += dx16(di); z += dz16(di); di++; D.px[a + k] = x / 20; D.pz[a + k] = z / 20; }
-    }
-  }
-  const segEnd = (l, end) => {
-    // punt final (end) o inicial i direcció mirant 3 m enrere / endavant (com dirAt del build)
-    const a = D.ptStart[l], m = D.ptCount[l];
-    let i0, i1;
-    if (end) { i1 = a + m - 1; i0 = i1 - 1; let s = 0; for (let i = a + m - 2; i >= a && s < 3; i--) { i0 = i; s += Math.hypot(D.px[i + 1] - D.px[i], D.pz[i + 1] - D.pz[i]); } }
-    else { i0 = a; i1 = a + 1; let s = 0; for (let i = a + 1; i < a + m && s < 3; i++) { i1 = i; s += Math.hypot(D.px[i] - D.px[i - 1], D.pz[i] - D.pz[i - 1]); } }
-    const dx = D.px[i1] - D.px[i0], dz = D.pz[i1] - D.pz[i0], dl = Math.hypot(dx, dz) || 1;
-    const p = end ? i1 : i0;
-    return [D.px[p], D.pz[p], dx / dl, dz / dl];
-  };
-  for (let l = nSeg; l < N; l++) {
-    D.ptStart[l] = q;
-    const A = D.pred[l], B = D.succ[D.sStart[l]];
-    const [x0, z0, ax, az] = segEnd(A, true), [x3, z3, bx, bz] = segEnd(B, false);
-    const d = Math.hypot(x3 - x0, z3 - z0), k1 = Math.max(0.5, d * (kq[l] / 100 || 0.4)), k2 = Math.max(0.5, d * (kq2[l] / 100 || 0.4)), m = CP - 1;
-    const x1 = x0 + ax * k1, z1 = z0 + az * k1, x2 = x3 - bx * k2, z2 = z3 - bz * k2;
-    for (let i = 0; i <= m; i++) {
-      const t = i / m, u = 1 - t;
-      D.px[q + i] = u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3;
-      D.pz[q + i] = u * u * u * z0 + 3 * u * u * t * z1 + 3 * u * t * t * z2 + t * t * t * z3;
-    }
-    D.ptCount[l] = m + 1;
-    q += m + 1;
-  }
-  D.len = new Float32Array(N);
-  for (let l = 0; l < N; l++) {
-    const a = D.ptStart[l], n = D.ptCount[l];
-    let s = 0;
-    D.cum[a] = 0;
-    for (let k = 1; k < n; k++) { const i = a + k; s += Math.hypot(D.px[i] - D.px[i - 1], D.pz[i] - D.pz[i - 1]); D.cum[i] = s; }
-    D.len[l] = Math.max(s, 0.01);
-  }
-  // velocitat de corba a cada punt: radi local (gir entre trams veïns sobre la longitud) → √(a_lat · R)
-  D.vpt = new Float32Array(D.px.length).fill(99);
-  for (let l = 0; l < N; l++) {
-    const a = D.ptStart[l], n = D.ptCount[l];
-    for (let k = 1; k < n - 1; k++) {
-      const i = a + k;
-      const x0 = D.px[i - 1], z0 = D.pz[i - 1], x1 = D.px[i], z1 = D.pz[i], x2 = D.px[i + 1], z2 = D.pz[i + 1];
-      const l1 = Math.hypot(x1 - x0, z1 - z0), l2 = Math.hypot(x2 - x1, z2 - z1);
-      if (l1 < 1e-3 || l2 < 1e-3) continue;
-      const c = ((x1 - x0) * (x2 - x1) + (z1 - z0) * (z2 - z1)) / (l1 * l2);
-      const th = Math.acos(Math.max(-1, Math.min(1, c)));
-      if (th < 0.02) continue;
-      const R = Math.max(2.5, (l1 + l2) / 2 / th);
-      D.vpt[i] = Math.sqrt(A_LAT * R);
-    }
-    // els extrems d'un connector: com el seu interior (la corba comença just a la línia)
-    if (D.flags[l] & 1 && n > 2) { D.vpt[a] = D.vpt[a + 1]; D.vpt[a + n - 1] = D.vpt[a + n - 2]; }
-  }
-  // graella de 100 m: carrils de tram (no connectors) per a la bombolla
-  const G = 100, gn = Math.ceil(12000 / G);
-  const cells = new Map();
-  for (let l = 0; l < N; l++) {
-    if (D.flags[l] & 1) continue;
-    const a = D.ptStart[l], n = D.ptCount[l];
-    let x0 = 1e9, z0 = 1e9, x1 = -1e9, z1 = -1e9;
-    for (let k = 0; k < n; k++) { const x = D.px[a + k], z = D.pz[a + k]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (z < z0) z0 = z; if (z > z1) z1 = z; }
-    for (let cz = Math.max(0, Math.floor(z0 / G)); cz <= Math.min(gn - 1, Math.floor(z1 / G)); cz++)
-      for (let cx = Math.max(0, Math.floor(x0 / G)); cx <= Math.min(gn - 1, Math.floor(x1 / G)); cx++) {
-        const k = cz * gn + cx; let c = cells.get(k); if (!c) cells.set(k, (c = [])); c.push(l);
-      }
-  }
-  D.cells = cells; D.G = G; D.gn = gn;
-  return D;
-}
+import { parseLanes } from './lanes-parse.js';
 
 // colors reals del parc mòbil: molts blancs, grisos i negres
 const PAINT = [
@@ -172,7 +61,7 @@ void main() {
   vec2 d = iPos.zw, n = vec2(-d.y, d.x);
   float t = iBody.z;
   // alçada de qui fa l'ombra: autobús 3,1 m, furgoneta 2,1, cotxe 1,45, moto i bicicleta (amb el conductor) 1,5
-  float h = t > 3.5 ? 1.5 : t > 2.5 ? 1.5 : t > 1.5 ? 3.1 : t > .5 ? 2.1 : 1.45;
+  float h = t > 4.5 ? 3.9 : t > 3.5 ? 1.5 : t > 2.5 ? 1.5 : t > 1.5 ? 3.1 : t > .5 ? 2.1 : 1.45;
   vec2 sh = uShadowW * h;
   vSh = vec2(dot(sh, d), dot(sh, n));
   // el quadre cobreix el vehicle i l'ombra (cap al costat on cau, no pas a tots dos) i un píxel de vora
@@ -205,12 +94,18 @@ float box(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(
 float ell(vec2 p, vec2 r) { return (length(p / r) - 1.) * min(r.x, r.y); }
 // silueta de cada tipus (distància amb signe, metres): la màquina i el conductor per separat (fan ombres diferents)
 float machine(vec2 p, float L, float W, float t) {
+  if (t > 4.5) {
+    // cotxe de tren: caixa llarga; la cabina, amb el morro estret i arrodonit
+    float cab = t > 6.5 ? -1. : t > 5.75 ? 1. : 0.;
+    float xn = p.x * cab, nose = cab != 0. ? smoothstep(L - 3., L, xn) : 0.;
+    return box(vec2(p.x, p.y / (1. - .22 * nose)), vec2(L, W), cab != 0. && xn > 0. ? 1.1 : .3);
+  }
   if (t < 2.5) return box(p, vec2(L, W), min(W * .5, .5));
   if (t < 3.5) return box(p, vec2(L, W * .38), W * .35); // moto
   return box(p, vec2(L, .05), .05);                       // bicicleta: quadre i rodes
 }
 float rider(vec2 p, float L, float W, float t) {
-  if (t < 2.5) return 1e3;
+  if (t < 2.5 || t > 4.5) return 1e3;
   return ell(p - vec2(-L * .12, 0.), t < 3.5 ? vec2(.36, W * .5) : vec2(.22, W * .5));
 }
 float shape(vec2 p, float L, float W, float t) { return min(machine(p, L, W, t), rider(p, L, W, t)); }
@@ -239,14 +134,15 @@ void main() {
   // amb una caixa de vores arrodonides ja fa una ombra contínua; de 3 a 16 segons el sol. Abans, sempre 16.)
   float sd = 1e3;
   if (body < .999) {
-    float m0 = 0., m1 = type < 2.5 ? 1. : type < 3.5 ? .5 : .42, r0 = type < 3.5 ? .3 : .45;
-    int N = type < 2.5 ? int(clamp(ceil(length(vSh) / .35) + 1., 3., 16.)) : 16;
+    bool boxy = type < 2.5 || type > 4.5;
+    float m0 = 0., m1 = boxy ? 1. : type < 3.5 ? .5 : .42, r0 = type < 3.5 ? .3 : .45;
+    int N = boxy ? int(clamp(ceil(length(vSh) / .35) + 1., 3., 16.)) : 16;
     float iN = 1. / float(N - 1);
     for (int k = 0; k < 16; k++) {
       if (k >= N) break;
       float f = float(k) * iN;
       sd = min(sd, machine(vL - vSh * mix(m0, m1, f), L * .97, W * .94, type));
-      if (type > 2.5) sd = min(sd, rider(vL - vSh * mix(r0, 1., f), L, W * .94, type));
+      if (type > 2.5 && type < 4.5) sd = min(sd, rider(vL - vSh * mix(r0, 1., f), L, W * .94, type));
     }
   }
   float shad = (1. - smoothstep(-aa, aa + .1, sd)) * .36 * uShade;
@@ -275,6 +171,29 @@ void main() {
     c = mix(c, vec3(.06), step(.78, abs(x)));
     c = mix(c, vec3(.12, .12, .14), rider);
     c = mix(c, mix(vCol, vec3(.95), .35), helmet);
+  } else if (type > 4.5) {
+    // tren de l'FGC vist de dalt: sostre gris clar amb els equips de climatització, nervis transversals, laterals blancs;
+    // les cabines amb el parabrisa negre i la franja del color de la línia; pantògrafs a alguns cotxes
+    float cab = type > 6.5 ? -1. : type > 5.75 ? 1. : 0.;
+    float xc = x * cab;
+    vec3 roof = vec3(.80, .81, .80);
+    c = roof;
+    c = mix(c, vec3(.95, .95, .93), smoothstep(.78, .86, y));                              // laterals blancs
+    c *= 1. - .05 * step(.5, fract(vL.x * .9)) * step(y, .75);                               // nervis del sostre
+    float ac = step(abs(x - (cab != 0. ? -.35 * cab : 0.)), .14) * step(y, .55);           // climatització
+    c = mix(c, vec3(.5, .52, .54), ac);
+    c = mix(c, vec3(.32, .34, .36), ac * step(length(vec2(fract(vL.x * .7) - .5, vL.y * .7)), .28));
+    if (type > 5.25 && type < 5.75) {                                                       // pantògraf
+      float pa = step(abs(x - .35), .1) * step(y, .6);
+      c = mix(c, vec3(.18), pa * (step(abs(fract(vL.x * 2.) - .5), .12) + step(.45, y)));
+    }
+    c = mix(c, vec3(.12), step(.975, abs(x)) * step(abs(cab), .5));                         // passadís entre cotxes
+    if (cab != 0.) {
+      c = mix(c, vec3(.06, .07, .08), step(.86, xc) * step(y, .9));                         // parabrisa
+      c = mix(c, vCol, step(.80, xc) * step(xc, .86));                                      // franja de línia
+      c = mix(c, vCol, step(.9, y) * step(.5, xc));
+      c = mix(c, vec3(.12), step(xc, -.975));
+    }
   } else {
     // bicicleta: quadre i rodes foscos, ciclista amb la samarreta de color i casc
     vec2 r = vL - vec2(-L * .12, 0.);
@@ -284,18 +203,19 @@ void main() {
     c = mix(c, vec3(.9, .9, .88), head);
   }
   // vora fosca suau perquè es llegeixi sobre l'asfalt (cotxes, furgonetes i autobusos)
-  if (type < 2.5) c *= mix(1., .72, smoothstep(-.25, 0., dB) * body);
+  if (type < 2.5 || type > 4.5) c *= mix(1., .72, smoothstep(-.25, 0., dB) * body);
   // nit: llums de davant i de darrere
   vec3 glow = vec3(0.);
   if (uNight > 0.) {
-    float head = smoothstep(.9, 1., x) * step(type < 2.5 ? .55 : 0., y) * step(y, .95);
-    float tail = smoothstep(-.9, -1., x) * step(type < 2.5 ? .55 : 0., y) * step(y, .95);
+    float hw0 = type < 2.5 ? .55 : type > 4.5 ? .45 : 0.;
+    float head = smoothstep(.9, 1., x) * step(hw0, y) * step(y, .95) * (type > 4.5 ? step(5.75, type) * step(type, 6.5) : 1.);
+    float tail = smoothstep(-.9, -1., x) * step(hw0, y) * step(y, .95) * (type > 4.5 ? step(6.5, type) : 1.);
     c = mix(c * (1. - uNight * .55), vec3(1., .95, .8), head * uNight);
     c = mix(c, vec3(.95, .12, .1), tail * uNight);
     // con de llum davant del vehicle
     vec2 p = vL - vec2(L, 0.);
     float cone = p.x > 0. ? exp(-p.x * .35) * smoothstep(W + p.x * .45, W * .2, abs(p.y)) : 0.;
-    glow = vec3(1., .9, .7) * cone * (type < 2.5 ? .35 : .2) * uNight;
+    glow = vec3(1., .9, .7) * cone * (type < 2.5 ? .35 : type > 4.5 ? .3 * step(5.75, type) * step(type, 6.5) : .2) * uNight;
   }
   c = mix(vec3(dot(c, vec3(.299, .587, .114))), c, uSat) * uTint;
   vec3 outC = body > 0. ? c : vec3(0.);
@@ -370,12 +290,29 @@ export function createTraffic({ renderer, fetchBin }) {
   const carScene = new THREE.Scene();
   carScene.add(mesh);
 
+  // (al navegador, en un treballador: la lectura són ~70 ms de càlcul que, al fil principal, feien una batzegada)
+  const parseOff = (buf) => {
+    if (typeof Worker === 'undefined' || XO.noWorker) return parseLanes(buf);
+    return new Promise((res, rej) => {
+      const w = new Worker(new URL('./lanes-worker.js', import.meta.url), { type: 'module' });
+      w.onmessage = (e) => { w.terminate(); if (e.data.err) rej(new Error(e.data.err)); else res(e.data.D); };
+      w.onerror = (e) => { w.terminate(); try { res(parseLanes(buf)); } catch (er) { rej(er); } void e; };
+      w.postMessage(buf); // (còpia: si el treballador falla, encara es pot llegir aquí)
+    }).catch(() => parseLanes(buf));
+  };
+  const trains = createTrains();
+  let tLoading = false;
   const ensure = () => {
+    if (!trains.ready && !tLoading && !XO.noTrains) {
+      tLoading = true;
+      fetchBin('rails.bin').then((b) => trains.load(b)).catch((e) => console.warn('trens:', e)).finally(() => { tLoading = false; });
+    }
     if (D || loading || failed) return;
     loading = true;
     fetchBin('lanes.bin')
-      .then((buf) => {
-        D = parseLanes(buf);
+      .then((buf) => parseOff(buf))
+      .then((d) => {
+        D = d;
         laneFirst = new Int32Array(D.N).fill(-1); laneLast = new Int32Array(D.N).fill(-1); reserved = new Uint8Array(D.N); tailStamp = new Uint32Array(D.N); tailMin = new Float32Array(D.N);
         resETA = new Float64Array(D.N); resStamp = new Uint32Array(D.N);
         confAt = new Float32Array(D.conf.length).fill(NaN);
@@ -927,6 +864,7 @@ export function createTraffic({ renderer, fetchBin }) {
 
   function update(dt, view, halfW, halfH) {
     ensure();
+    trains.update(dt, view, halfW, halfH);
     if (!D) return;
     setRegion(view, halfW, halfH);
     vis[0] = view.x - halfW; vis[1] = view.z - halfH; vis[2] = view.x + halfW; vis[3] = view.z + halfH;
@@ -968,12 +906,13 @@ export function createTraffic({ renderer, fetchBin }) {
   }
 
   function draw(cam, opts) {
-    if (!D || !n) return;
+    if (!D || (!n && !trains.count)) return;
     const P = aPos.array, B = aBody.array, C = aCol.array;
-    let m = 0;
+    // els trens primer (són a terra, i els cotxes dels ponts que els creuen hi passen per sobre)
+    let m = trains.fill(P, B, C, 0, MAX);
     // primer els de sota (pas inferior), després els del nivell del carrer i, al damunt, els dels ponts
     for (let pass = 0; pass < 3; pass++) for (let i = 0; i < n; i++) {
-      if (alpha[i] <= 0) continue;
+      if (alpha[i] <= 0 || m >= MAX) continue;
       const ly = D.layer[lane[i]], ps = ly < 0 ? 0 : ly > 0 ? 2 : 1;
       if (ps !== pass) continue;
       // entre la postura del pas anterior i la de l'actual; i el desplaçament lateral (a la dreta del rumb)
@@ -1009,7 +948,10 @@ export function createTraffic({ renderer, fetchBin }) {
     update, draw, ensure,
     get ready() { return !!D; },
     get count() { return n; },
-    reset() { n = 0; nBike = 0; filled = false; regionKey = ''; accum = 0; if (reserved) reserved.fill(0); },
+    trains,
+    // compila el programa dels vehicles abans que calgui (si no, el primer cop que n'apareixen s'atura un moment)
+    precompile(cam) { try { geo.instanceCount = 0; renderer.compile(carScene, cam); } catch {} },
+    reset() { trains.reset(); n = 0; nBike = 0; filled = false; regionKey = ''; accum = 0; if (reserved) reserved.fill(0); },
     // diagnosi (proves sense navegador): cotxes aturats, encallats, encavalcats (rectangles que es toquen)
     debug() {
       let stopped = 0, st = 0, mv = 0, ov = 0, res = 0;

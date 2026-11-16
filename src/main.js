@@ -512,9 +512,21 @@ async function loadChunk(ch, roof = false) {
   shadowDirty = true;
   touch();
 }
+// peces que toquen la vista inicial (amb marge per a les ombres): es carreguen abans de mostrar el mapa, perquè no
+// aparegui primer pla i, de cop, els edificis
+const inFirstView = (ch) => {
+  const hw = halfH * view.h * camera.aspect + 250, hh = halfH * view.h + 250, R = 1000;
+  return Math.abs(ch.x - view.x) < hw + R && Math.abs(ch.z - view.z) < hh + R;
+};
+async function loadFirstBuildings() {
+  const first = meta.chunks.filter(inFirstView);
+  let i = 0;
+  const worker = async () => { while (i < first.length) { const ch = first[i++]; try { await loadChunk(ch); } catch (e) { console.warn('peça no carregada:', ch.f, e); } ch.done = true; bump(0.2 / first.length); } };
+  await Promise.all([worker(), worker(), worker()]);
+}
 async function loadBuildings() {
   const near = (a, b) => Math.hypot(a.x - view.x, a.z - view.z) - Math.hypot(b.x - view.x, b.z - view.z);
-  const order = [...meta.chunks].sort(near);
+  const order = meta.chunks.filter((ch) => !ch.done).sort(near);
   let i = 0;
   // una peça que no arriba (després dels reintents) es deixa enrere: la resta del mapa es carrega igualment
   const worker = async () => { while (i < order.length) { const ch = order[i++]; try { await loadChunk(ch); } catch (e) { console.warn('peça no carregada:', ch.f, e); } } };
@@ -1568,16 +1580,22 @@ addEventListener('hashchange', () => {
   if (j >= 0 && j !== current) applyStyle(j);
 });
 
+// els edificis de la vista abans de treure la pantalla de càrrega (i els programes compilats amb ells)
+await loadFirstBuildings();
 renderer.setRenderTarget(post.colorTarget);
 await renderer.compileAsync(scene, camera);
 renderer.setRenderTarget(post.infoTarget);
 await renderer.compileAsync(infoScene, camera);
 renderer.setRenderTarget(null);
 bump(1);
-document.body.classList.add('ready');
 carsBtn?.classList.toggle('is', carsWanted);
 carsBtn?.addEventListener('click', () => setCars(!carsWanted));
 renderer.setAnimationLoop(frame);
+// la pantalla de càrrega es treu quan ja s'han dibuixat els primers fotogrames sencers (ombres i antiparpelleig inclosos)
+await new Promise((r) => { let k = 0; const f = () => (++k >= 3 ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); });
+document.body.classList.add('ready');
+// (el programa dels vehicles, compilat ara que la pantalla de càrrega ja no hi és i no hi ha res a fer)
+setTimeout(() => traffic.precompile(camera), 1500);
 // l'alçada del terreny: de seguida si l'estil la fa servir, si no quan ja hi ha tots els edificis
 if (needsHeight(STYLES[current])) ensureHeight();
 // la resta de la capa plana (fora de la vista inicial), alhora que els edificis
