@@ -471,6 +471,8 @@ void main() {
       const gl = renderer.getContext(), fb = renderer.properties.get(src).__webglFramebuffer;
       if (gl.blitFramebuffer && fb && OPT.blit) {
         const w = src.width, h = src.height;
+        // l'estat que hagi deixat la passada anterior (retall, màscara de color…) també afecta la còpia: fora
+        renderer.resetState();
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
         gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
         renderer.resetState();

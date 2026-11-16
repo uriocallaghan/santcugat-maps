@@ -1145,7 +1145,9 @@ function frame(now = performance.now()) {
   // trànsit: mentre res més no canvia, els cotxes es mouen a 30 fps sobre la darrera imatge acabada (sense refer l'escena)
   const carsOn = !quiet && document.hasFocus() && carsVisible();
   const carsIdle = () => { if (carsOn && traffic.ready && !busy && settle === 0 && post.hasFinal && now - lastCars >= 31) carsFrame(now); };
-  if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
+  // (amb el dit o el ratolí a sobre però quiet no hi ha imatge acabada per reaprofitar: fotograma complet a 30 fps)
+  const carsHold = carsOn && traffic.ready && busy && now - lastCars >= 31;
+  if (!dirty && !moved && !carsHold && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
   lastDraw = now;
@@ -1234,7 +1236,7 @@ function frame(now = performance.now()) {
   }
   camZ.set(camera.near, camera.far, view.h);
   post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA && !moving); // en moviment, sense antiparpelleig: la imatge respon a l'instant
-  if (carsVisible() && traffic.ready) carsFrame(now, busy, true);
+  if (carsVisible() && traffic.ready) carsFrame(now, false, true); // (també mentre es mou el mapa: els cotxes no s'aturen)
 }
 // ---------- trànsit ----------
 // Visibles quan un cotxe fa uns quants píxels (≤ 1,3 m per píxel de pantalla); lanes.bin es baixa una mica abans.
