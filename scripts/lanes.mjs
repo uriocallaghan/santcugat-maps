@@ -182,6 +182,50 @@ function markRoundabouts(segs) {
   }
   console.log(`  trànsit: ${nRing} rotondes sense marcar a OSM (${nSeg} trams)`);
 }
+// Ratlles de places d'aparcament de la base municipal 1:500 (línies blanques, verdes, blaves i grogues): curtes (1,5 a
+// 7 m), travesseres al carrer (més de ~30°) i amb un extrem a tocar de la vorera. edges(x, z, nx, nz, a, b) retalla
+// l'interval [a, b] de l'asfalt sobre la normal fins a l'extrem interior de les places que hi ha a cada costat (si n'hi
+// ha almenys dues a prop: una sèrie, no pas una ratlla solta).
+export async function parkingBays() {
+  const { RAW } = await import('./config.mjs');
+  const f = RAW + 'santcugat/carto_streets.json';
+  if (!existsSync(f) || process.env.NOBAYS) return null;
+  const S = JSON.parse(await fs.readFile(f, 'utf8'));
+  const segs = [];
+  for (const n of ['LiniaBlancaCont', 'LiniaVerdaCont', 'LiniaBlavaCont', 'LiniaGrogaCont']) {
+    for (const q of S.lines[n] || []) {
+      if (q.length < 2) continue;
+      let best = 0, A = q[0], B = q[q.length - 1];
+      for (let a = 0; a < q.length; a++) for (let b = a + 1; b < q.length; b++) { const d = Math.hypot(q[a][0] - q[b][0], q[a][1] - q[b][1]); if (d > best) { best = d; A = q[a]; B = q[b]; } }
+      if (best < 1.5 || best > 7) continue;
+      segs.push([A[0], A[1], B[0], B[1], best]);
+    }
+  }
+  const G = 8, grid = new Map();
+  segs.forEach((g, k) => { const key = Math.floor((g[0] + g[2]) / 2 / G) + ',' + Math.floor((g[1] + g[3]) / 2 / G); let a = grid.get(key); if (!a) grid.set(key, (a = [])); a.push(k); });
+  console.log(`  trànsit: ${segs.length} ratlles curtes de la base municipal (possibles places d'aparcament)`);
+  const out = [0, 0];
+  return {
+    edges(x, z, nx, nz, a, b) {
+      const tx = nz, tz = -nx; // (tangent del carrer)
+      let lo = a, hi = b, nLo = 0, nHi = 0;
+      const gx = Math.floor(x / G), gz = Math.floor(z / G);
+      for (let u = -1; u <= 1; u++) for (let w = -1; w <= 1; w++) for (const k of grid.get(gx + u + ',' + (gz + w)) || []) {
+        const [ax, az, bx, bz, L] = segs[k];
+        const ua = (ax - x) * tx + (az - z) * tz, ub = (bx - x) * tx + (bz - z) * tz;
+        if (Math.abs((ua + ub) / 2) > 7) continue; // (a prop d'aquesta secció del carrer)
+        if (Math.abs(ub - ua) / L > 0.86) continue; // (paral·lela al carrer: no és una ratlla de plaça)
+        const ta = (ax - x) * nx + (az - z) * nz, tb = (bx - x) * nx + (bz - z) * nz;
+        const t0 = Math.min(ta, tb), t1 = Math.max(ta, tb);
+        // un extrem a la vorera (a menys de 1,3 m de la vora de l'asfalt) i l'altre cap a dins
+        if (Math.abs(t1 - b) < 1.3 && t0 > a + 1) { nHi++; if (Math.abs((ua + ub) / 2) < 3.5) hi = Math.min(hi, t0 - 0.2); }
+        else if (Math.abs(t0 - a) < 1.3 && t1 < b - 1) { nLo++; if (Math.abs((ua + ub) / 2) < 3.5) lo = Math.max(lo, t1 + 0.2); }
+      }
+      out[0] = nLo >= 2 ? lo : a; out[1] = nHi >= 2 ? hi : b;
+      return out.slice();
+    },
+  };
+}
 function unionAsphalt(polys) {
   const t0 = Date.now(), S = 100;
   const toP = (r, pos) => { const p = r.map((q) => ({ X: Math.round(q[0] * S), Y: Math.round(q[1] * S) })); if (ClipperLib.Clipper.Orientation(p) !== pos) p.reverse(); return p; };
@@ -440,6 +484,8 @@ function movesOf(v) {
 export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = null, tunnels = []) {
   const ASP = rings && rings.length ? asphaltIndex(rings) : null;
   markRoundabouts(segs);
+  const BAYS = await parkingBays();
+  let nPark = 0, nLess = 0;
   // carrils de tram: [{ pts, seg, dir, j, n, a(node inici), b(node final) }]
   const nodeSegs = new Map(); // node → [{ seg, hw, w }]
   const addN = (k, s) => { let a = nodeSegs.get(k); if (!a) nodeSegs.set(k, (a = [])); a.push(s); };
@@ -467,9 +513,12 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
     const lo = C.map(() => s.lo), hi = C.map(() => s.hi);
     // vores de l'asfalt de veritat a cada punt (en unitats de franja): cap carril no hi pot posar la carrosseria a fora
     const AL = C.map(() => NaN), AH = C.map(() => NaN);
-    const wMin = Math.min(s.L * 2.3, 2.3 + (s.L - 1) * 2.6);
+    const wOf = (L) => Math.min(L * 2.3, 2.3 + (L - 1) * 2.6);
+    let wMin = wOf(s.L);
     if (ASP && !s.bike) {
       const reach = Math.max(-s.lo, s.hi, s.hw) + 6;
+      // primera passada: l'asfalt a cada punt i, si n'hi ha, el que en queda descomptant les places d'aparcament
+      const BE = new Array(C.length).fill(null), PR = new Array(C.length).fill(null);
       for (let i = 0; i < C.length; i++) {
         const [nx, nz, m] = N[i];
         const iv = ASP.ray(C[i][0], C[i][1], nx, nz, -reach, reach);
@@ -482,6 +531,33 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
           for (const [ia, ib] of iv) { if (ib - ia < 2.2) continue; const d = ia > H0 ? ia - H0 : L0 - ib; if (d < bd) { bd = d; best = [ia, ib]; } }
         }
         if (!best) continue;
+        BE[i] = best;
+        // (a les autopistes, vies ràpides i els seus enllaços no hi ha aparcament: les ratlles curtes són cebrats)
+        if (BAYS && !(s.cls <= 1 || s.cls === 9 || s.cls === 10)) { const r = BAYS.edges(C[i][0], C[i][1], nx, nz, best[0], best[1]); if (r[0] !== best[0] || r[1] !== best[1]) PR[i] = r; }
+      }
+      // Places d'aparcament pintades (base municipal): la calçada per circular acaba on acaben les ratlles de les places.
+      // Abans els carrils es repartien per tota l'amplada de l'asfalt, places incloses, i els cotxes hi passaven per sobre.
+      // A OSM sovint la franja d'aparcament compta com a carril (lanes=2 on n'hi ha un i les places): si en un carrer d'un
+      // sentit les places no deixen lloc per a tots els carrils en bona part del tram, un carril menys.
+      {
+        let nP = 0, narrow = 0;
+        for (let i = 0; i < C.length; i++) if (PR[i]) { nP++; if ((PR[i][1] - PR[i][0]) / N[i][2] < wMin + 0.6) narrow++; }
+        if (s.ow && s.L > 1 && nP >= C.length * 0.4 && narrow >= nP * 0.5) { s.L--; s.F = s.L; s.tl = ''; wMin = wOf(s.L); nLess++; }
+      }
+      for (let i = 0; i < C.length; i++) {
+        const m = N[i][2];
+        let best = BE[i];
+        if (!best) continue;
+        if (PR[i]) {
+          // (si no hi cap ni així, es retallen les places tant com es pot: almenys l'amplada que calgui)
+          const r = PR[i], need = Math.max(2.8, wMin * m + 0.6);
+          if (r[1] - r[0] >= need) best = r;
+          else {
+            const cL = r[0] - best[0], cH = best[1] - r[1], def = Math.min(need, best[1] - best[0]) - (r[1] - r[0]);
+            best = [r[0] - (def * cL) / (cL + cH), r[1] + (def * cH) / (cL + cH)];
+          }
+          nPark++;
+        }
         AL[i] = best[0] / m; AH[i] = best[1] / m;
         const M = 0.3, A = (best[0] + M) / m, B = (best[1] - M) / m;
         let l = Math.max(s.lo, A), h = Math.min(s.hi, B);
@@ -545,7 +621,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
       lanes.push({ L, seg: s, dir, j, n, a: dir < 0 ? s.b : s.a, b: dir < 0 ? s.a : s.b, tl: (dir === 1 ? s.tl : s.tlb || (s.ow === -1 ? s.tl : '')) });
     }
   }
-  if (ASP) console.log(`  trànsit: ${nFit} de ${nPts} punts de carril encaixats a l'asfalt real`);
+  if (ASP) console.log(`  trànsit: ${nFit} de ${nPts} punts de carril encaixats a l'asfalt real, ${nPark} arran de places d'aparcament (${nLess} trams amb un carril menys: l'altre era l'aparcament)`);
   // carrils que van sobretot per fora de l'asfalt dibuixat (un camí de servei sobre terra, una plaça): fora
   if (ASP) {
     let drop = 0;
