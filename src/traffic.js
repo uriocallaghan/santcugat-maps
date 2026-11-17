@@ -266,8 +266,13 @@ export function createTraffic({ renderer, fetchBin }) {
   const amax = new Float32Array(MAX), vcap = new Float32Array(MAX);
   // memòria del límit de corba i del fre d'emergència: es refan cada 3 passos (a 20 Hz), esglaonats entre vehicles
   const vlim = new Float32Array(MAX), blk = new Uint8Array(MAX);
-  // pas de bicicletes: el connector de després del tram curt que creua el carrer (es decideix a la vorera)
-  const nx2 = new Int32Array(MAX).fill(-1), commit2 = new Int32Array(MAX).fill(-1);
+  // Cruïlles seguides amb trams massa curts entremig (pas de bicis, mitjana d'una doble calçada, nusos d'OSM): fins a
+  // XK cruïlles més d'una tirada. xn: la sortida triada a cada tram curt; xc: les cruïlles reservades a més de la primera.
+  const XK = 4, xn = new Int32Array(MAX * XK).fill(-1), xc = new Int32Array(MAX * XK).fill(-1);
+  const popX = (A, i) => { const b = i * XK; for (let k = 0; k < XK - 1; k++) A[b + k] = A[b + k + 1]; A[b + XK - 1] = -1; };
+  const hasX = (i, c) => { for (let k = 0; k < XK; k++) { const x = xc[i * XK + k]; if (x === c) return true; if (x < 0) return false; } return false; };
+  // portes (cruïlles) del camí d'una tirada que s'està decidint
+  const GT = new Int32Array(XK + 1), GDd = new Float64Array(XK + 1), GLn = new Int32Array(XK + 1);
   let stepN = 0, accum = 0, frac = 1;
   const H = XO.H ?? 0.05;
   const wf = new Int32Array(MAX).fill(-1); let wfv = -1; // (diagnosi: a qui espera)
@@ -275,12 +280,16 @@ export function createTraffic({ renderer, fetchBin }) {
   let n = 0;
   // ordre per carril
   const order = new Int32Array(MAX);
-  let laneFirst = null, laneLast = null, reserved = null, tailStamp = null, tailMin = null, stamp = 1;
+  let slowN = null, laneFirst = null, laneLast = null, reserved = null, tailStamp = null, tailMin = null, stamp = 1;
   // reserves amb hora d'arribada: un connector reservat només bloqueja qui no tindria temps de passar abans que hi arribi
   let resETA = null, resStamp = null, resBy = null, tailBy = null;
   // torn: qui fa estona que espera a la línia reclama el seu connector; ningú nou no hi pot entrar en conflicte
   let claimBy = null, claimStamp = null;
   const lineWait = new Float32Array(MAX);
+  // pas per desfer un bloqueig mutu (fins a aquesta hora): vegeu unlock()
+  const pass = new Float64Array(MAX), hard = new Uint8Array(MAX), mark = new Uint8Array(MAX), qpos = new Int32Array(MAX), cyc = [];
+  // en un bloqueig mutu (o a la cua d'un): fins a aquest pas. Només aquests s'esvaeixen aviat davant de qui mira
+  const dlk = new Int32Array(MAX).fill(-1e9), inDL = new Uint8Array(MAX);
   const touched = [];
   // bombolla
   const region = [0, 0, 0, 0];
@@ -339,12 +348,14 @@ export function createTraffic({ renderer, fetchBin }) {
       .then((buf) => parseOff(buf))
       .then((d) => {
         D = d;
-        laneFirst = new Int32Array(D.N).fill(-1); laneLast = new Int32Array(D.N).fill(-1); reserved = new Uint8Array(D.N); tailStamp = new Uint32Array(D.N); tailMin = new Float32Array(D.N);
+        laneFirst = new Int32Array(D.N).fill(-1); slowN = new Uint16Array(D.N); laneLast = new Int32Array(D.N).fill(-1); reserved = new Uint8Array(D.N); tailStamp = new Uint32Array(D.N); tailMin = new Float32Array(D.N);
         resETA = new Float64Array(D.N); resStamp = new Uint32Array(D.N); resBy = new Int32Array(D.N); tailBy = new Int32Array(D.N);
         confAt = new Float32Array(D.conf.length).fill(NaN);
         claimBy = new Int32Array(D.N).fill(-1); claimStamp = new Uint32Array(D.N);
         trap = trapLanes(D);
         for (let i = 0; i < D.nSig; i++) sigOff.push(Math.random() * 50);
+        sigPh = new Uint8Array(D.nSig); sigMd = new Uint8Array(D.nSig); sigT = new Float32Array(D.nSig); sigDem = new Uint16Array(D.nSig * 2);
+        for (let i = 0; i < D.nSig; i++) { sigPh[i] = Math.random() < 0.5 ? 1 : 0; sigT[i] = Math.random() * 20; }
       })
       .catch((e) => { failed = true; console.warn('trànsit:', e); })
       .finally(() => { loading = false; });
@@ -396,9 +407,34 @@ export function createTraffic({ renderer, fetchBin }) {
     const p = prv[i];
     return ptAt(p, D.len[p] + sr, D.ptCount[p] - 2);
   };
+  // Semàfors de dues fases accionats pel trànsit (com els de les cruïlles de veritat amb espires): el verd és per a la
+  // fase que té cotxes esperant, s'allarga mentre la cua passa (fins a un màxim si l'altra espera) i, si ningú no
+  // espera a l'altra fase, no canvia. Abans era un cicle fix de 20 s per fase: verd per a un carrer buit mentre a l'altre
+  // la cua creixia centenars de metres. Groc 3 s i tot vermell 2 s, com abans.
+  let sigPh = null, sigMd = null, sigT = null, sigDem = null;
+  function signals(dt) {
+    sigDem.fill(0);
+    for (let i = 0; i < n; i++) {
+      const l = lane[i];
+      if (((D.flags[l] >> 2) & 3) !== 3 || D.flags[l] & 1) continue;
+      const id = D.sig[l];
+      if (id < 0 || D.len[l] - frontB(i) > 45) continue;
+      sigDem[id * 2 + D.grp[l]]++;
+    }
+    const minG = XO.minGreen ?? 7, maxG = XO.maxGreen ?? 35;
+    for (let id = 0; id < D.nSig; id++) {
+      if (!D.sigTwo[id]) continue;
+      sigT[id] += dt;
+      const ph = sigPh[id], oth = 1 - ph, md = sigMd[id], t = sigT[id];
+      if (md === 0) { if (t >= minG && sigDem[id * 2 + oth] > 0 && (sigDem[id * 2 + ph] === 0 || t >= maxG)) { sigMd[id] = 1; sigT[id] = 0; } }
+      else if (md === 1) { if (t >= 3) { sigMd[id] = 2; sigT[id] = 0; } }
+      else if (t >= 2) { sigPh[id] = oth; sigMd[id] = 0; sigT[id] = 0; }
+    }
+  }
   const sigState = (id, grp) => {
     // 0 verd, 1 groc, 2 vermell
     if (id < 0) return 0;
+    if (D.sigTwo[id] && !XO.fixedSig) return grp === sigPh[id] ? sigMd[id] : 2;
     if (D.sigTwo[id]) {
       // cicle de dues fases: verd G, groc 3 s, tot vermell 2 s, i el mateix per a l'altra fase
       const G = XO.green ?? 20, C = 2 * (G + 5);
@@ -444,23 +480,28 @@ export function createTraffic({ renderer, fetchBin }) {
     const cc = D.conf[idx];
     // (una reserva de qui ve darrere meu no em bloqueja: abans, a les rotondes de trams de 2 m, el de la línia reservava
     // l'entrada, el de davant esperava aquella reserva per sortir i cap dels dos no es movia mai més)
-    const longMerge = D.len[c] > 12 && D.len[cc] > 12 && D.succ[D.sStart[cc]] === D.succ[D.sStart[c]];
-    if (!longMerge && resStamp[cc] === stamp && resETA[cc] < until && !behind(resBy[cc], i)) { wfv = resBy[cc]; return true; }
+    // incorporació: els dos moviments acaben al mateix carril (no es creuen: un va darrere l'altre)
+    const longMerge = D.succ[D.sStart[cc]] === D.succ[D.sStart[c]];
+    const forced = pass[i] > time; // (desfent un bloqueig mutu: només compta qui hi és de debò)
+    hard[i] = 0;
+    if (!forced && !longMerge && resStamp[cc] === stamp && resETA[cc] < until && !behind(resBy[cc], i)) { wfv = resBy[cc]; return true; }
+    hard[i] = 1;
     if (D.succ[D.sStart[cc]] === lane[i]) return false; // (porta al carril on sóc: qui hi és ve darrere meu)
     const f = laneFirst[cc];
-    // Incorporació llarga (rampa d'autopista, dos carrils que en fan un): els dos connectors van de costat i només es
-    // toquen al final. Abans tot el connector era exclusiu (66 m a l'autopista) i qui sortia de la rampa no trobava mai
-    // forat; ara, com a la realitat, n'hi ha prou que al punt d'incorporació no hi coincideixin.
-    if (D.len[c] > 12 && D.len[cc] > 12 && D.succ[D.sStart[cc]] === D.succ[D.sStart[c]]) {
+    // Incorporació (entrada a una rotonda, rampa d'autopista, dos carrils que en fan un): els dos connectors només es
+    // toquen al final. N'hi ha prou que al punt d'incorporació no hi coincideixin: posar-se darrere d'un altre és
+    // seguir-lo, no pas xocar-hi. Abans tot el connector era exclusiu, i a les rotondes amb trànsit qui volia entrar
+    // esperava que no hi hagués ningú a l'anell; la cua arribava a 150 m enrere i tapava els passos de bicis.
+    if (longMerge) {
       if (f >= 0) for (let q = f; q <= laneLast[cc]; q++) {
         const j = order[q], vj = Math.max(v[j], 0.5);
         const tArr = time + Math.max(0, D.len[cc] - frontB(j)) / vj, tClr = time + Math.max(0, D.len[cc] + 2 - rearB(j)) / vj;
         if (tArr < mOut + 0.8 && tClr > mIn - 0.8) { wfv = j; return true; }
       }
-      if (resStamp[cc] === stamp) {
+      if (resStamp[cc] === stamp && !forced) {
         const j = resBy[cc], vj = Math.max(v[j], 3);
         const tArr = resETA[cc] + D.len[cc] / vj;
-        if (!behind(j, i) && tArr < mOut + 0.8 && tArr + (clen[j] + 2) / vj > mIn - 0.8) { wfv = j; return true; }
+        if (!behind(j, i) && tArr < mOut + 0.8 && tArr + (clen[j] + 2) / vj > mIn - 0.8) { wfv = j; hard[i] = 0; return true; }
       }
       if (tailStamp[cc] === stamp && D.len[cc] + tailMin[cc] < 2 && mIn - time < 1.5) { wfv = tailBy[cc]; return true; }
       return false;
@@ -500,6 +541,9 @@ export function createTraffic({ renderer, fetchBin }) {
       if (D.flags[to] & 32) q *= 0.3;
       if (trap[t]) q *= 0.03;
       if (D.cls[to] === D.cls[l]) q *= 1.6;
+      // (com qualsevol conductor, evita el carrer on veu la cua aturada: si no, tothom s'hi ficava igualment i la cua
+      // creixia sense parar)
+      if (!XO.noAvoid && laneFirst[to] >= 0) q /= 1 + (XO.avoid ?? 0.8) * slowN[to];
       // (un autobús no es fica pels carrers residencials, de serveis o de zona 20: no hi cap)
       if (bus && D.cls[to] >= 5 && D.cls[to] <= 8) q *= 0.01;
       chW[k] = q; tot += q;
@@ -620,7 +664,7 @@ export function createTraffic({ renderer, fetchBin }) {
     // (abans la postura era la de l'eix del davant i al pas següent saltava mitja batalla enrere)
     poseOne(i); pcx[i] = cx[i]; pcz[i] = cz[i]; phx[i] = hx[i]; phz[i] = hz[i];
     void dx; void dz;
-    vlim[i] = 0.1; blk[i] = 0; lineWait[i] = 0; nx2[i] = -1; commit2[i] = -1; // (es calculen al primer pas)
+    vlim[i] = 0.1; blk[i] = 0; lineWait[i] = 0; xn.fill(-1, i * XK, i * XK + XK); xc.fill(-1, i * XK, i * XK + XK); pass[i] = 0; dlk[i] = -1e9; // (es calculen al primer pas)
     if (ctype[i] === 4) nBike++;
     // el registre a la graella perquè el pròxim no aparegui a sobre
     const kg = gKey(cx[i], cz[i]); gNext[i] = gHead[kg]; gHead[kg] = i;
@@ -628,12 +672,12 @@ export function createTraffic({ renderer, fetchBin }) {
   }
   function kill(i) {
     if (commit[i] >= 0 && reserved[commit[i]] > 0) reserved[commit[i]]--;
-    if (commit2[i] >= 0 && reserved[commit2[i]] > 0) reserved[commit2[i]]--;
+    for (let k = 0; k < XK; k++) { const x = xc[i * XK + k]; if (x >= 0 && reserved[x] > 0) reserved[x]--; }
     if (ctype[i] === 4) nBike--;
     const j = --n;
     if (i === j) return;
     lane[i] = lane[j]; prv[i] = prv[j]; nxt[i] = nxt[j]; seg[i] = seg[j]; s[i] = s[j]; v[i] = v[j]; vmul[i] = vmul[j]; wait[i] = wait[j]; stuck[i] = stuck[j];
-    alpha[i] = alpha[j]; fade[i] = fade[j]; commit[i] = commit[j]; clen[i] = clen[j]; cwid[i] = cwid[j]; cwb[i] = cwb[j]; cfo[i] = cfo[j]; ctype[i] = ctype[j]; amax[i] = amax[j]; vcap[i] = vcap[j]; vlim[i] = vlim[j]; blk[i] = blk[j]; lineWait[i] = lineWait[j]; nx2[i] = nx2[j]; commit2[i] = commit2[j]; gone[i] = gone[j];
+    alpha[i] = alpha[j]; fade[i] = fade[j]; commit[i] = commit[j]; clen[i] = clen[j]; cwid[i] = cwid[j]; cwb[i] = cwb[j]; cfo[i] = cfo[j]; ctype[i] = ctype[j]; amax[i] = amax[j]; vcap[i] = vcap[j]; vlim[i] = vlim[j]; blk[i] = blk[j]; lineWait[i] = lineWait[j]; xn.copyWithin(i * XK, j * XK, j * XK + XK); xc.copyWithin(i * XK, j * XK, j * XK + XK); pass[i] = pass[j]; dlk[i] = dlk[j]; gone[i] = gone[j];
     hx[i] = hx[j]; hz[i] = hz[j]; cx[i] = cx[j]; cz[i] = cz[j];
     pcx[i] = pcx[j]; pcz[i] = pcz[j]; phx[i] = phx[j]; phz[i] = phz[j]; lat[i] = lat[j]; slow[i] = slow[j]; atRed[i] = atRed[j];
     paint[i * 3] = paint[j * 3]; paint[i * 3 + 1] = paint[j * 3 + 1]; paint[i * 3 + 2] = paint[j * 3 + 2];
@@ -649,11 +693,12 @@ export function createTraffic({ renderer, fetchBin }) {
     for (let i = 0; i < n; i++) sortKey[i] = (lane[i] * 1048576 + Math.min(1048575, Math.max(0, Math.floor(s[i] * 100)))) * 4096 + i;
     const ks = sortKey.subarray(0, n);
     ks.sort();
-    for (let q = 0; q < n; q++) order[q] = ks[q] % 4096;
+    for (let q = 0; q < n; q++) { order[q] = ks[q] % 4096; qpos[order[q]] = q; }
     for (let q = 0; q < n; q++) {
       const l = lane[order[q]];
-      if (laneFirst[l] < 0) { laneFirst[l] = q; touched.push(l); }
+      if (laneFirst[l] < 0) { laneFirst[l] = q; touched.push(l); slowN[l] = 0; }
       laneLast[l] = q;
+      if (v[order[q]] < 2) slowN[l]++;
     }
     // la cua d'un cotxe que acaba de sortir d'un connector encara l'ocupa
     stamp++;
@@ -687,6 +732,29 @@ export function createTraffic({ renderer, fetchBin }) {
       nl = D.sCount[nl] ? D.succ[D.sStart[nl]] : -1;
     }
   }
+  // Incorporació (cremallera): dos connectors que acaben al mateix carril. El que va per l'altre connector i és més a
+  // prop del punt d'incorporació és, de fet, el cotxe del davant: el segueixo com a qualsevol altre. Abans no es veien
+  // fins que tots dos eren al carril de sortida, i a les incorporacions llargues (dos carrils que convergeixen durant
+  // 50 m) s'encavalcaven abans d'arribar-hi.
+  function mergeLead(i) {
+    const l = lane[i];
+    let c, dE;
+    if (D.flags[l] & 1) { c = l; dE = D.len[l] - frontB(i); }
+    else { c = nxt[i]; if (c < 0 || !(D.flags[c] & 1) || commit[i] !== c) return; dE = D.len[l] - frontB(i) + D.len[c]; }
+    if (dE > 60) return;
+    const out = D.succ[D.sStart[c]], a = D.cStart[c], m = D.cCount[c];
+    for (let k = 0; k < m; k++) {
+      const cc = D.conf[a + k];
+      if (D.succ[D.sStart[cc]] !== out || laneFirst[cc] < 0) continue;
+      for (let q = laneFirst[cc]; q <= laneLast[cc]; q++) {
+        const j = order[q], dj = D.len[cc] - frontB(j);
+        // (davant meu: més a prop del final; empat, el de número més baix)
+        if (dj > dE || (dj === dE && j > i)) continue;
+        const g = dE - dj - clen[j];
+        if (g < LD[0]) { LD[0] = g; LD[1] = v[j]; }
+      }
+    }
+  }
   function exits(ln, d) {
     for (let k = 0; k < D.sCount[ln]; k++) {
       const f = laneFirst[D.succ[D.sStart[ln] + k]];
@@ -697,9 +765,11 @@ export function createTraffic({ renderer, fetchBin }) {
   }
   const conflicts = (c, cc) => { const a = D.cStart[c], m = D.cCount[c]; for (let k = 0; k < m; k++) if (D.conf[a + k] === cc) return true; return false; };
   // pot entrar al connector c (la cruïlla)? (el cotxe i és a d metres de la línia)
-  function canEnter(i, c, d, cl = lane[i]) {
+  function canEnter(i, c, d, cl = lane[i], inRun = false) {
     const l = cl, ctl = (D.flags[l] >> 2) & 3;
-    if (ctl === 3) {
+    // (el semàfor de la mitjana d'una doble calçada, dins d'una tirada: el moviment és un de sol i mana el primer
+    // semàfor. Els dos tenien grups diferents i mai no eren verds alhora: el cotxe esperava fins a esvair-se)
+    if (ctl === 3 && !inRun) {
       const st = sigState(D.sig[l], D.grp[l]);
       if (st === 2) { why[i] = 1; return false; }
       if (st === 1 && d > (v[i] * v[i]) / (2 * 3.5)) { why[i] = 1; return false; }
@@ -721,13 +791,17 @@ export function createTraffic({ renderer, fetchBin }) {
     for (let k = 0; k < m; k++) if (blocking(c, a + k, until, i)) { why[i] = 3; wf[i] = wfv; return false; }
     // un altre fa més estona que espera per un moviment que creua el meu: li toca a ell (llevat que m'esperi a mi: tinc
     // la cua al seu camí, i si no passo jo no passarà ningú)
-    for (let k = 0; k < m; k++) {
+    const forced = pass[i] > time;
+    hard[i] = 0;
+    // (qui va per l'anell d'una rotonda té preferència i no cedeix el torn: si s'hi aturava, l'anell s'embussava i
+    // les altres entrades encara esperaven més)
+    for (let k = 0; k < m && !forced && !(D.flags[l] & 2 && !XO.ringClaim); k++) {
       const cc = D.conf[a + k];
       if (claimStamp[cc] === stamp && claimBy[cc] !== i && lineWait[claimBy[cc]] > lineWait[i] && wf[claimBy[cc]] !== i) { why[i] = 4; wf[i] = claimBy[cc]; return false; }
     }
     // cediu el pas, stop, gir a l'esquerra o entrada de rotonda: ningú amb prioritat no ha d'estar a punt d'arribar
     const yieldAll = ctl === 1 || ctl === 2, left = D.flags[c] & 64;
-    if (yieldAll || left) {
+    if ((yieldAll || left) && !forced) {
       for (let k = 0; k < m; k++) {
         const cc = D.conf[a + k], p = D.pred[cc];
         if (p < 0 || p === l) continue;
@@ -746,7 +820,14 @@ export function createTraffic({ renderer, fetchBin }) {
         if (v[j] < 0.5 && wf[j] === i && (why[j] === 3 || why[j] === 6 || why[j] === 7)) continue;
         // acceptació de buit: passo si el que té prioritat arriba quan jo ja hauré sortit (amb mig segon de marge);
         // abans es demanaven 5 s sempre, i a les vies amb molt de trànsit la cua de la secundària no s'acabava mai
-        const gap = XO.gap5 ? rem / Math.max(v[j], 0.5) < 5 : time + rem / Math.max(v[j], 0.5) < until + 0.5;
+        let gap = XO.gap5 ? rem / Math.max(v[j], 0.5) < 5 : time + rem / Math.max(v[j], 0.5) < until + 0.5;
+        // (si el seu moviment s'incorpora al meu carril de sortida, només compta que no coincidim al punt d'incorporació:
+        // si hi arriba quan ja hi he passat, em segueix; si hi passa abans, el segueixo jo)
+        const nj = nxt[j];
+        if (nj >= 0 && D.flags[nj] & 1 && D.succ[D.sStart[nj]] === D.succ[D.sStart[c]]) {
+          const vj = Math.max(v[j], 0.5), tA = time + (rem + D.len[nj]) / vj, tC = tA + (clen[j] + 2) / vj;
+          gap = tA < mOut + 1 && tC > mIn - 0.8;
+        }
         if (rem < Math.max(50, v[j] * 7) && gap && (v[j] > 0.8 || (rem < 9 && commit[j] === nxt[j])) && nxt[j] >= 0 && (nxt[j] === cc || conflicts(c, nxt[j]))) { why[i] = 4; wf[i] = j; return false; }
       }
     }
@@ -755,7 +836,10 @@ export function createTraffic({ renderer, fetchBin }) {
     // (cal lloc per a tot el cos encara que el de davant arrenqui: si després s'atura a la seva cua, em quedaria a mitja
     // cruïlla bloquejant els altres; com a la vida real, no s'entra a la cruïlla si no es pot sortir. El lloc es mira
     // fins al primer vehicle que hi hagi més enllà, encara que el carril de sortida sigui més curt que un cotxe.)
-    const need = clen[i] + 3;
+    // (menys el que ocupen els que ja són dins del mateix connector, davant meu: també han de cabre a la sortida; abans
+    // no es comptaven i el segon es quedava aturat a mitja cruïlla, sovint damunt d'un pas de bicis)
+    let need = clen[i] + 3;
+    if (laneFirst[c] >= 0) for (let q = laneFirst[c]; q <= laneLast[c]; q++) need += clen[order[q]] + S0;
     let room = 0, ln = out, rv = 0, rj = -1;
     for (let hop = 0; hop < (XO.room3 ? 3 : 1) && room < need; hop++) {
       const f = laneFirst[ln];
@@ -769,8 +853,11 @@ export function createTraffic({ renderer, fetchBin }) {
       ln = D.succ[D.sStart[ln]];
       if (hop === (XO.room3 ? 2 : 0)) room = Infinity;
     }
-    if (room < need && !(D.flags[out] & 2 && rv > 2)) { why[i] = 6; wf[i] = rj; return false; }
-    if (tailStamp[out] === stamp) { why[i] = 6; wf[i] = tailBy ? tailBy[out] : -1; return false; }
+    // (dins d'una rotonda, qui segueix per l'anell té preferència i només segueix el del davant: no espera tenir tot el
+    // cos de lloc al tram següent, que a l'anell sovint fa 6 m; abans l'anell anava a mitja capacitat i s'embussava)
+    const ring = D.flags[out] & 2 && D.flags[l] & 2;
+    if (room < need && !(D.flags[out] & 2 && rv > 2) && !forced && !ring) { why[i] = 6; wf[i] = rj; return false; }
+    if (tailStamp[out] === stamp && !forced && !ring) { why[i] = 6; wf[i] = tailBy ? tailBy[out] : -1; return false; }
     why[i] = 0;
     return true;
   }
@@ -802,7 +889,7 @@ export function createTraffic({ renderer, fetchBin }) {
             // un que ve de cara pel seu carril en un carrer estret: ens creuem a poc a poc (squeeze ja ens aparta) en
             // lloc d'aturar-nos tots dos per sempre; només un que ve de cara pel mig del meu camí és un xoc
             if (hx[i] * hx[j] + hz[i] * hz[j] < -0.5 && Math.abs(-(px - jx) * hz[i] + (pz - jz) * hx[i]) > 0.9) continue;
-            wf[i] = j;
+            wf[i] = j; hard[i] = 1;
             return true;
           }
         }
@@ -851,10 +938,67 @@ export function createTraffic({ renderer, fetchBin }) {
       lat[i] += Math.max(-0.055, Math.min(0.055, tgt - lat[i])); // (1,1 m/s de lateral)
     }
   }
+  // Bloquejos mutus: cotxes aturats que s'esperen en cercle (A espera B, B espera C... i algú espera A). Passa a les
+  // rotondes petites plenes, als nusos de carrers curts i quan les regles de prioritat es contradiuen. Es busquen els
+  // cercles seguint «a qui espera cadascú» (o el cotxe del davant, a la cua) i a un sol cotxe del cercle se li dona pas:
+  // per uns segons no cedeix ni espera lloc a la sortida, i només s'atura per un cotxe que hi sigui de debò. Ell es
+  // mou, el cercle es trenca i els altres el segueixen. (Abans aquests cotxes s'esvaïen al cap de 45 s.)
+  const waitOn = (k) => {
+    if (v[k] > 0.3) return -1;
+    const q = qpos[k];
+    if (q + 1 < n && lane[order[q + 1]] === lane[k] && rearB(order[q + 1]) - frontB(k) < 8) return order[q + 1];
+    const w = why[k];
+    if (w !== 3 && w !== 4 && w !== 6 && w !== 7) return -1;
+    const j = wf[k];
+    return j >= 0 && j < n && j !== k ? j : -1;
+  };
+  function unlock() {
+    mark.fill(0, 0, n); inDL.fill(0, 0, n);
+    for (let i0 = 0; i0 < n; i0++) {
+      if (mark[i0]) continue;
+      cyc.length = 0;
+      let k = i0;
+      while (k >= 0 && !mark[k]) { mark[k] = 1; cyc.push(k); k = waitOn(k); }
+      if (k >= 0 && mark[k] === 1) {
+        // cercle: de k fins al final del camí. Té pas el que fa més estona que espera a la línia (sense ningú dins la
+        // cruïlla que li barri el pas de debò)
+        let best = -1, settled = true, minSt = 1e9;
+        for (let t = cyc.indexOf(k); t < cyc.length; t++) {
+          const j = cyc[t];
+          if (stuck[j] < minSt) minSt = stuck[j];
+          if (stuck[j] < 2) { best = -1; settled = false; break; } // (encara s'està aturant: no és un bloqueig)
+          const q = qpos[j], atLine = !(q + 1 < n && lane[order[q + 1]] === lane[j] && rearB(order[q + 1]) - frontB(j) < 8);
+          const w = why[j];
+          if (!atLine || hard[j] || (w !== 3 && w !== 4 && w !== 6) || D.flags[lane[j]] & 1) continue;
+          if (best < 0 || lineWait[j] > lineWait[best]) best = j;
+        }
+        if (best >= 0 && pass[best] <= time) pass[best] = time + 3;
+        // (si no hi ha ningú que pugui passar, és un bloqueig de debò: el cercle i la cua que hi porta)
+        if (settled && (best < 0 || minSt > 20)) for (const j of cyc) inDL[j] = 1;
+      } else if (k >= 0 && inDL[k]) for (const j of cyc) inDL[j] = 1;
+      for (const j of cyc) { mark[j] = 2; if (inDL[j]) dlk[j] = stepN; }
+    }
+  }
+  function reroute(i, l, toEnd) {
+    const c0 = nxt[i], bike = ctype[i] === 4;
+    for (let k = 0; k < D.sCount[l]; k++) {
+      const c = D.succ[D.sStart[l] + k];
+      if (c === c0 || (!bike && D.flags[c] & 128) || !(D.flags[c] & 1)) continue;
+      const to = D.succ[D.sStart[c]];
+      if (trap[c] && !trap[c0]) continue;
+      if (ctype[i] === 2 && D.cls[to] >= 5 && D.cls[to] <= 8) continue;
+      const w = why[i], wv = wf[i];
+      if (canEnter(i, c, toEnd, l)) { nxt[i] = c; xn.fill(-1, i * XK, i * XK + XK); lineWait[i] = 0; why[i] = 0; return true; }
+      why[i] = w; wf[i] = wv;
+    }
+    return false;
+  }
   function step(dt) {
     time += dt;
     stepN++;
     sortLanes();
+    if (!XO.noUnlock && stepN % 5 === 0) unlock();
+    signals(dt);
     // torns: qui espera a la línia fa més de 3 s reclama el seu connector (el més antic guanya)
     for (let j = 0; j < n; j++) {
       const c = nxt[j];
@@ -868,16 +1012,22 @@ export function createTraffic({ renderer, fetchBin }) {
       const eta = time + Math.max(0, D.len[lane[j]] - frontB(j)) / Math.max(v[j], 1.5);
       if (resStamp[c] !== stamp || eta < resETA[c]) { resStamp[c] = stamp; resETA[c] = eta; resBy[c] = j; }
     }
-    // (i la segona reserva de qui fa dues cruïlles d'una tirada: hi arribarà després de la primera i del tram curt)
+    // (i les altres reserves de qui fa unes quantes cruïlles d'una tirada: hi arribarà després de les anteriors i dels
+    // trams curts)
     for (let j = 0; j < n; j++) {
-      const c2 = commit2[j];
-      if (c2 < 0) continue;
-      const c1 = commit[j];
+      if (xc[j * XK] < 0) continue;
       let d = Math.max(0, D.len[lane[j]] - frontB(j));
-      if (c1 >= 0 && lane[j] !== c1) d += D.len[c1] + D.len[D.succ[D.sStart[c1]]];
-      else if (D.flags[lane[j]] & 1) d += D.len[D.succ[D.sStart[lane[j]]]];
-      const eta = time + d / Math.max(v[j], 1.5);
-      if (resStamp[c2] !== stamp || eta < resETA[c2]) { resStamp[c2] = stamp; resETA[c2] = eta; resBy[c2] = j; }
+      let c = D.flags[lane[j]] & 1 ? lane[j] : commit[j];
+      if (c < 0) continue;
+      if (c !== lane[j]) d += D.len[c];
+      for (let k = 0; k < XK; k++) {
+        const x = xc[j * XK + k];
+        if (x < 0) break;
+        d += D.len[D.succ[D.sStart[c]]];
+        const eta = time + d / Math.max(v[j], 1.5);
+        if (resStamp[x] !== stamp || eta < resETA[x]) { resStamp[x] = stamp; resETA[x] = eta; resBy[x] = j; }
+        d += D.len[x]; c = x;
+      }
     }
     squeeze();
     for (let q = 0; q < n; q++) {
@@ -887,20 +1037,30 @@ export function createTraffic({ renderer, fetchBin }) {
       // (creuant-se amb un altre en un carrer estret: a poc a poc)
       const v0 = Math.min(kmh(l) * vmul[i], vcap[i], vlim[i], slow[i] ? 4.5 : 99), am = amax[i];
       leader(i, q);
+      if (!XO.noZip) mergeLead(i);
       let a = idm(v[i], v0, LD[0], v[i] - LD[1], am);
       const nc = nxt[i];
       const toEnd = D.len[l] - frontB(i);
       // Dues cruïlles seguides amb un tram entremig massa curt per esperar-hi (el mig d'un carrer de doble calçada, el
       // pas de bicis que OSM talla a cada sentit): o es poden fer totes dues d'una tirada, o no s'entra a la primera.
       // Així ningú no queda aturat a mig pas de vianants ni a mitja calçada.
-      let gate2 = -1, gate2D = 0, gate2L = -1;
+      // (abans només dues: als nusos de passos de bicis n'hi ha tres o quatre amb trams de 2 m, i el ciclista o el cotxe
+      // es quedava aturat en un d'aquests trams amb la cua dins la cruïlla d'abans, esperant els que l'esperaven a ell)
+      let ng = 1, stopAny = false;
+      GT[0] = nc; GDd[0] = toEnd; GLn[0] = l;
       if (!XO.noKerb && nc >= 0 && D.flags[nc] & 1 && commit[i] !== nc) {
-        const n2 = D.succ[D.sStart[nc]];
         const short = ctype[i] === 4 ? 14 : clen[i] + 3;
-        if (n2 >= 0 && !(D.flags[n2] & 1) && D.len[n2] < short && D.sCount[n2]) {
-          if (nx2[i] < 0) nx2[i] = chooseNext(n2, ctype[i] === 4, ctype[i] === 2);
-          const g = nx2[i];
-          if (g >= 0 && D.flags[g] & 1 && D.cCount[g] > 0) { gate2 = g; gate2D = toEnd + D.len[nc] + D.len[n2]; gate2L = n2; }
+        let c = nc, d = toEnd;
+        for (let k = 0; k < XK; k++) {
+          const n2 = D.sCount[c] ? D.succ[D.sStart[c]] : -1;
+          if (n2 < 0 || D.flags[n2] & 1 || D.len[n2] >= short || !D.sCount[n2]) break;
+          if (xn[i * XK + k] < 0) xn[i * XK + k] = chooseNext(n2, ctype[i] === 4, ctype[i] === 2);
+          const g = xn[i * XK + k];
+          if (g < 0 || !(D.flags[g] & 1) || !D.cCount[g]) break;
+          d += D.len[c] + D.len[n2];
+          GT[ng] = g; GDd[ng] = d; GLn[ng] = n2; ng++;
+          if (((D.flags[n2] >> 2) & 3) === 2) stopAny = true;
+          c = g;
         }
       }
       const gate = nc, gateD = toEnd, gateL = l;
@@ -912,21 +1072,29 @@ export function createTraffic({ renderer, fetchBin }) {
         let stop = false;
         // (també quan l'stop és a la segona cruïlla d'una tirada: abans el temps d'espera només comptava per a la primera
         // i el cotxe es quedava per sempre davant d'un stop que no podia complir, amb tota la cua al darrere)
-        if ((ctl === 2 || (gate2L >= 0 && ((D.flags[gate2L] >> 2) & 3) === 2)) && toEnd < 3 && v[i] < 0.6) wait[i] += dt;
+        if ((ctl === 2 || stopAny) && toEnd < 3 && v[i] < 0.6) wait[i] += dt;
         // només reserva el primer de la cua: un de darrere encara no sap quan hi arribarà (reservar-ho tot aquest temps
         // bloquejava els altres moviments i acabava en embussos encreuats)
         const first = !(q + 1 < n && lane[order[q + 1]] === l);
         if (toEnd < dDec && first) {
-          if (canEnter(i, gate, gateD, gateL) && (gate2 < 0 || canEnter(i, gate2, gate2D, gate2L))) {
-            commit[i] = gate; reserved[gate]++; lineWait[i] = 0;
-            if (gate2 >= 0) { commit2[i] = gate2; reserved[gate2]++; }
+          let ok = true;
+          for (let k = 0; k < ng && ok; k++) ok = canEnter(i, GT[k], GDd[k], GLn[k], k > 0);
+          if (ok) {
+            commit[i] = gate; reserved[gate]++; lineWait[i] = 0; pass[i] = 0;
+            xc.fill(-1, i * XK, i * XK + XK);
+            for (let k = 1; k < ng; k++) { xc[i * XK + k - 1] = GT[k]; reserved[GT[k]]++; }
             // (la reserva compta ja en aquest mateix pas: abans es calculaven totes al començament del pas, i dos cotxes
             // que es decidien alhora per dos moviments que es creuen no veien la reserva de l'altre i entraven tots dos)
             const eta = time + Math.max(0, toEnd) / Math.max(v[i], 1.5);
             if (resStamp[gate] !== stamp || eta < resETA[gate]) { resStamp[gate] = stamp; resETA[gate] = eta; resBy[gate] = i; }
-            if (gate2 >= 0) { const e2 = time + gate2D / Math.max(v[i], 1.5); if (resStamp[gate2] !== stamp || e2 < resETA[gate2]) { resStamp[gate2] = stamp; resETA[gate2] = e2; resBy[gate2] = i; } }
+            for (let k = 1; k < ng; k++) { const g = GT[k], e2 = time + GDd[k] / Math.max(v[i], 1.5); if (resStamp[g] !== stamp || e2 < resETA[g]) { resStamp[g] = stamp; resETA[g] = e2; resBy[g] = i; } }
           }
-          else { stop = true; if (v[i] < 0.5 && toEnd < 6 && why[i] !== 1) lineWait[i] += dt; }
+          else {
+            stop = true; if (v[i] < 0.5 && toEnd < 6 && why[i] !== 1) lineWait[i] += dt;
+            // la sortida és plena fa estona: com faria qualsevol, agafa una altra sortida que tingui lloc (així no es
+            // fan nusos a les illes de carrers curts, on la cua dona la volta a l'illa i es tanca sobre si mateixa)
+            if (why[i] === 6 && lineWait[i] > (XO.reroute ?? 3) && v[i] < 0.5) reroute(i, l, toEnd);
+          }
         } else if (toEnd < dDec) { why[i] = 0; } else if (ctl === 2 || (ctl === 3 && sigState(D.sig[gateL], D.grp[gateL]) !== 0)) stop = true;
         if (stop) a = Math.min(a, idm(v[i], v0, toEnd + S0 - 0.8, v[i], am));
       }
@@ -952,15 +1120,15 @@ export function createTraffic({ renderer, fetchBin }) {
         if (nl < 0) { s[i] = D.len[lane[i]]; if (fade[i] > 0) gone[i] = 1; fade[i] = -1; alpha[i] = Math.min(alpha[i], 0.3); break; }
         // mai no s'entra a una cruïlla sense haver-la reservada (encara que calgui frenar en sec a la línia)
         // (un connector sense cap conflicte, com l'accés de la vorera a un pas de bicis, no cal reservar-lo)
-        if (D.flags[nl] & 1 && D.cCount[nl] > 0 && commit[i] !== nl && commit2[i] !== nl) { s[i] = D.len[lane[i]]; v[i] = 0; break; }
+        if (D.flags[nl] & 1 && D.cCount[nl] > 0 && commit[i] !== nl && !hasX(i, nl)) { s[i] = D.len[lane[i]]; v[i] = 0; break; }
         s[i] -= D.len[lane[i]];
         if (commit[i] === nl) { if (reserved[nl] > 0) reserved[nl]--; commit[i] = -1; }
-        // (en sortir del primer connector, la segona reserva passa a ser la reserva del pròxim: no s'hi torna a decidir)
-        if (commit[i] < 0 && commit2[i] >= 0 && !(D.flags[nl] & 1)) { commit[i] = commit2[i]; commit2[i] = -1; }
-        else if (commit2[i] === nl) { if (reserved[nl] > 0) reserved[nl]--; commit2[i] = -1; }
+        // (en sortir d'un connector, la reserva següent de la tirada passa a ser la del pròxim: no s'hi torna a decidir)
+        if (commit[i] < 0 && xc[i * XK] >= 0 && !(D.flags[nl] & 1)) { commit[i] = xc[i * XK]; popX(xc, i); }
+        else if (xc[i * XK] === nl) { if (reserved[nl] > 0) reserved[nl]--; popX(xc, i); }
         prv[i] = lane[i]; lane[i] = nl; seg[i] = 0; wait[i] = 0; lineWait[i] = 0;
-        // (al tram del pas, la sortida ja triada a la vorera)
-        if (nx2[i] >= 0 && !(D.flags[nl] & 1)) { nxt[i] = nx2[i]; nx2[i] = -1; }
+        // (al tram curt, la sortida ja triada abans de la primera cruïlla)
+        if (xn[i * XK] >= 0 && !(D.flags[nl] & 1)) { nxt[i] = xn[i * XK]; popX(xn, i); }
         else nxt[i] = chooseNext(nl, ctype[i] === 4, ctype[i] === 2);
       }
     }
@@ -1012,7 +1180,10 @@ export function createTraffic({ renderer, fetchBin }) {
       // veu molt); fora de la vista, aviat, que així es desfan els nusos sense que ningú ho vegi. Abans eren 12 s a tot
       // arreu, i a la vista s'esvaïen uns 20 cotxes per minut que haurien arrencat tot sol.
       const seen = cx[i] > vis[0] - 20 && cx[i] < vis[2] + 20 && cz[i] > vis[1] - 20 && cz[i] < vis[3] + 20;
-      const lim = atRed[i] ? 90 : (D.flags[lane[i]] & 1) ? (seen ? 30 : 8) : seen ? XO.stuckFade ?? 45 : 12;
+      // (davant de qui mira, una cua normal espera: un cotxe que desapareix d'una cua es veu molt més que la cua. Aviat
+      // només si és en un bloqueig mutu que ningú no pot desfer)
+      const dead = stepN - dlk[i] < 20;
+      const lim = atRed[i] ? 90 : (D.flags[lane[i]] & 1) ? (seen ? (dead ? 30 : 60) : 8) : seen ? (dead ? 45 : XO.stuckFade ?? 100) : 12;
       if (stuck[i] > lim && fade[i] > 0) { fade[i] = -1; gone[i] = 2 + why[i]; }
       alpha[i] = Math.max(0, Math.min(1, alpha[i] + fade[i] * fd));
       if (fade[i] < 0 && alpha[i] <= 0) { if (XO.log) XO.log(gone[i], lane[i], cx[i], cz[i], cx[i] > vis[0] && cx[i] < vis[2] && cz[i] > vis[1] && cz[i] < vis[3]); kill(i); }
@@ -1105,7 +1276,7 @@ export function createTraffic({ renderer, fetchBin }) {
       if (reserved) for (let l = 0; l < reserved.length; l++) res += reserved[l];
       return { target, stopped, stuck: st, overlaps: ov, reserved: res, meanV: n ? mv / n : 0 };
     },
-    _state: () => ({ wf, lat, lane, s, v, cx, cz, hx, hz, clen, cwid, stuck, n, D, why, commit, nxt, reserved, order, alpha, geo, uniforms, resETA, resStamp, tailStamp, prv, get time() { return time; }, get stamp() { return stamp; } }),
+    _state: () => ({ wf, atRed, lineWait, lat, lane, s, v, cx, cz, hx, hz, clen, cwid, stuck, n, D, why, commit, nxt, reserved, order, alpha, geo, uniforms, resETA, resStamp, tailStamp, prv, get time() { return time; }, get stamp() { return stamp; } }),
   };
   // dos rectangles orientats es toquen (eixos separadors), amb 5 cm de marge
   function obbOverlap(i, j) {

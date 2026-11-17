@@ -125,6 +125,63 @@ export async function exportLaneInput(c) {
   await fs.writeFile(RAW + 'lanes_asph.bin', packRings(rings));
   await buildLanes(segs, OUT, nodeCtrl, sigPts, rings, tunnels);
 }
+// Rotondes que OSM no marca com a tals (junction=roundabout): un anell tancat de vies d'un sol sentit, curt i sense
+// cantonades (a cada nus el camí segueix gairebé recte). Sense la marca, els que hi entraven tenien la mateixa
+// prioritat que els de dins, l'anell s'omplia i quedava travat per sempre. Una illa de cases de carrers d'un sentit
+// no hi entra: té cantonades de 90°.
+function markRoundabouts(segs) {
+  const out = new Map(), dirAt = (s, end) => {
+    const p = s.pts, f = s.ow === 1;
+    const [a, b] = end ? (f ? [p[p.length - 2], p[p.length - 1]] : [p[1], p[0]]) : f ? [p[0], p[1]] : [p[p.length - 1], p[p.length - 2]];
+    const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    return [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
+  };
+  const E = [];
+  for (const s of segs) {
+    if (s.bike || !s.ow || s.layer) continue;
+    const e = { s, from: s.ow === 1 ? s.a : s.b, to: s.ow === 1 ? s.b : s.a, d0: dirAt(s, false), d1: dirAt(s, true) };
+    E.push(e);
+    let a = out.get(e.from); if (!a) out.set(e.from, (a = [])); a.push(e);
+  }
+  let nRing = 0, nSeg = 0;
+  const done = new Set();
+  for (const e0 of E) {
+    if (e0.s.rb || done.has(e0)) continue;
+    // camí sense cantonades des del final de e0 fins al seu començament
+    const path = [e0];
+    const dfs = (e, len) => {
+      if (len > 220 || path.length > 12) return false;
+      for (const f of out.get(e.to) || []) {
+        if (e.d1[0] * f.d0[0] + e.d1[1] * f.d0[1] < 0.72) continue; // (més de ~44° de gir: cantonada)
+        if (f === e0) return path.length >= 2;
+        if (path.includes(f)) continue;
+        path.push(f);
+        if (dfs(f, len + f.s.len)) return true;
+        path.pop();
+      }
+      return false;
+    };
+    if (!dfs(e0, e0.s.len)) continue;
+    // girar en total una volta (360°): no és pas un tram d'anada i tornada estrany
+    let turn = 0;
+    for (let k = 0; k < path.length; k++) {
+      const e = path[k], p = e.s.ow === 1 ? e.s.pts : [...e.s.pts].reverse();
+      for (let i = 1; i < p.length; i++) {
+        const q = i + 1 < p.length ? p[i + 1] : null;
+        if (!q) break;
+        const a1 = Math.atan2(p[i][1] - p[i - 1][1], p[i][0] - p[i - 1][0]), a2 = Math.atan2(q[1] - p[i][1], q[0] - p[i][0]);
+        let d = a2 - a1; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; turn += d;
+      }
+      const n = path[(k + 1) % path.length];
+      const a1 = Math.atan2(e.d1[1], e.d1[0]), a2 = Math.atan2(n.d0[1], n.d0[0]);
+      let d = a2 - a1; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; turn += d;
+    }
+    if (Math.abs(Math.abs(turn) - 2 * Math.PI) > 0.8) continue;
+    nRing++;
+    for (const e of path) { done.add(e); if (!e.s.rb) { e.s.rb = 1; e.s.rank += 20; nSeg++; } }
+  }
+  console.log(`  trànsit: ${nRing} rotondes sense marcar a OSM (${nSeg} trams)`);
+}
 function unionAsphalt(polys) {
   const t0 = Date.now(), S = 100;
   const toP = (r, pos) => { const p = r.map((q) => ({ X: Math.round(q[0] * S), Y: Math.round(q[1] * S) })); if (ClipperLib.Clipper.Orientation(p) !== pos) p.reverse(); return p; };
@@ -382,6 +439,7 @@ function movesOf(v) {
 
 export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = null, tunnels = []) {
   const ASP = rings && rings.length ? asphaltIndex(rings) : null;
+  markRoundabouts(segs);
   // carrils de tram: [{ pts, seg, dir, j, n, a(node inici), b(node final) }]
   const nodeSegs = new Map(); // node → [{ seg, hw, w }]
   const addN = (k, s) => { let a = nodeSegs.get(k); if (!a) nodeSegs.set(k, (a = [])); a.push(s); };
@@ -693,6 +751,8 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
           else if (c.mv === 'r') idx.forEach((i, q) => pairs.push([i, Math.max(0, m - idx.length + q)]));
           else idx.forEach((i, q) => pairs.push([i, Math.min(m - 1, q)]));
           // a l'anell de la rotonda: s'hi entra pel carril exterior (dreta) i se'n surt des de qualsevol carril
+          // (provat: deixar entrar i sortir també pel carril de dins fa més embussos, perquè cada entrada i sortida
+          // creua el flux del carril de fora)
           if (c.outL[0].seg.rb && !ref.seg.rb) { pairs.length = 0; idx.forEach((i) => pairs.push([i, m - 1])); }
           for (const [i, o] of pairs) emit(c, i, o, false);
         }
