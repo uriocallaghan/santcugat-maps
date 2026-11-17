@@ -1,6 +1,6 @@
 import { QX, qvx } from './config.mjs';
 import { offsetRing } from './streets.mjs';
-import { roofDirections } from './roofdir.mjs';
+import { encodeRd, decodeRd, packRdTile, PROPS, PROP_IDS, quantArgs, drawProp } from '../src/roofgen.js';
 // Detall de cobertes per a la capa de prop (public/data/r_<i>_<j>.bin): només es dibuixa amb la càmera baixa.
 //   - teulades de teula: aiguavessos per a qualsevol planta (no només els quadrilàters), amb frontons a les parets
 //     mitgeres, ràfec de 35 cm amb cantell, carener i aiguafons rematats, xemeneies i alguna finestra de teulada;
@@ -115,7 +115,8 @@ function convexHit(A, B) {
   return true;
 }
 // rectangle centrat a (cx, cz): w al llarg de (ux, uz), d en perpendicular
-const rect = (cx, cz, ux, uz, w, d) => [[-w, -d], [w, -d], [w, d], [-w, d]].map(([a, b]) => [cx + (a * ux - b * uz) / 2, cz + (a * uz + b * ux) / 2]);
+// (la forma queda anotada al resultat: els prismes la desen com a ordre, src/roofgen.js)
+const rect = (cx, cz, ux, uz, w, d) => { const r = [[-w, -d], [w, -d], [w, d], [-w, d]].map(([a, b]) => [cx + (a * ux - b * uz) / 2, cz + (a * uz + b * ux) / 2]); r.shape = { k: 2, cx, cz, ux, uz, w, d }; return r; };
 function segDist2(p, a, b) {
   const dx = b[0] - a[0], dz = b[1] - a[1], l2 = dx * dx + dz * dz || 1;
   const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l2));
@@ -703,7 +704,7 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
 
   const meshOf = (c) => {
     const k = Math.min(TB - 1, Math.max(0, Math.floor(c[1] / TS))) * TB + Math.min(TB - 1, Math.max(0, Math.floor(c[0] / TS)));
-    if (!chunks.has(k)) chunks.set(k, { p: [], c: [], i: [], maxY: 0 });
+    if (!chunks.has(k)) chunks.set(k, { p: [], c: [], i: [], cmds: [], maxY: 0 });
     return chunks.get(k);
   };
   const vtx = (m, x, y, z, col, a) => {
@@ -714,18 +715,19 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
   };
   // prisma vertical: planta convexa, base per vèrtex (pot seguir el pendent) i tapa plana
   // (sides = false: només la tapa, per als barrets de les xemeneies)
+  // (es desa com a ordre de dibuix, src/roofgen.js: el visor en fa els triangles)
+  const TAU = Math.PI * 2;
+  const shapeOf = (ring) => {
+    const s = ring.shape;
+    if (s && s.k === 1 && s.r > 0) return { k: 1, c: [qv(s.cx), qv(s.cz)], r: Math.round(s.r * 1000), n: s.n, a: ((Math.round((s.a0 / TAU) * 4096) % 4096) + 4096) % 4096 };
+    if (s && s.k === 2 && s.w > 0 && s.d > 0 && Math.abs(Math.hypot(s.ux, s.uz) - 1) < 1e-6) return { k: 2, c: [qv(s.cx), qv(s.cz)], a: ((Math.round((Math.atan2(s.uz, s.ux) / TAU) * 65536) % 65536) + 65536) % 65536, w: Math.round(s.w * 1000), d: Math.round(s.d * 1000) };
+    return { k: 0, pts: ring.map((p) => [qv(p[0]), qv(p[1])]) };
+  };
   function prism(m, ring, y0, y1, col, aBot = 70, top = true, topCol = col, sides = true) {
-    const n = ring.length, o = m.p.length / 3;
-    if (!sides) { for (const p of ring) vtx(m, p[0], y1, p[1], topCol, 255); for (let k = 1; k < n - 1; k++) m.i.push(o, o + k, o + k + 1); return; }
-    ring.forEach((p, k) => { vtx(m, p[0], Array.isArray(y0) ? y0[k] : y0, p[1], col, aBot); vtx(m, p[0], y1, p[1], col, 255); });
-    for (let k = 0; k < n; k++) { const a0 = o + k * 2, a1 = o + ((k + 1) % n) * 2; m.i.push(a0, a1, a0 + 1, a0 + 1, a1, a1 + 1); }
-    if (top) {
-      let t = o + 1;
-      if (topCol !== col) { t = m.p.length / 3; for (const p of ring) vtx(m, p[0], y1, p[1], topCol, 255); for (let k = 1; k < n - 1; k++) m.i.push(t, t + k, t + k + 1); }
-      else for (let k = 1; k < n - 1; k++) m.i.push(t, t + k * 2, t + (k + 1) * 2);
-    }
+    m.cmds.push({ t: 0, s: shapeOf(ring), y0: Array.isArray(y0) ? y0.map(qy) : qy(y0), y1: qy(y1), col, aBot, top, topCol: topCol === col ? null : topCol, sides });
+    m.maxY = Math.max(m.maxY, y1);
   }
-  const circle = (cx, cz, r, n = 8, a0 = 0) => Array.from({ length: n }, (_, k) => [cx + Math.cos(a0 + (k / n) * Math.PI * 2) * r, cz + Math.sin(a0 + (k / n) * Math.PI * 2) * r]);
+  const circle = (cx, cz, r, n = 8, a0 = 0) => { const c = Array.from({ length: n }, (_, k) => [cx + Math.cos(a0 + (k / n) * Math.PI * 2) * r, cz + Math.sin(a0 + (k / n) * Math.PI * 2) * r]); c.shape = { k: 1, cx, cz, r, n, a0 }; return c; };
 
   // --- carener i aiguafons: llom de peces de teula (secció en V invertida, 36 cm d'ample i 10 cm d'alt)
   function ridgeCap(m, a, b, H, col) {
@@ -1120,8 +1122,8 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
     const m = target || meshOf(centroid(outer)), mr = meshOf(centroid(outer));
     const i0 = m.i.length;
     // (per desfer una teulada que no passa la revisió i provar la següent manera de fer-la)
-    const snap = [m.p.length, m.c.length, m.i.length, mr.p.length, mr.c.length, mr.i.length];
-    const undo = () => { m.p.length = snap[0]; m.c.length = snap[1]; m.i.length = snap[2]; mr.p.length = snap[3]; mr.c.length = snap[4]; mr.i.length = snap[5]; };
+    const snap = [m.p.length, m.c.length, m.i.length, mr.p.length, mr.c.length, mr.i.length, m.cmds?.length, mr.cmds.length];
+    const undo = () => { m.p.length = snap[0]; m.c.length = snap[1]; m.i.length = snap[2]; mr.p.length = snap[3]; mr.c.length = snap[4]; mr.i.length = snap[5]; if (m.cmds) m.cmds.length = snap[6]; mr.cmds.length = snap[7]; };
     let used = null;
     const cc = [0, Math.max(0, col[1] - 50), col[2]];
     const gOf = (roof, k, dy = 0) => { const g = roof.PL[k].g; return (p) => g[0] * p[0] + g[1] * p[1] + g[2] + dy; };
@@ -1323,26 +1325,10 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
     const m = meshOf(c), g = Math.floor(R() * 255);
     const ob = obbOf(r), sd = R() < 0.5 ? 1 : -1;
     const deep = (p) => { const t = ((p[0] - ob.cx) * ob.ux + (p[1] - ob.cz) * ob.uz) / Math.max(ob.L, 0.1); return Math.round(Math.min(1, Math.max(0, 0.5 + sd * t)) * 255); };
-    const YW = 0.05, YC = 0.32, cp = [8, g, 0];
-    // paret vertical al llarg d'un anell (y0 → y1)
-    const wall = (ring, y0, y1, a0, a1) => {
-      const o = m.p.length / 3, n = ring.length;
-      for (const p of ring) { vtx(m, p[0], y0, p[1], cp, a0); vtx(m, p[0], y1, p[1], cp, a1); }
-      for (let i = 0; i < n; i++) { const a = o + i * 2, b2 = o + ((i + 1) % n) * 2; m.i.push(a, b2, a + 1, a + 1, b2, b2 + 1); }
-    };
-    wall(r, 0, YC, 0, 255);          // cantell exterior, de terra a dalt
-    wall(inner, YW, YC, 0, 255);     // paret interior, de l'aigua a dalt
-    // dalt del coronament: l'anell entre la vora i l'interior
-    { const o = m.p.length / 3, fl = [];
-      for (const p of [...r, ...inner]) { fl.push(p[0], p[1]); vtx(m, p[0], YC, p[1], cp, 255); }
-      const t = earcut(fl, [r.length]);
-      for (let k = 0; k < t.length; k += 3) m.i.push(o + t[k], o + t[k + 1], o + t[k + 2]); }
-    const w = m.p.length / 3, fl = [];
-    for (const p of inner) { fl.push(p[0], p[1]); vtx(m, p[0], YW, p[1], [7, g, deep(p)], 255); }
-    const t = earcut(fl);
-    for (let k = 0; k < t.length; k += 3) m.i.push(w + t[k], w + t[k + 1], w + t[k + 2]);
+    // (ordre de dibuix, src/roofgen.js)
+    m.cmds.push({ t: 2, g, r: r.map((p) => [qv(p[0]), qv(p[1])]), inner: inner.map((p) => [qv(p[0]), qv(p[1])]), deep: inner.map(deep) });
+    m.maxY = Math.max(m.maxY, 0.32);
     stats.pool = (stats.pool || 0) + 1;
-    stats.tPool = (stats.tPool || 0) + r.length * 2 + inner.length * 2 + t.length / 3;
   }
 
   // ---------- quadrilàters a quatre aigües (la teulada és a b_*) ----------
@@ -1583,40 +1569,14 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
   // ---------- tanques de parcel·la (scripts/parcels.mjs) ----------
   // Mur (kind 5, color de façana) o bardissa (kind 6, fullatge) al llarg d'una polilínia: prisma de secció trapezial
   // (base t, dalt t·top), alçada H per punt. Després de quantitzar (pas de 18 cm) el gruix mai queda a zero.
+  // (ordre de dibuix, src/roofgen.js)
   function fence(line, H, t, kind, v, top = 1) {
     const n = line.length;
     if (n < 2) return;
-    const m = meshOf(line[n >> 1]), col = [kind, v, 1], o = m.p.length / 3, i0 = m.i.length;
-    const aBot = kind === 6 ? 90 : 60;
-    for (let i = 0; i < n; i++) {
-      const a = line[Math.max(i - 1, 0)], b = line[i], c = line[Math.min(i + 1, n - 1)];
-      let d1 = [b[0] - a[0], b[1] - a[1]], d2 = [c[0] - b[0], c[1] - b[1]];
-      const l1 = Math.hypot(...d1) || 1, l2 = Math.hypot(...d2) || 1;
-      d1 = [d1[0] / l1, d1[1] / l1]; d2 = [d2[0] / l2, d2[1] / l2];
-      if (i === 0) d1 = d2; if (i === n - 1) d2 = d1;
-      let nx = -(d1[1] + d2[1]), nz = d1[0] + d2[0];
-      const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
-      const mi = 1 / Math.max(nx * -d1[1] + nz * d1[0], 0.5);
-      const h = Array.isArray(H) ? H[i] : H;
-      for (const [w, y, al] of [[t / 2, 0, aBot], [(t * top) / 2, h, 255]]) {
-        const L = [qv(b[0] + nx * w * mi), qv(b[1] + nz * w * mi)], R = [qv(b[0] - nx * w * mi), qv(b[1] - nz * w * mi)];
-        // gruix quantitzat massa prim: s'obre un pas cap a fora en l'eix dominant de la normal
-        const pw = ((L[0] - R[0]) * nx + (L[1] - R[1]) * nz) / Q;
-        if (pw < Math.min(w * 2, 0.3) * 0.6) { const ax = Math.abs(nx) > Math.abs(nz) ? 0 : 1, sg = Math.sign(ax ? nz : nx) || 1; L[ax] += sg; R[ax] -= sg; }
-        m.p.push(L[0], qy(y), L[1], R[0], qy(y), R[1]);
-        m.c.push(...col, al, ...col, al);
-        m.maxY = Math.max(m.maxY, y);
-      }
-    }
-    // vèrtexs per punt: 0 base esq., 1 base dreta, 2 dalt esq., 3 dalt dreta
-    for (let i = 0; i + 1 < n; i++) {
-      const A = o + i * 4, B = A + 4;
-      m.i.push(A, B, A + 2, A + 2, B, B + 2); // cara esquerra
-      m.i.push(A + 1, A + 3, B + 1, B + 1, A + 3, B + 3); // cara dreta
-      m.i.push(A + 2, B + 2, A + 3, A + 3, B + 2, B + 3); // dalt
-    }
-    for (const [A, s] of [[o, 1], [o + (n - 1) * 4, -1]]) { if (s > 0) m.i.push(A, A + 2, A + 1, A + 1, A + 2, A + 3); else m.i.push(A, A + 1, A + 2, A + 2, A + 1, A + 3); }
-    stats.tFence = (stats.tFence || 0) + (m.i.length - i0) / 3;
+    const m = meshOf(line[n >> 1]);
+    m.cmds.push({ t: 1, line: line.map((p) => [qv(p[0]), qv(p[1])]), H: Array.isArray(H) ? H.map(qy) : qy(H), t1: Math.round(t * 1000), kind, v, top: Math.round(top * 100) });
+    m.maxY = Math.max(m.maxY, ...(Array.isArray(H) ? H : [H]));
+    stats.tFence = (stats.tFence || 0) + (n - 1) * 6 + 4;
     stats[kind === 6 ? 'hedge' : 'wall'] = (stats[kind === 6 ? 'hedge' : 'wall'] || 0) + 1;
   }
 
@@ -1636,26 +1596,34 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
       return Buffer.concat([Buffer.from(new Uint32Array([nv, indices.length, stride, ve.length, ie.length]).buffer), pad(ve), pad(ie)]);
     };
     const meta = [];
-    let bytes = 0, tris = 0;
+    let bytes = 0, tris = 0, cmdTris = 0;
     for (const f of (await fs.readdir(OUT)).filter((f) => /^r_\d+_\d+\.bin$/.test(f))) await fs.unlink(OUT + f);
     for (const [k, ch] of [...chunks.entries()].sort((a, b) => a[0] - b[0])) {
       const nv = ch.p.length / 3;
-      if (!nv || !ch.i.length) continue;
-      const v = new Uint8Array(nv * 12), dv = new DataView(v.buffer);
-      for (let i = 0; i < nv; i++) {
-        dv.setUint16(i * 12, ch.p[i * 3] & 0xffff, true); dv.setUint16(i * 12 + 2, ch.p[i * 3 + 1], true); dv.setUint16(i * 12 + 4, ch.p[i * 3 + 2] & 0xffff, true);
-        for (let j = 0; j < 4; j++) v[i * 12 + 6 + j] = ch.c[i * 4 + j];
-        v[i * 12 + 10] = ch.p[i * 3] >> 16; v[i * 12 + 11] = ch.p[i * 3 + 2] >> 16;
+      if (!(nv && ch.i.length) && !ch.cmds.length) continue;
+      let mesh = new Uint8Array(0);
+      if (nv && ch.i.length) {
+        const v = new Uint8Array(nv * 12), dv = new DataView(v.buffer);
+        for (let i = 0; i < nv; i++) {
+          dv.setUint16(i * 12, ch.p[i * 3] & 0xffff, true); dv.setUint16(i * 12 + 2, ch.p[i * 3 + 1], true); dv.setUint16(i * 12 + 4, ch.p[i * 3 + 2] & 0xffff, true);
+          for (let j = 0; j < 4; j++) v[i * 12 + 6 + j] = ch.c[i * 4 + j];
+          v[i * 12 + 10] = ch.p[i * 3] >> 16; v[i * 12 + 11] = ch.p[i * 3 + 2] >> 16;
+        }
+        // (la direcció del pendent de cada cara, src/roofdir.js, la calcula el visor en carregar la peça: sense els
+        // vèrtexs duplicats per direcció, la peça fa la meitat)
+        mesh = packMesh(v, 12, ch.i, true);
       }
-      // (la direcció del pendent de cada cara, src/roofdir.js, la calcula el visor en carregar la peça: sense els
-      // vèrtexs duplicats per direcció, la peça fa la meitat)
-      const mesh = packMesh(v, 12, ch.i, true);
-      const buf = Buffer.concat([Buffer.from(new Uint32Array([0x31445243]).buffer), mesh]); // 'CRD1'
+      // prismes, tanques i piscines: ordres (src/roofgen.js); es fan aquí també per comptar-ne els triangles
+      const cmdBytes = encodeRd(ch.cmds), o = { p: [], c: [], i: [] };
+      decodeRd(cmdBytes, o);
+      const buf = Buffer.from(packRdTile(cmdBytes, mesh)); // 'CRD2'
       const tx = k % TB, tz = Math.floor(k / TB);
       await fs.writeFile(OUT + `r_${tx}_${tz}.bin`, buf);
-      bytes += buf.length; tris += ch.i.length / 3;
-      meta.push({ f: `r_${tx}_${tz}.bin`, x: (tx + 0.5) * TS, z: (tz + 0.5) * TS, r: TS * 0.75 + 40, h: Math.ceil(ch.maxY), n: ch.i.length });
+      const n = ch.i.length + o.i.length;
+      bytes += buf.length; tris += n / 3; cmdTris += o.i.length / 3;
+      meta.push({ f: `r_${tx}_${tz}.bin`, x: (tx + 0.5) * TS, z: (tz + 0.5) * TS, r: TS * 0.75 + 40, h: Math.ceil(ch.maxY), n });
     }
+    stats.cmdTris = cmdTris;
     return { meta, bytes, tris };
   }
   // ---------- boca de túnel ----------
@@ -1683,29 +1651,30 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
   const pcol = (name, v = 128) => [9, v, PROP[name]];
   const box = (m, cx, cz, ux, uz, len, wid, y0, y1, col, aBot = 150) => prism(m, rect(cx, cz, ux, uz, len, wid), y0, y1, col, aBot);
   const count = (k) => { stats[k] = (stats[k] || 0) + 1; };
-  // fanal de carretera: columna de 8–9 m amb braç cap a la calçada (d = direcció cap a la calçada) i lluminària
-  function lamp(p, d, H = 8.5, arm = 1.6) {
-    const m = meshOf(p), v = 100 + Math.floor(rng('l' + p[0].toFixed(1) + p[1].toFixed(1))() * 60);
-    box(m, p[0], p[1], d[0], d[1], 0.2, 0.2, 0, H, pcol('galva', v), 110);
-    box(m, p[0] + d[0] * arm * 0.5, p[1] + d[1] * arm * 0.5, d[0], d[1], arm, 0.11, H - 0.12, H, pcol('galva', v), 255);
-    box(m, p[0] + d[0] * (arm + 0.2), p[1] + d[1] * (arm + 0.2), d[0], d[1], 0.75, 0.32, H - 0.1, H + 0.08, pcol('lamp', v), 255);
-    count('lamp');
-  }
-  // fanal de vianants (places, parcs, passeigs): columna de 4,5 m amb el llum a dalt
-  function lantern(p, H = 4.5) {
-    const m = meshOf(p);
-    prism(m, circle(p[0], p[1], 0.09, 6), 0, H, pcol('steel'), 110);
-    prism(m, circle(p[0], p[1], 0.3, 8), H, H + 0.22, pcol('lamp'), 255);
-    count('lantern');
-  }
-  // pal de catenària: pilar d'acer i mènsula que arriba fins a sobre de la via (d = direcció cap a la via, reach en m)
-  function mast(p, d, reach = 3.2, H = 7.6) {
-    const m = meshOf(p);
-    box(m, p[0], p[1], d[0], d[1], 0.3, 0.3, 0, H, pcol('steel'), 100);
-    box(m, p[0] + d[0] * reach * 0.5, p[1] + d[1] * reach * 0.5, d[0], d[1], reach, 0.12, H - 1.3, H - 1.15, pcol('steel'), 255);
-    box(m, p[0] + d[0] * reach * 0.42, p[1] + d[1] * reach * 0.42, d[0], d[1], reach * 0.84, 0.07, H - 0.35, H - 0.28, pcol('steel'), 255);
-    count('mast');
-  }
+  // mobiliari com a peces (tipus, posició, direccions, mides; src/roofgen.js en fa els prismes)
+  const placeProp = (name) => (p, ...args) => {
+    const m = meshOf(p), id = PROP_IDS.indexOf(name), sch = PROPS[name][0], pq = [qv(p[0]), qv(p[1])];
+    const q = quantArgs(sch, args.slice(0, sch.length));
+    const o = { p: [], c: [], i: [] };
+    drawProp(o, id, pq, q);
+    for (let k = 1; k < o.p.length; k += 3) m.maxY = Math.max(m.maxY, o.p[k] / QY);
+    m.cmds.push({ t: 3, id, p: pq, q });
+    count(name);
+  };
+  // (valors per defecte de les mides, i la variació de to de cada fanal)
+  const lamp = (p, d, H = 8.5, arm = 1.6) => placeProp('lamp')(p, d, H, arm, 100 + Math.floor(rng('l' + p[0].toFixed(1) + p[1].toFixed(1))() * 60));
+  const lantern = (p, H = 4.5) => placeProp('lantern')(p, H);
+  const mast = (p, d, reach = 3.2, H = 7.6) => placeProp('mast')(p, d, reach, H);
+  const bench = (p, u, f, len = 1.8) => placeProp('bench')(p, u, f, len);
+  const table = (p, u) => placeProp('table')(p, u);
+  const container = (p, u, color = 'green') => placeProp('container')(p, u, color);
+  const shelter = (p, u, f) => placeProp('shelter')(p, u, f);
+  const sign = (p) => placeProp('sign')(p);
+  const post = (p, H, color = 'galva', head = 0.3, headColor = 'blue') => placeProp('post')(p, H, color, head, headColor);
+  const bollard = (p) => placeProp('bollard')(p);
+  const bin = (p) => placeProp('bin')(p);
+  const fountain = (p) => placeProp('fountain')(p);
+  const buffer = (p, d) => placeProp('buffer')(p, d);
   // pòrtic de catenària sobre diverses vies: dos pilars i una biga
   function gantry(a, b, H = 7.8) {
     const m = meshOf(a), L = Math.hypot(b[0] - a[0], b[1] - a[1]), d = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
@@ -1713,48 +1682,6 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
     box(m, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, d[0], d[1], L, 0.3, H - 0.5, H, pcol('steel'), 255);
     count('gantry');
   }
-  // banc: seient de fusta i respatller (u = al llarg del banc; el respatller queda al costat contrari de f)
-  function bench(p, u, f, len = 1.8) {
-    const m = meshOf(p);
-    box(m, p[0], p[1], u[0], u[1], len, 0.48, 0.38, 0.46, pcol('wood'), 200);
-    box(m, p[0] - f[0] * 0.26, p[1] - f[1] * 0.26, u[0], u[1], len, 0.07, 0.46, 0.86, pcol('wood', 100), 220);
-    count('bench');
-  }
-  function table(p, u) {
-    const m = meshOf(p), f = [-u[1], u[0]];
-    box(m, p[0], p[1], u[0], u[1], 1.8, 0.75, 0.68, 0.76, pcol('wood'), 200);
-    for (const s2 of [-1, 1]) box(m, p[0] + f[0] * 0.7 * s2, p[1] + f[1] * 0.7 * s2, u[0], u[1], 1.8, 0.3, 0.4, 0.46, pcol('wood', 100), 200);
-    count('table');
-  }
-  // contenidor de carrer (u = al llarg de la vorada)
-  function container(p, u, color = 'green') {
-    const m = meshOf(p);
-    box(m, p[0], p[1], u[0], u[1], 1.75, 1.25, 0, 1.45, pcol(color, 110), 120);
-    box(m, p[0], p[1], u[0], u[1], 1.45, 0.95, 1.45, 1.6, pcol(color, 150), 255);
-    count('container');
-  }
-  // marquesina de parada de bus: coberta, vidre del fons i dos muntants (f = cap a la calçada)
-  function shelter(p, u, f) {
-    const m = meshOf(p);
-    box(m, p[0], p[1], u[0], u[1], 4.2, 1.6, 2.45, 2.55, pcol('glass'), 255);
-    box(m, p[0] - f[0] * 0.72, p[1] - f[1] * 0.72, u[0], u[1], 4.0, 0.06, 0, 2.45, pcol('glass', 90), 120);
-    for (const s2 of [-1, 1]) box(m, p[0] + u[0] * 2 * s2 - f[0] * 0.72, p[1] + u[1] * 2 * s2 - f[1] * 0.72, u[0], u[1], 0.1, 0.1, 0, 2.5, pcol('steel'), 120);
-    count('shelter');
-  }
-  // pal de parada de bus (sense marquesina)
-  function sign(p) { const m = meshOf(p); prism(m, circle(p[0], p[1], 0.06, 5), 0, 2.8, pcol('steel'), 120); box(m, p[0], p[1], 1, 0, 0.5, 0.06, 2.3, 2.8, pcol('blue'), 255); count('sign'); }
-  // pal prim amb un cap opcional (senyals de trànsit, semàfors, pals elèctrics de fusta)
-  function post(p, H, color = 'galva', head = 0.3, headColor = 'blue') {
-    const m = meshOf(p);
-    prism(m, circle(p[0], p[1], color === 'wood' ? 0.13 : 0.05, 5), 0, H, pcol(color), 120);
-    if (head) prism(m, circle(p[0], p[1], head, 8), H - 0.6, H, pcol(headColor), 255);
-    count('post');
-  }
-  function bollard(p) { prism(meshOf(p), circle(p[0], p[1], 0.11, 6), 0, 0.9, pcol('steel'), 140); count('bollard'); }
-  function bin(p) { prism(meshOf(p), circle(p[0], p[1], 0.21, 8), 0, 0.95, pcol('galva', 90), 140); count('bin'); }
-  function fountain(p) { const m = meshOf(p); box(m, p[0], p[1], 1, 0, 0.32, 0.32, 0, 1.05, pcol('brown'), 140); count('fountain'); }
-  // topall de final de via
-  function buffer(p, d) { const m = meshOf(p), n = [-d[1], d[0]]; box(m, p[0], p[1], n[0], n[1], 2.4, 0.5, 0, 1.1, pcol('concrete'), 140); count('buffer'); }
   // coberta d'andana: llosa lleugera sobre pilars (anell convex o rectangle)
   function canopy(ring, H = 4.6) { const m = meshOf(ring[0]); prism(m, ring, H - 0.25, H, pcol('glass', 150), 200); count('canopy'); }
   const props = { post, lamp, lantern, mast, gantry, bench, table, container, shelter, sign, bollard, bin, fountain, buffer, canopy };

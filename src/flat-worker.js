@@ -4,6 +4,7 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { decodeCmds } from './flatgen.js';
 import { buildTile } from './bldgen.js';
 import { roofDirections } from './roofdir.js';
+import { rdTile } from './roofgen.js';
 function unpack(u8) {
   // malla de meshoptimizer (capçalera + vèrtexs + índexs), com unpackMesh de main.js
   const h = new Uint32Array(u8.buffer.slice(u8.byteOffset, u8.byteOffset + 20));
@@ -25,9 +26,17 @@ self.onmessage = async (e) => {
       r = buildTile(buf, mesh);
     } else if (kind === 'rd') {
       // cobertes de prop: triangles + direcció del pendent de cada cara
+      // ('CRD2': prismes, tanques i piscines com a ordres, src/roofgen.js, i la resta com a triangles)
       await MeshoptDecoder.ready;
-      const m = unpack(new Uint8Array(buf, 4));
-      r = roofDirections(m.v, m.idx);
+      if (new Uint32Array(buf, 0, 1)[0] === 0x32445243) {
+        const [, cl, ml] = new Uint32Array(buf, 0, 3);
+        let mesh = null;
+        if (ml) { mesh = unpack(new Uint8Array(buf, 12 + cl, ml)); mesh = roofDirections(mesh.v, mesh.idx); }
+        r = rdTile(buf, mesh);
+      } else {
+        const m = unpack(new Uint8Array(buf, 4));
+        r = roofDirections(m.v, m.idx);
+      }
     } else r = decodeCmds(buf, qmax);
     self.postMessage({ id, v: r.v, idx: r.idx }, [r.v.buffer, r.idx.buffer]);
   } catch (err) { self.postMessage({ id, err: String(err) }); }

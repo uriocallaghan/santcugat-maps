@@ -582,7 +582,7 @@ const buildMat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmentSha
 async function loadChunk(ch, roof = false) {
   // (edificis: planta en ordres + teulades en triangles, src/bldgen.js; es fa al treballador de la capa plana)
   const buf = await fetchBin(ch.f);
-  const rdTile = buf.byteLength >= 4 && new Uint32Array(buf, 0, 1)[0] === 0x31445243; // 'CRD1': cobertes de prop
+  const rdTile = buf.byteLength >= 4 && [0x31445243, 0x32445243].includes(new Uint32Array(buf, 0, 1)[0]); // 'CRD1'/'CRD2': cobertes de prop
   const { v, idx } = isBldTile(buf) ? await flatDecode(buf, 'bld') : rdTile ? await flatDecode(buf, 'rd') : await unpackMesh(buf);
   ev(roof ? 'roofChunk' : 'chunk');
   const geo = new THREE.BufferGeometry();
