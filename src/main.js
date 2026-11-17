@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { isCmdTile } from './flatgen.js';
+import { isBldTile } from './bldgen.js';
 import { createPost, OPT } from './post.js';
 import { createTraffic } from './traffic.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
@@ -474,7 +475,7 @@ function drainUploads(busy) {
 // mateixos vèrtexs i índexs que abans venien ja fets, en peces molt més petites.
 const flatWorkers = [], flatWait = new Map();
 let flatSeq = 0;
-function flatDecode(buf) {
+function flatDecode(buf, kind = 'flat') {
   if (!flatWorkers.length) {
     for (let k = 0; k < (isMobile ? 2 : 3); k++) {
       const w = new Worker(new URL('./flat-worker.js', import.meta.url), { type: 'module' });
@@ -483,7 +484,7 @@ function flatDecode(buf) {
     }
   }
   const id = ++flatSeq;
-  return new Promise((res, rej) => { flatWait.set(id, { res, rej }); flatWorkers[id % flatWorkers.length].postMessage({ id, buf, qmax: Math.ceil(SIZE / 500) * 65536 - 1 }); }); // (còpia: les de detall es guarden per si cal tornar-les a fer)
+  return new Promise((res, rej) => { flatWait.set(id, { res, rej }); flatWorkers[id % flatWorkers.length].postMessage({ id, buf, kind, qmax: Math.ceil(SIZE / 500) * 65536 - 1 }); }); // (còpia: les de detall es guarden per si cal tornar-les a fer)
 }
 async function addFlatTile(t, buf) {
   const { v, idx } = isCmdTile(buf) ? await flatDecode(buf) : await unpackMesh(buf);
@@ -579,7 +580,10 @@ function warm(...meshes) {
 // a passar per tots els uniforms compartits, uns 90, a cada peça i a cada passada)
 const buildMat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmentShader: buildFrag, uniforms: shared, side: THREE.DoubleSide });
 async function loadChunk(ch, roof = false) {
-  const { v, idx } = await unpackMesh(await fetchBin(ch.f));
+  // (edificis: planta en ordres + teulades en triangles, src/bldgen.js; es fa al treballador de la capa plana)
+  const buf = await fetchBin(ch.f);
+  const rdTile = buf.byteLength >= 4 && new Uint32Array(buf, 0, 1)[0] === 0x31445243; // 'CRD1': cobertes de prop
+  const { v, idx } = isBldTile(buf) ? await flatDecode(buf, 'bld') : rdTile ? await flatDecode(buf, 'rd') : await unpackMesh(buf);
   ev(roof ? 'roofChunk' : 'chunk');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 12);

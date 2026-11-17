@@ -117,7 +117,7 @@ export function createGen(out, qmax) {
 //   línia: amplada (mm), [traç: ple i buit (mm)], [direccions: dos angles en 1/4096 de volta, +1; 0 = cap], punts + coord.
 //   cercle: radi (mm), costats, centre
 const T_POLY = 0, T_LINE = 1, T_DISC = 2;
-class W {
+export class W {
   constructor() { this.b = new Uint8Array(1024); this.n = 0; }
   u(v) { // enter sense signe
     if (this.n + 10 > this.b.length) { const nb = new Uint8Array(this.b.length * 2); nb.set(this.b); this.b = nb; }
@@ -127,7 +127,7 @@ class W {
   s(v) { this.u(v < 0 ? -2 * v - 1 : 2 * v); }
   bytes() { return this.b.subarray(0, this.n); }
 }
-class R {
+export class R {
   constructor(b) { this.b = b; this.p = 0; }
   u() { let v = 0, m = 1, c; do { c = this.b[this.p++]; v += (c & 127) * m; m *= 128; } while (c & 128); return v; }
   s() { const v = this.u(); return v % 2 ? -(v + 1) / 2 : v / 2; }

@@ -18,6 +18,7 @@ import { analyseParcels, parcelFences } from './parcels.mjs';
 import { streetSurfaces, realSurfaces, offsetRing, cleanRing as cleanRingC, asphaltClipper, cleanPoly } from './streets.mjs';
 import { createGen, encodeCmds, angQ, STEP as CSTEP } from '../src/flatgen.js';
 import { cmdTiles } from './flattiles.mjs';
+import { building, encodeBld, packBldTile } from '../src/bldgen.js';
 import { createRoofDetail, insetRing, unionPolys, insideRing } from './roofs.mjs';
 import { roofDirections } from './roofdir.mjs';
 
@@ -2351,7 +2352,7 @@ let nMerged = 0, nMergedParts = 0, nTall = 0;
   console.log(`  una teulada per casa: ${nMerged} cases de ${nMergedParts} volums, ${nTall} cossos més alts amb teulada pròpia`);
 }
 const TB = 6, tileSize = SIZE / TB;
-const chunks = Array.from({ length: TB * TB }, () => ({ bp: [], bc: [], bi: [] }));
+const chunks = Array.from({ length: TB * TB }, () => ({ bp: [], bc: [], bi: [], cmds: [] }));
 let nb = 0, ntri = 0, nbox = 0, npar = 0, nruin = 0, neave = 0, nTileFlat = 0;
 // capa de detall de cobertes (r_*.bin): només es dibuixa de prop
 const RD = createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS });
@@ -2405,20 +2406,12 @@ for (const b of BLD) {
   // ampit dels terrats (barana d'obra de ~1 m i 25 cm de gruix): la paret puja fins a dalt de l'ampit i el terrat queda a dins
   const parapet = !quad && !ruin && kind === 'flat' && b.floors >= 2 && a >= 35;
   const PH = parapet ? 0.9 + hash(b.id + 'p') * 0.2 : 0, PT = 0.25;
-  // parets: (base, dalt) per punt; el canal alfa és l'oclusió (0 = fosc arran de terra)
-  for (const r of all) for (const p of r) {
-    bp.push(qv(p[0]), 0, qv(p[1]), qv(p[0]), qy((h + PH)), qv(p[1]));
-    bc.push(...col, 0, ...col, 255);
-  }
-  let start = 0;
-  for (const r of all) {
-    const m = r.length;
-    for (let k = 0; k < m; k++) {
-      const a0 = off + (start + k) * 2, a1 = off + (start + ((k + 1) % m)) * 2;
-      bi.push(a0, a1, a0 + 1, a0 + 1, a1, a1 + 1);
-    }
-    start += m;
-  }
+  // parets, terrat pla, llosa i ampit: una ordre amb la planta (src/bldgen.js, que el visor torna a executar); la
+  // resta (teulades inclinades, quatre aigües, caixes d'escala) va com a triangles a bp/bc/bi
+  const RQ = all.map((r) => r.map(qi));
+  const BC = { R: RQ, yTop: qy(h + PH), col: col.slice(0, 3), mode: 0, yCap: 0 };
+  ch.cmds.push(BC);
+  void off;
   if (ruin) nruin++;
   else if (quad) {
     // teulada a quatre aigües amb carener al llarg del costat llarg
@@ -2429,11 +2422,14 @@ for (const b of BLD) {
     const cx = (v0[0] + v1[0] + v2[0] + v3[0]) / 4, cz = (v0[1] + v1[1] + v2[1] + v3[1]) / 4;
     const ax = ((v1[0] - v0[0]) + (v2[0] - v3[0])) / 2, az2 = ((v1[1] - v0[1]) + (v2[1] - v3[1])) / 2, al = Math.hypot(ax, az2) || 1;
     const half = Math.max(L - W, 0) / 2, rh = Math.min(W * 0.2, 2.6);
+    // (els quatre vèrtexs de dalt de les parets, propis d'aquesta malla: les parets van a l'ordre)
+    const tq = bp.length / 3;
+    for (let k = 0; k < 4; k++) { const q = RQ[0][ids[k]]; bp.push(q[0], qy(h + PH), q[1]); bc.push(...col, 255); }
     const r0 = bp.length / 3;
     bp.push(qv(cx - (ax / al) * half), qy((h + rh)), qv(cz - (az2 / al) * half));
     bp.push(qv(cx + (ax / al) * half), qy((h + rh)), qv(cz + (az2 / al) * half));
     bc.push(...col, 255, ...col, 255);
-    const T = (k) => off + ids[k] * 2 + 1, R0 = r0, R1 = r0 + 1;
+    const T = (k) => tq + k, R0 = r0, R1 = r0 + 1;
     bi.push(T(0), T(1), R1, T(0), R1, R0, T(1), T(2), R1, T(2), T(3), R0, T(2), R0, R1, T(3), T(0), R0);
     // ràfec de 35 cm amb cantell: la teulada surt de la paret i hi deixa una ratlla d'ombra
     // (només als costats on a fora no hi ha cap altre edifici ni una altra parcel·la)
@@ -2463,9 +2459,6 @@ for (const b of BLD) {
     const m = outer.length;
     for (let k = 0; k < m; k++) bi.push(off + k * 2 + 1, apex, off + ((k + 1) % m) * 2 + 1);
   } else {
-    const fp = [], hl = [];
-    for (const r of all) { if (r !== outer) hl.push(fp.length / 2); for (const p of r) fp.push(p[0], p[1]); }
-    const tri = earcut(fp, hl.length ? hl : null);
     // teula: la superfície de la teulada va a aquesta mateixa peça de b_* (es veu de lluny i de prop) i la llosa
     // plana queda 30 cm per sota, tapada; els volums d'una casa fusionada els cobreix la teulada del cap de colla
     let roofed = false;
@@ -2487,48 +2480,10 @@ for (const b of BLD) {
         for (let k = 0; k < t2.length; k += 3) bi.push(o5 + t2[k], o5 + t2[k + 1], o5 + t2[k + 2]);
       }
     }
-    if (roofed) {
-      const o4 = bp.length / 3;
-      for (const r of all) for (const p of r) { bp.push(qv(p[0]), qy((h - 0.3)), qv(p[1])); bc.push(...col, 255); }
-      for (let k = 0; k < tri.length; k += 3) bi.push(o4 + tri[k], o4 + tri[k + 1], o4 + tri[k + 2]);
-    } else if (parapet) {
-      // per cada vèrtex: cara interior de l'ampit (dalt, a h + PH) i peu (a h), desplaçats PT cap a dins del terrat
-      const o3 = bp.length / 3;
-      for (const r of all) {
-        const m = r.length;
-        // costat del terrat: cap a dins de l'anell exterior, cap a fora dels patis
-        let e0 = 0, el0 = 0;
-        for (let k = 0; k < m; k++) { const q = r[(k + 1) % m], l = Math.hypot(q[0] - r[k][0], q[1] - r[k][1]); if (l > el0) { el0 = l; e0 = k; } }
-        const A = r[e0], Bq = r[(e0 + 1) % m], ex = (Bq[0] - A[0]) / el0, ez = (Bq[1] - A[1]) / el0;
-        const probe = [(A[0] + Bq[0]) / 2 - ez * 0.05, (A[1] + Bq[1]) / 2 + ex * 0.05];
-        const sg = (r === outer ? inside(probe, r) : !inside(probe, r)) ? 1 : -1;
-        for (let k = 0; k < m; k++) {
-          const p0 = r[(k - 1 + m) % m], p1 = r[k], p2 = r[(k + 1) % m];
-          let d1 = [p1[0] - p0[0], p1[1] - p0[1]], d2 = [p2[0] - p1[0], p2[1] - p1[1]];
-          const l1 = Math.hypot(...d1) || 1, l2 = Math.hypot(...d2) || 1;
-          d1 = [d1[0] / l1, d1[1] / l1]; d2 = [d2[0] / l2, d2[1] / l2];
-          let nx = -(d1[1] + d2[1]), nz = d1[0] + d2[0];
-          const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
-          const mm = (sg * Math.min(PT / Math.max(nx * -d1[1] + nz * d1[0], 0.5), Math.min(l1, l2) * 0.45));
-          const q = [p1[0] + nx * mm, p1[1] + nz * mm];
-          bp.push(qv(q[0]), qy((h + PH)), qv(q[1]), qv(q[0]), qy(h), qv(q[1]));
-          bc.push(...col, 255, ...col, 175);
-        }
-      }
-      let st = 0;
-      for (const r of all) {
-        const m = r.length;
-        for (let k = 0; k < m; k++) {
-          const k1 = (k + 1) % m;
-          const oT = off + (st + k) * 2 + 1, oT1 = off + (st + k1) * 2 + 1, iT = o3 + (st + k) * 2, iT1 = o3 + (st + k1) * 2;
-          bi.push(oT, oT1, iT, iT, oT1, iT1); // coronament
-          bi.push(iT, iT1, iT + 1, iT + 1, iT1, iT1 + 1); // cara interior
-        }
-        st += m;
-      }
-      for (let k = 0; k < tri.length; k += 3) bi.push(o3 + tri[k] * 2 + 1, o3 + tri[k + 1] * 2 + 1, o3 + tri[k + 2] * 2 + 1);
-      npar++;
-    } else for (let k = 0; k < tri.length; k += 3) bi.push(off + tri[k] * 2 + 1, off + tri[k + 1] * 2 + 1, off + tri[k + 2] * 2 + 1);
+    // llosa plana 30 cm per sota de la teulada, terrat amb ampit, o terrat pla a dalt de les parets (a l'ordre)
+    if (roofed) { BC.mode = 2; BC.yCap = qy(h - 0.3); }
+    else if (parapet) { BC.mode = 3; BC.yCap = qy(h); npar++; }
+    else BC.mode = 1;
     // volums de coberta: caixes d'escala, màquines, lluernes
     if (kind !== 'tile' && a > 110 && (b.floors >= 2 || kind === 'metal')) {
       const n = a > 4000 ? 9 : a > 1500 ? 6 : a > 700 ? 4 : a > 300 ? 2 : 1;
@@ -2573,11 +2528,14 @@ for (const b of BLD) {
 const chunkMeta = [];
 let bytes = 0;
 for (let k = 0; k < chunks.length; k++) {
-  const { bp, bc, bi } = chunks[k];
+  const { bp, bc, bi, cmds } = chunks[k];
   const nv = bp.length / 3;
-  if (!nv) continue;
+  if (!nv && !cmds.length) continue;
   const v = new Uint8Array(nv * 12), dv = new DataView(v.buffer);
   let maxY = 0;
+  for (const c of cmds) maxY = Math.max(maxY, c.yTop / QY);
+  const og = { p: [], c: [], i: [] };
+  for (const c of cmds) building(og, c.R, c.yTop, c.col, c.mode, c.yCap);
   for (let i = 0; i < nv; i++) {
     // x, y, z (x i z dins la peça de 500 m), color (4 bytes), peça en x i en z (bytes 10 i 11)
     dv.setUint16(i * 12, bp[i * 3] & 0xffff, true); dv.setUint16(i * 12 + 2, bp[i * 3 + 1], true); dv.setUint16(i * 12 + 4, bp[i * 3 + 2] & 0xffff, true);
@@ -2585,12 +2543,14 @@ for (let k = 0; k < chunks.length; k++) {
     v[i * 12 + 10] = bp[i * 3] >> 16; v[i * 12 + 11] = bp[i * 3 + 2] >> 16;
     maxY = Math.max(maxY, bp[i * 3 + 1] / QY);
   }
-  const rd = roofDirections(v, bi); // direcció del pendent de cada cara de coberta, al vèrtex (scripts/roofdir.mjs)
-  const buf = packMesh(rd.v, 12, rd.idx, true);
-  bytes += buf.length; ntri += bi.length / 3;
+  // (la direcció del pendent de cada cara de coberta, src/roofdir.js, la calcula el visor sobre aquests triangles: les
+  // ordres no tenen cap cara inclinada)
+  const mesh = nv ? packMesh(v, 12, bi, true) : Buffer.alloc(0);
+  const buf = Buffer.from(packBldTile(encodeBld(cmds), mesh));
+  bytes += buf.length; ntri += bi.length / 3 + og.i.length / 3;
   const tx = k % TB, tz = Math.floor(k / TB);
   await fs.writeFile(OUT + `b_${tx}_${tz}.bin`, buf);
-  chunkMeta.push({ f: `b_${tx}_${tz}.bin`, x: (tx + 0.5) * tileSize, z: (tz + 0.5) * tileSize, r: tileSize * 0.75 + 60, h: Math.ceil(maxY), n: bi.length });
+  chunkMeta.push({ f: `b_${tx}_${tz}.bin`, x: (tx + 0.5) * tileSize, z: (tz + 0.5) * tileSize, r: tileSize * 0.75 + 60, h: Math.ceil(maxY), n: bi.length + og.i.length });
 }
 console.log(`  ${nb} volums, ${nbox} volums de coberta, ${npar} terrats amb ampit, ${neave} ràfecs, ${nruin} ruïnes, ${ntri} triangles, ${(bytes / 1e6).toFixed(1)} MB`);
 // tanques de parcel·la (murs i bardisses) a la capa de prop

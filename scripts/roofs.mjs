@@ -1647,8 +1647,10 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
         for (let j = 0; j < 4; j++) v[i * 12 + 6 + j] = ch.c[i * 4 + j];
         v[i * 12 + 10] = ch.p[i * 3] >> 16; v[i * 12 + 11] = ch.p[i * 3 + 2] >> 16;
       }
-      const rd = roofDirections(v, ch.i); // direcció del pendent de cada cara de coberta, al vèrtex
-      const buf = packMesh(rd.v, 12, rd.idx, true);
+      // (la direcció del pendent de cada cara, src/roofdir.js, la calcula el visor en carregar la peça: sense els
+      // vèrtexs duplicats per direcció, la peça fa la meitat)
+      const mesh = packMesh(v, 12, ch.i, true);
+      const buf = Buffer.concat([Buffer.from(new Uint32Array([0x31445243]).buffer), mesh]); // 'CRD1'
       const tx = k % TB, tz = Math.floor(k / TB);
       await fs.writeFile(OUT + `r_${tx}_${tz}.bin`, buf);
       bytes += buf.length; tris += ch.i.length / 3;
