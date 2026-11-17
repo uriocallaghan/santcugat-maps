@@ -1856,13 +1856,19 @@ const restFlat = (async () => {
   await Promise.all([0, 1, 2].map(async () => { while (q.length) await loadFlatTile(q.shift()).catch(() => {}); }));
   baseDone = true;
 })();
-// totes les peces de detall (4 MB comprimides), baixades en segon pla de la més propera a la més llunyana: en moure's o
-// acostar-se, les marques ja són a la memòria i surten al mateix moment que la resta
-(async () => {
-  const dist = (t) => Math.hypot(t.x - view.x, t.z - view.z);
-  const q = FLAT.filter((t) => t.d).sort((a, b) => dist(a) - dist(b));
-  await Promise.all([0, 1].map(async () => { while (q.length) await getDetailBuf(q.shift()).catch(() => {}); }));
-})();
+// peces de detall baixades per avançat, però només al voltant de la vista i quan s'és prou a prop perquè calguin aviat
+// (per sota de 5.000 m: en començar a acostar-se des de la vista inicial, a 5.200 m; es dibuixen per sota de 3.700 m).
+// Abans es baixaven totes (2,6 MB) en segon pla, també per a qui només mira el mapa de lluny. Un cop baixades es queden
+// a la memòria: en tornar-hi surten de seguida.
+const PREFETCH_H = 5000, PREFETCH_PAD = 1000;
+let prefetchBusy = 0;
+setInterval(() => {
+  if (goal.h > PREFETCH_H || prefetchBusy >= 2) return;
+  const R = Math.hypot(halfH * goal.h * camera.aspect, halfH * goal.h) + PREFETCH_PAD;
+  const cx = goal.x + ahead.x, cz = goal.z + ahead.z, dist = (t) => Math.hypot(t.x - cx, t.z - cz);
+  const cand = FLAT.filter((t) => t.d && !detailBuf.has(t.f) && dist(t) < R + t.r).sort((a, b) => dist(a) - dist(b));
+  for (const t of cand.slice(0, 2 - prefetchBusy)) { prefetchBusy++; getDetailBuf(t).catch(() => {}).finally(() => { prefetchBusy--; }); }
+}, 300);
 // (__ready, per a les captures: quan tot ja és a la GPU, no només baixat)
 Promise.all([loadBuildings(), restFlat]).then(async () => { ensureHeight(); while (uploadQ.length) await new Promise((r) => setTimeout(r, 50)); window.__ready = true; });
 // mesura: temps mitjà per fotograma complet (escena + informació + passada final)
