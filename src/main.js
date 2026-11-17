@@ -367,6 +367,23 @@ const flatStart = (() => {
   return { first: base.filter((t) => d(t) < R + t.r), rest: base.filter((t) => d(t) >= R + t.r) };
 })();
 const flatBufs = flatStart.first.map((t) => retry(() => fetchBin(t.f)));
+// Marques viàries, vorades i passos de vianants (peces de detall): les de la vista inicial es baixen alhora que la capa
+// base i ja hi són en treure la pantalla de càrrega. Abans no se'n demanava cap fins que no s'havia baixat la capa base
+// de tot el municipi (uns 6 MB), i després de dues en dues: trigaven uns segons a aparèixer.
+const detailBuf = new Map();
+const getDetailBuf = (t) => {
+  let p = detailBuf.get(t.f);
+  if (!p) { p = fetchBin(t.f); p.catch(() => detailBuf.delete(t.f)); detailBuf.set(t.f, p); }
+  return p;
+};
+const detailStart = (() => {
+  const q = new URLSearchParams(location.search), a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+  const x = q.has('x') ? +q.get('x') : SIZE * 0.59, z = q.has('z') ? +q.get('z') : SIZE * 0.42, h = q.has('h') ? +q.get('h') : 5200;
+  if (h > 4500) return [];
+  const R = Math.hypot(th * h * a, th * h) + 150;
+  return FLAT.filter((t) => t.d && Math.hypot(t.x - x, t.z - z) < R + t.r);
+})();
+for (const t of detailStart) getDetailBuf(t);
 const [cover, fx, mask] = await Promise.all([
   loadTexture(dataUrl('cover.webp'), true),
   loadFx(),
@@ -436,6 +453,7 @@ const flatInfoMat = new THREE.ShaderMaterial({ vertexShader: flatInfoVert, fragm
 groundMats.push(flatMat);
 const detailMeshes = [];
 let detailShown = false;
+const detailAsked = new Set();
 // Pujades a la GPU repartides: les peces que arriben (edificis, cobertes, capa plana) s'afegeixen i es pugen d'una en
 // una per fotograma (tres si el mapa és quiet). Abans en podien arribar tres alhora al mateix fotograma i, amb el mapa
 // d'ombres sencer que es tornava a dibuixar per cadascuna, eren salts de 50 a 380 ms en fer zoom.
@@ -477,10 +495,13 @@ async function addFlatTile(t, buf) {
     touch();
   }, t.x, t.z, t.r, t.d ? 'detail' : '');
 }
-const loadFlatTile = async (t) => addFlatTile(t, await retry(() => fetchBin(t.f)));
+const loadFlatTile = async (t) => addFlatTile(t, await (t.d ? getDetailBuf(t) : retry(() => fetchBin(t.f))));
 {
   let n = 0;
-  await Promise.all(flatBufs.map(async (p, k) => { await addFlatTile(flatStart.first[k], await p); bump(0.25 / flatBufs.length); n++; }));
+  await Promise.all([
+    ...flatBufs.map(async (p, k) => { await addFlatTile(flatStart.first[k], await p); bump(0.25 / flatBufs.length); n++; }),
+    ...detailStart.map((t) => { detailAsked.add(t.f); return loadFlatTile(t).catch(() => detailAsked.delete(t.f)); }),
+  ]);
   if (!n) bump(0.25);
 }
 // arbres per sobre dels carrers (els de carrer tapen la calçada)
@@ -621,16 +642,17 @@ function wantRoofs(now) {
 // detall de la capa plana: es baixa per sota de 4.500 m, es dibuixa per sota de 3.700 m (més amunt ja no es veu).
 // Al mòbil se'n guarden com a molt 16 peces: les més llunyanes es descarten (memòria).
 let baseDone = false, detailBusy = 0, lastDetail = 0;
-const detailAsked = new Set();
 function wantDetail(now) {
   const show = view.h < DETAIL_SHOW;
   if (show !== detailShown) { ev('detailLod'); detailShown = show; for (const d of detailMeshes) d.m.visible = d.im.visible = show; panGen++; }
-  if (goal.h > DETAIL_LOAD || !baseDone || detailBusy >= 2 || now - lastDetail < 100) return;
+  // (sense esperar la capa base sencera, sis alhora i amb marge al voltant: les que s'han baixat en segon pla ja són a
+  // la memòria i només cal descodificar-les i pujar-les)
+  if (goal.h > DETAIL_LOAD || detailBusy >= 6 || now - lastDetail < 30) return;
   lastDetail = now;
-  const R = Math.hypot(halfH * view.h * camera.aspect, halfH * view.h) + 300, dist = (t) => Math.hypot(t.x - view.x, t.z - view.z);
+  const R = Math.hypot(halfH * view.h * camera.aspect, halfH * view.h) + 500, dist = (t) => Math.hypot(t.x - view.x, t.z - view.z);
   const cx = view.x + ahead.x * 0.5, cz = view.z + ahead.z * 0.5, Ra = R + Math.hypot(ahead.x, ahead.z) * 0.5;
   const cand = FLAT.filter((t) => t.d && !detailAsked.has(t.f) && Math.hypot(t.x - cx, t.z - cz) < Ra + t.r).sort((a, b) => dist(a) - dist(b));
-  for (const t of cand.slice(0, 2 - detailBusy)) {
+  for (const t of cand.slice(0, 6 - detailBusy)) {
     detailAsked.add(t.f); detailBusy++;
     loadFlatTile(t).catch(() => setTimeout(() => detailAsked.delete(t.f), 8000)).finally(() => { detailBusy--; });
   }
@@ -1774,6 +1796,13 @@ const restFlat = (async () => {
   const q = flatStart.rest.slice().sort((a, b) => dist(a) - dist(b));
   await Promise.all([0, 1, 2].map(async () => { while (q.length) await loadFlatTile(q.shift()).catch(() => {}); }));
   baseDone = true;
+})();
+// totes les peces de detall (4 MB comprimides), baixades en segon pla de la més propera a la més llunyana: en moure's o
+// acostar-se, les marques ja són a la memòria i surten al mateix moment que la resta
+(async () => {
+  const dist = (t) => Math.hypot(t.x - view.x, t.z - view.z);
+  const q = FLAT.filter((t) => t.d).sort((a, b) => dist(a) - dist(b));
+  await Promise.all([0, 1].map(async () => { while (q.length) await getDetailBuf(q.shift()).catch(() => {}); }));
 })();
 // (__ready, per a les captures: quan tot ja és a la GPU, no només baixat)
 Promise.all([loadBuildings(), restFlat]).then(async () => { ensureHeight(); while (uploadQ.length) await new Promise((r) => setTimeout(r, 50)); window.__ready = true; });
