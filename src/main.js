@@ -943,12 +943,17 @@ const panScene = new THREE.Scene(), panQuad = new THREE.Mesh(new THREE.PlaneGeom
   // (amb la prova de profunditat apagada, WebGL tampoc no l'escriu: es deixa encesa amb «sempre»)
   uniforms: panU, depthTest: true, depthFunc: THREE.AlwaysDepth, depthWrite: true,
   vertexShader: 'void main() { gl_Position = vec4(position.xy, .99999, 1.); }', // a la profunditat del sòl
+  // (la textura de color té dues sortides, color i informació: un shader que només n'escriu una fa fallar el dibuix
+  // sencer — «missing fragment shader outputs» — i la còpia no s'hi feia: sota els edificis hi quedava el fotograma
+  // anterior i es multiplicaven en arrossegar el mapa al mòbil)
   fragmentShader: `uniform sampler2D t; uniform ivec2 uOff, uSz; uniform int uBufH;
+layout(location = 1) out highp vec4 pc_info;
 int wrap(int a, int n) { int m = a % n; return m < 0 ? m + n : m; }
 void main() {
   ivec2 f = ivec2(gl_FragCoord.xy);
   int i = uOff.x + f.x, j = uOff.y + (uBufH - 1 - f.y);
   gl_FragColor = texelFetch(t, ivec2(wrap(i, uSz.x), uSz.y - 1 - wrap(j, uSz.y)), 0);
+  pc_info = vec4(0.);
 }`,
 }));
 panQuad.frustumCulled = false; panScene.add(panQuad);
@@ -1078,6 +1083,7 @@ const zcScene = new THREE.Scene();
     uniforms: zcU, depthTest: true, depthFunc: THREE.AlwaysDepth, depthWrite: true,
     vertexShader: 'void main() { gl_Position = vec4(position.xy, .99999, 1.); }', // a la profunditat del sòl
     fragmentShader: `uniform sampler2D t; uniform vec4 uScr, uRect; uniform vec2 uSz; uniform float uBufH, uNear;
+layout(location = 1) out highp vec4 pc_info; // (dues sortides: vegeu la còpia del desplaçament)
 // Catmull-Rom amb 9 lectures bilineals: nítid, sense l'estovament del filtre bilineal
 vec4 cr(vec2 uv) {
   vec2 sp = uv * uSz, tp = floor(sp - .5) + .5, f = sp - tp;
@@ -1094,6 +1100,7 @@ void main() {
   vec2 tx = vec2((w.x - uRect.x) / uRect.z, uSz.y - (w.y - uRect.y) / uRect.w);
   if (uNear > .5) gl_FragColor = texelFetch(t, clamp(ivec2(floor(tx)), ivec2(0), ivec2(uSz) - 1), 0);
   else gl_FragColor = cr(tx / uSz);
+  pc_info = vec4(0.);
 }`,
   }));
   q.frustumCulled = false; zcScene.add(q);
