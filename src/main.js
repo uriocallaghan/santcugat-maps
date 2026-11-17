@@ -1767,6 +1767,8 @@ function toast(msg) {
 addEventListener('keydown', (e) => {
   if (e.key === '.' || e.code === 'Period' || e.code === 'NumpadDecimal') { e.preventDefault(); openCompare(); return; }
   if (cmp.open && e.key === 'Escape') { closeCompare(); return; }
+  if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); document.body.classList.remove('list-open'); document.body.classList.toggle('picker-on'); return; }
+  if (!document.body.classList.contains('picker-on')) { if (e.key === 'c' || e.key === 'C') { setCars(!carsWanted); toast(carsWanted ? 'Cotxes: activats (C per amagar-los)' : 'Cotxes: amagats (C per mostrar-los)'); } return; }
   if (e.key === 'ArrowRight') step(1);
   else if (e.key === 'ArrowLeft') step(-1);
   else if (e.key === 'f' || e.key === 'F') mark(current, 'fav');
@@ -1776,9 +1778,10 @@ addEventListener('keydown', (e) => {
 });
 {
   let id = location.hash.slice(1);
-  if (!id) try { id = localStorage.getItem('estil') || ''; } catch {}
+  // per defecte, Alba rosada (el selector és amagat: la tecla espai el mostra o l'amaga)
+  if (!id) id = 'alba-rosada';
   const j = STYLES.findIndex((st) => st.id === id);
-  applyStyle(j >= 0 ? j : 0);
+  applyStyle(j >= 0 ? j : Math.max(0, STYLES.findIndex((st) => st.id === 'alba-rosada')));
 }
 addEventListener('hashchange', () => {
   const j = STYLES.findIndex((st) => st.id === location.hash.slice(1));

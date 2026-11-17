@@ -219,3 +219,11 @@ html, body { background: var(--bg, #14181d); transition: background .3s; }
   background: rgba(16, 17, 19, .86); color: #f3efe6; font: 500 12.5px Inter, system-ui, sans-serif; opacity: 0; pointer-events: none;
   transition: opacity .15s, transform .15s; max-width: calc(100vw - 32px); }
 #toast.on { opacity: 1; transform: translate(-50%, 0); }
+
+/* selector d'estils amagat: la tecla espai l'alterna (body.picker-on) */
+body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; }
+@media (max-width: 640px) {
+  body:not(.picker-on) .credits { bottom: max(8px, env(safe-area-inset-bottom)); }
+  body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 34px); }
+  .credits { font-size: 7.5px; line-height: 1.3; padding: 0 24px; opacity: .85; }
+}
