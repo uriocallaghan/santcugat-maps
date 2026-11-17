@@ -67,3 +67,32 @@ if (process.argv[1]?.endsWith('flattiles.mjs')) {
   const sum = (d) => tiles.filter((t) => t.d === d).reduce((a, t) => a + t.buf.length, 0);
   console.log(`${tiles.length} peces: base ${(sum(0) / 1e6).toFixed(1)} MB, detall ${(sum(1) / 1e6).toFixed(1)} MB`);
 }
+
+// Peces de la capa plana en ordres de dibuix (src/flatgen.js): cada ordre va a la peça on cau el centre del seu
+// rectangle; el centre i el radi de la peça cobreixen totes les seves ordres senceres (una ordre no es talla).
+export function cmdTiles({ cmds, nv, roleOf, SIZE, encodeCmds, QX }) {
+  const TN = Math.ceil(SIZE / TILE);
+  const detail = new Map();
+  const isD = (c) => { let r = detail.get(c); if (r === undefined) detail.set(c, (r = DETAIL_ROLES.includes(roleOf(c)))); return r; };
+  const groups = new Map();
+  for (const c of cmds) {
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+    const add = (p, m = 0) => { x0 = Math.min(x0, p[0] - m); z0 = Math.min(z0, p[1] - m); x1 = Math.max(x1, p[0] + m); z1 = Math.max(z1, p[1] + m); };
+    if (c.t === 0) for (const r of c.rings) for (const p of r) add(p);
+    else if (c.t === 1) for (const p of c.pts) add(p, (c.w / 2 + 1) * QX * 2);
+    else add(c.p, c.r * QX);
+    const cx = (x0 + x1) / 2 / QX, cz = (z0 + z1) / 2 / QX;
+    const i = Math.min(TN - 1, Math.max(0, Math.floor(cx / TILE))), j = Math.min(TN - 1, Math.max(0, Math.floor(cz / TILE)));
+    const k = (isD(c.ci) ? 'd' : 'f') + `_${i}_${j}`;
+    let g = groups.get(k); if (!g) groups.set(k, (g = { cmds: [], x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity, nt: 0 }));
+    g.cmds.push({ ...c, lvl: Math.min(LEVELS - 1, Math.floor((c.v0 / nv) * LEVELS)) });
+    g.x0 = Math.min(g.x0, x0); g.z0 = Math.min(g.z0, z0); g.x1 = Math.max(g.x1, x1); g.z1 = Math.max(g.z1, z1); g.nt += c.nt;
+  }
+  const out = [];
+  for (const [k, g] of [...groups.entries()].sort()) {
+    const buf = Buffer.from(encodeCmds(g.cmds));
+    const x0 = g.x0 / QX, z0 = g.z0 / QX, x1 = g.x1 / QX, z1 = g.z1 / QX;
+    out.push({ f: k + '.bin', buf, x: +((x0 + x1) / 2).toFixed(1), z: +((z0 + z1) / 2).toFixed(1), r: +(Math.hypot(x1 - x0, z1 - z0) / 2 + 1).toFixed(1), n: g.nt, d: k[0] === 'd' ? 1 : 0 });
+  }
+  return out;
+}

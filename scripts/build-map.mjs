@@ -16,7 +16,8 @@ import { BBOX, SIZE, RAW, OUT, QX, QMAX, qvx } from './config.mjs';
 import { parseCatastro, parseParcels } from './catastro.mjs';
 import { analyseParcels, parcelFences } from './parcels.mjs';
 import { streetSurfaces, realSurfaces, offsetRing, cleanRing as cleanRingC, asphaltClipper, cleanPoly } from './streets.mjs';
-import { flatTiles } from './flattiles.mjs';
+import { createGen, encodeCmds, angQ, STEP as CSTEP } from '../src/flatgen.js';
+import { cmdTiles } from './flattiles.mjs';
 import { createRoofDetail, insetRing, unionPolys, insideRing } from './roofs.mjs';
 import { roofDirections } from './roofdir.mjs';
 
@@ -1103,84 +1104,64 @@ const role = (name, mod = 1) => { const r = ROLES.indexOf(name); if (r < 0) thro
 const layers = []; // [ordre, fn] per dibuixar en ordre
 const Q = QX;
 const qv = qvx;
+// Les ordres de dibuix (polígon, línia, cercle) es desen tal qual a les peces de la capa plana i el visor les torna
+// a executar amb el mateix codi (src/flatgen.js): els triangles d'aquí i els del visor són els mateixos. Les
+// coordenades d'entrada ja es quantitzen aquí (passos de 7,6 mm), perquè totes dues bandes partissin del mateix.
+const CMDS = [];
+const gen = createGen(flat, QMAX);
+const qi = (p) => [Math.min(QMAX - 1, Math.round(qv(p[0]) / CSTEP) * CSTEP), Math.min(QMAX - 1, Math.round(qv(p[1]) / CSTEP) * CSTEP)];
+// anell sense punts sobrers: fora els que no s'aparten més d'1 cm de la recta (les corbes de la base municipal en
+// tenen molts; un 22 % dels punts de la capa base), i els repetits després de quantitzar
+const ringQ = (r) => {
+  const open = key(r[0]) === key(r[r.length - 1]) ? r.slice(0, -1) : r;
+  const s2 = open.length > 4 ? simplify([...open, open[0]], 0.01).slice(0, -1) : open;
+  const R = [];
+  for (const p of s2.length >= 3 ? s2 : open) { const q = qi(p); if (!R.length || q[0] !== R[R.length - 1][0] || q[1] !== R[R.length - 1][1]) R.push(q); }
+  while (R.length > 1 && R[0][0] === R[R.length - 1][0] && R[0][1] === R[R.length - 1][1]) R.pop();
+  return R;
+};
 function pushPoly(outer, inners, color, retry = true) {
-  const flatPts = [], holes = [];
-  for (const r of [outer, ...inners]) {
-    if (r !== outer) holes.push(flatPts.length / 2);
-    const rr = key(r[0]) === key(r[r.length - 1]) ? r.slice(0, -1) : r;
-    for (const p of rr) flatPts.push(p[0], p[1]);
-  }
-  const tri = earcut(flatPts, holes.length ? holes : null);
+  const R = [outer, ...inners].map(ringQ).filter((r, k) => k === 0 || r.length >= 3);
+  if (R[0].length < 3) return;
+  const rings = R.map((r) => r.map((p) => [p[0] / Q, p[1] / Q]));
   // Si l'àrea triangulada no quadra amb la del polígon, earcut ha fallat (estelles d'un mil·límetre que s'autocreuen,
   // forats d'un centímetre quadrat, anells que es toquen en un punt): sortien tascons de vorada o de vorera pintats per
   // sobre de la calçada. Llavors es neteja el polígon (streets.mjs: cleanPoly) i es torna a triangular.
   if (retry) {
+    const flatPts = [], holes = [];
+    for (let k = 0; k < rings.length; k++) { if (k) holes.push(flatPts.length / 2); for (const p of rings[k]) flatPts.push(p[0], p[1]); }
+    const tri = earcut(flatPts, holes.length ? holes : null);
     let ta = 0;
     for (let i = 0; i < tri.length; i += 3) { const a = tri[i] * 2, b = tri[i + 1] * 2, c = tri[i + 2] * 2; ta += Math.abs((flatPts[a] - flatPts[c]) * (flatPts[b + 1] - flatPts[a + 1]) - (flatPts[a] - flatPts[b]) * (flatPts[c + 1] - flatPts[a + 1])) / 2; }
-    const pa = Math.abs(area(outer)) - inners.reduce((t, h) => t + Math.abs(area(h)), 0);
+    const pa = Math.abs(area(rings[0])) - rings.slice(1).reduce((t, h) => t + Math.abs(area(h)), 0);
     if (Math.abs(ta - pa) > 0.02 + pa * 1e-4) { for (const e of cleanPoly(outer, inners)) pushPoly(e.outer, e.holes, color, false); return; }
   }
-  const off = flat.pos.length / 2;
-  for (let k = 0; k < flatPts.length; k += 2) { flat.pos.push(qv(flatPts[k]), qv(flatPts[k + 1])); flat.col.push(pal(color)); }
-  for (const t of tri) flat.idx.push(off + t);
+  const ci = pal(color), v0 = flat.pos.length / 2, i0 = flat.idx.length;
+  gen.poly(rings, ci);
+  CMDS.push({ t: 0, ci, v0, nt: (flat.idx.length - i0) / 3, rings: R });
 }
 function pushLine(pts, width, color, dash = 0, caps = false, tol = 0.5) {
   const tans = dash ? null : pts.tan;
   pts = simplify(pts, tol);
-  // franja amb unions en mitra suaus; als girs tancats (> 40°) es talla i s'hi posa una unió rodona
-  if (pts.length < 2) return;
-  const hw = width / 2, thin = width < 0.5, ci = pal(color);
-  const jseg = Math.max(6, Math.min(14, Math.ceil(hw * 1.4)));
+  const P = [];
+  for (const p of pts) { const q = qi(p); if (!P.length || q[0] !== P[P.length - 1][0] || q[1] !== P[P.length - 1][1]) P.push(q); }
+  if (P.length < 2) return;
   const [cap0, cap1] = Array.isArray(caps) ? caps : [caps, caps];
-  const segs = dash ? dashed(pts, dash) : [pts];
-  for (const L0 of segs) {
-    if (L0.length < 2) continue;
-    const parts = []; let cur = [L0[0]];
-    for (let i = 1; i < L0.length; i++) {
-      cur.push(L0[i]);
-      if (i < L0.length - 1 && turn(L0[i - 1], L0[i], L0[i + 1]) > 0.7) { parts.push(cur); cur = [L0[i]]; if (hw > 0.3) disc(L0[i], hw, color, jseg); }
-    }
-    parts.push(cur);
-    for (let pi = 0; pi < parts.length; pi++) {
-      const L = parts[pi];
-      const off = flat.pos.length / 2;
-      for (let i = 0; i < L.length; i++) {
-        const a = L[Math.max(i - 1, 0)], b = L[i], c = L[Math.min(i + 1, L.length - 1)];
-        let d1 = [b[0] - a[0], b[1] - a[1]], d2 = [c[0] - b[0], c[1] - b[1]];
-        const l1 = Math.hypot(...d1) || 1, l2 = Math.hypot(...d2) || 1;
-        d1 = [d1[0] / l1, d1[1] / l1]; d2 = [d2[0] / l2, d2[1] / l2];
-        if (i === 0) d1 = d2; if (i === L.length - 1) d2 = d1;
-        if (tans && i === 0 && pi === 0 && tans[0]) d1 = d2 = tans[0];
-        if (tans && i === L.length - 1 && pi === parts.length - 1 && tans[1]) d1 = d2 = tans[1];
-        let nx = -(d1[1] + d2[1]), nz = d1[0] + d2[0];
-        const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
-        const cos = nx * -d1[1] + nz * d1[0];
-        const m = hw / Math.max(cos, 0.5);
-        const qa = [qv(b[0] + nx * m), qv(b[1] + nz * m)], qb = [qv(b[0] - nx * m), qv(b[1] - nz * m)];
-        if (thin) {
-          // línies primes: la quantització (18 cm) no les pot deixar sense gruix
-          const pw = ((qa[0] - qb[0]) * nx + (qa[1] - qb[1]) * nz) / Q;
-          if (pw < width * 0.6) { const ax = Math.abs(nx) > Math.abs(nz) ? 0 : 1, sg = Math.sign(ax ? nz : nx) || 1; qa[ax] = Math.min(QMAX, Math.max(0, qa[ax] + sg)); }
-        }
-        flat.pos.push(qa[0], qa[1], qb[0], qb[1]);
-        flat.col.push(ci, ci);
-      }
-      for (let i = 0; i < L.length - 1; i++) { const a = off + i * 2; flat.idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3); }
-    }
-    // tap rodó a cada extrem perquè els encreuaments quedin nets
-    if (cap0) disc(L0[0], hw, color, jseg);
-    if (cap1) disc(L0[L0.length - 1], hw, color, jseg);
-  }
+  const w = Math.round(width * 1000) / 1000, dq = dash ? [Math.round(dash[0] * 1000) / 1000, Math.round(dash[1] * 1000) / 1000] : 0;
+  const tq = tans && (tans[0] || tans[1]) ? [tans[0] ? angQ(tans[0]) : null, tans[1] ? angQ(tans[1]) : null] : null;
+  const tf = tq && tq.map((a) => (a == null ? null : [Math.cos((a / 4096) * 2 * Math.PI), Math.sin((a / 4096) * 2 * Math.PI)]));
+  const ci = pal(color), v0 = flat.pos.length / 2, i0 = flat.idx.length;
+  gen.line(P.map((p) => [p[0] / Q, p[1] / Q]), w, ci, dq, !!cap0, !!cap1, tf);
+  CMDS.push({ t: 1, ci, v0, nt: (flat.idx.length - i0) / 3, pts: P, w, dash: dq, caps: [!!cap0, !!cap1], tans: tq });
 }
 function grow(ring, d) {
   const c = ring.reduce((a, q) => [a[0] + q[0] / ring.length, a[1] + q[1] / ring.length], [0, 0]);
   return ring.map((q) => { const l = Math.hypot(q[0] - c[0], q[1] - c[1]) || 1; return [q[0] + ((q[0] - c[0]) / l) * d, q[1] + ((q[1] - c[1]) / l) * d]; });
 }
 function disc(p, r, color, seg = 8) {
-  const off = flat.pos.length / 2;
-  flat.pos.push(qv(p[0]), qv(p[1])); flat.col.push(pal(color));
-  for (let k = 0; k < seg; k++) { const a = (k / seg) * Math.PI * 2; flat.pos.push(qv(p[0] + Math.cos(a) * r), qv(p[1] + Math.sin(a) * r)); flat.col.push(pal(color)); }
-  for (let k = 0; k < seg; k++) flat.idx.push(off, off + 1 + k, off + 1 + ((k + 1) % seg));
+  const q = qi(p), rr = Math.round(r * 1000) / 1000, ci = pal(color), v0 = flat.pos.length / 2, i0 = flat.idx.length;
+  gen.disc([q[0] / Q, q[1] / Q], rr, ci, seg);
+  CMDS.push({ t: 2, ci, v0, nt: (flat.idx.length - i0) / 3, p: q, r: rr, seg });
 }
 function simplify(pts, tol) {
   if (pts.length < 3) return pts;
@@ -2277,7 +2258,8 @@ for (const r of POOLC) {
   await fs.writeFile(RAW + 'flat.bin', buf); // (sencer, per a revisions: node scripts/flattiles.mjs data-raw/flat.bin)
   // al visor, en peces de 1,2 km (base i detall), amb el nivell de pintat a cada vèrtex (scripts/flattiles.mjs)
   for (const f of (await fs.readdir(OUT)).filter((f) => /^([fd]_\d+_\d+|flat)\.bin(\.gz)?$/.test(f))) await fs.unlink(OUT + f);
-  const tiles = flatTiles({ v, idx: Uint32Array.from(flat.idx), roleOf: (c) => ROLES[PALETTE[c][0]], SIZE, MeshoptEncoder });
+  // (les ordres de dibuix, no els triangles: el visor les torna a executar amb src/flatgen.js)
+  const tiles = cmdTiles({ cmds: CMDS, nv, roleOf: (c) => ROLES[PALETTE[c][0]], SIZE, encodeCmds, QX: Q });
   for (const t of tiles) await fs.writeFile(OUT + t.f, t.buf);
   FLAT_TILES.push(...tiles.map(({ buf: _, ...m }) => m));
   console.log(`  capa plana: ${tiles.length} peces (${tiles.filter((t) => t.d).length} de detall)`);

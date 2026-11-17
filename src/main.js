@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import { isCmdTile } from './flatgen.js';
 import { createPost, OPT } from './post.js';
 import { createTraffic } from './traffic.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
@@ -469,8 +470,23 @@ function drainUploads(busy) {
   const k = uploadQ.findIndex((u) => (u.layer === 'roof' ? roofOn : u.layer === 'detail' ? detailShown : true) && Math.abs(u.x - view.x) < hw + u.r && Math.abs(u.z - view.z) < hh + u.r);
   if (k >= 0) uploadQ.splice(k, 1)[0].fn();
 }
+// La capa plana arriba com a ordres de dibuix (src/flatgen.js) i uns quants treballadors les executen: tornen els
+// mateixos vèrtexs i índexs que abans venien ja fets, en peces molt més petites.
+const flatWorkers = [], flatWait = new Map();
+let flatSeq = 0;
+function flatDecode(buf) {
+  if (!flatWorkers.length) {
+    for (let k = 0; k < (isMobile ? 2 : 3); k++) {
+      const w = new Worker(new URL('./flat-worker.js', import.meta.url), { type: 'module' });
+      w.onmessage = (e) => { const p = flatWait.get(e.data.id); flatWait.delete(e.data.id); if (e.data.err) p.rej(new Error(e.data.err)); else p.res(e.data); };
+      flatWorkers.push(w);
+    }
+  }
+  const id = ++flatSeq;
+  return new Promise((res, rej) => { flatWait.set(id, { res, rej }); flatWorkers[id % flatWorkers.length].postMessage({ id, buf, qmax: Math.ceil(SIZE / 500) * 65536 - 1 }); }); // (còpia: les de detall es guarden per si cal tornar-les a fer)
+}
 async function addFlatTile(t, buf) {
-  const { v, idx } = await unpackMesh(buf);
+  const { v, idx } = isCmdTile(buf) ? await flatDecode(buf) : await unpackMesh(buf);
   ev(t.d ? 'flatD' : 'flat');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 8);
