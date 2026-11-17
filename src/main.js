@@ -83,7 +83,8 @@ const SIZE = meta.size;
 
 // ---------- Mapa d'ombres ----------
 const SM = isMobile ? 2048 : 4096;
-const shadowRT = new THREE.WebGLRenderTarget(SM, SM, { depthBuffer: true });
+// (només se'n llegeix la profunditat: el color, obligatori, d'un sol byte per píxel; abans RGBA, 67 MB a l'escriptori)
+const shadowRT = new THREE.WebGLRenderTarget(SM, SM, { depthBuffer: true, format: THREE.RedFormat, type: THREE.UnsignedByteType });
 shadowRT.depthTexture = new THREE.DepthTexture(SM, SM, THREE.UnsignedIntType);
 // comparació per maquinari: cada lectura ja fa un PCF bilineal de 2×2 (vores suaus, sense esglaons)
 shadowRT.depthTexture.minFilter = shadowRT.depthTexture.magFilter = THREE.LinearFilter;
@@ -262,6 +263,26 @@ async function loadTexture(url, exact = false) {
   bump(0.25);
   return t;
 }
+// textura d'un sol canal (els shaders només en llegeixen .r): 1 byte per píxel a la GPU en lloc de 4 (la coberta del
+// sòl, 3000², passa de 36 a 9 MB)
+async function loadTextureR(url, exact = false) {
+  const img = await retry(async () => createImageBitmap(await (await fetchOk(url)).blob(), { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' }));
+  const W = img.width, H = img.height;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  g.drawImage(img, 0, 0); img.close();
+  const src = g.getImageData(0, 0, W, H).data, r = new Uint8Array(W * H);
+  for (let i = 0; i < r.length; i++) r[i] = src[i * 4];
+  cv.width = cv.height = 0;
+  const t = new THREE.DataTexture(r, W, H, THREE.RedFormat, THREE.UnsignedByteType);
+  t.unpackAlignment = 1;
+  t.colorSpace = THREE.NoColorSpace;
+  if (exact) t.minFilter = t.magFilter = THREE.NearestFilter;
+  else { t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); }
+  t.needsUpdate = true;
+  bump(0.25);
+  return t;
+}
 // un cop a la GPU, la còpia a la memòria de JavaScript ja no serveix (si es perd el context es torna a carregar la
 // pàgina): s'allibera. Al mòbil és la meitat de la memòria de la pestanya.
 function freeAfterUpload(geo) {
@@ -387,9 +408,9 @@ const detailStart = (() => {
 })();
 for (const t of detailStart) getDetailBuf(t);
 const [cover, fx, mask] = await Promise.all([
-  loadTexture(dataUrl('cover.webp'), true),
+  loadTextureR(dataUrl('cover.webp'), true),
   loadFx(),
-  loadTexture(dataUrl('mask.webp')),
+  loadTextureR(dataUrl('mask.webp')),
 ]);
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
@@ -491,7 +512,7 @@ async function addFlatTile(t, buf) {
   ev(t.d ? 'flatD' : 'flat');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 8);
-  geo.setAttribute('aPos', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(new Uint16Array(v.buffer, v.byteOffset, v.byteLength / 2), 4), 2, 0, false));
+  geo.setAttribute('aPosQ', new THREE.InterleavedBufferAttribute(ib, 4, 0, false)); // (un sol búfer: la posició es refà al shader)
   geo.setAttribute('aCol', new THREE.InterleavedBufferAttribute(ib, 1, 4, false));
   geo.setAttribute('aTile', new THREE.InterleavedBufferAttribute(ib, 2, 5, false));
   geo.setAttribute('aLevel', new THREE.InterleavedBufferAttribute(ib, 1, 7, false));
@@ -587,7 +608,8 @@ async function loadChunk(ch, roof = false) {
   ev(roof ? 'roofChunk' : 'chunk');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 12);
-  geo.setAttribute('aPos', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(new Uint16Array(v.buffer, v.byteOffset, v.byteLength / 2), 6), 3, 0, false));
+  geo.setAttribute('aPosA', new THREE.InterleavedBufferAttribute(ib, 4, 0, false)); // (un sol búfer: la posició es refà al shader)
+  geo.setAttribute('aPosB', new THREE.InterleavedBufferAttribute(ib, 2, 4, false));
   geo.setAttribute('aCol', new THREE.InterleavedBufferAttribute(ib, 4, 6, true));
   geo.setAttribute('aTile', new THREE.InterleavedBufferAttribute(ib, 2, 10, false));
   geo.setIndex(new THREE.BufferAttribute(idx, 1));
@@ -1110,8 +1132,15 @@ void main() {
 function freeCaches() {
   for (const c of [zc.a, zc.b]) { c.rt?.dispose(); c.irt?.dispose(); Object.assign(c, zcMake()); }
   pan.rt?.dispose(); pan.irt?.dispose(); pan.rt = pan.irt = null; pan.W = pan.H = 0; pan.ok = false;
+  post.freeOtherSizes();
 }
 let cachesFreed = true;
+// (també amb un temporitzador: quiet, el mapa no dibuixa cap fotograma i la comprovació del bucle no arribava mai)
+setInterval(() => {
+  if (pointers.size || zoomAnim.on || performance.now() - lastInput < 15000) return;
+  if (!cachesFreed) { freeCaches(); cachesFreed = true; }
+  post.freeOtherSizes(); // (un canvi de resolució no marca les còpies com a fetes: es mira sempre)
+}, 2000);
 function zcAlloc(c, W, H, withInfo) {
   cachesFreed = false;
   if (c.W !== W || c.H !== H) {

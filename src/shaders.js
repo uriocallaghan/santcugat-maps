@@ -501,7 +501,10 @@ void main() {
 
 // ---------------- Carrers, piscines, pistes ----------------
 export const flatVert = /* glsl */ `
-attribute vec2 aPos;  // posició dins la peça de 500 m (0..65535, passos de 7,6 mm)
+// posició dins la peça de 500 m (0..65535, passos de 7,6 mm), en bytes: tot el vèrtex va en un sol búfer d'octets
+// (abans la posició es llegia d'una segona vista de 16 bits i three en pujava una còpia sencera a part)
+attribute vec4 aPosQ;
+#define aPos vec2(aPosQ.x + aPosQ.y * 256., aPosQ.z + aPosQ.w * 256.)
 attribute vec2 aTile; // peça de 500 m en x i en z
 attribute float aCol;
 attribute float aLevel; // nivell de pintat (scripts/flattiles.mjs)
@@ -632,7 +635,10 @@ bool underCanopy(int kind, vec3 w) {
 }
 `;
 const buildDecode = /* glsl */ `
-attribute vec3 aPos;  // x, z dins la peça de 500 m (passos de 7,6 mm); y en passos de 400 m / 65535
+// x, z dins la peça de 500 m (passos de 7,6 mm); y en passos de 400 m / 65535; en bytes (un sol búfer per vèrtex)
+attribute vec4 aPosA; // x, y
+attribute vec2 aPosB; // z
+#define aPos vec3(aPosA.x + aPosA.y * 256., aPosA.z + aPosA.w * 256., aPosB.x + aPosB.y * 256.)
 attribute vec2 aTile; // peça de 500 m en x i en z
 attribute vec4 aCol;
 uniform float uSize;

@@ -481,6 +481,8 @@ void main() {
     uniforms, resize, MODES,
     get colorTarget() { return colorRT; },
     get infoTarget() { return infoRTof(); },
+    // allibera els jocs de textures d'altres mides (una resolució anterior): ~100 MB a l'escriptori
+    freeOtherSizes() { for (const [k, v] of sets) { if (v === cur) continue; v.colorRT.dispose(); v.outRT.dispose(); v.infoRT?.dispose(); for (const h of v.hist) h.dispose(); sets.delete(k); } },
     // MRT disponible amb la mida actual; la textura d'informació que en surt; i si aquest fotograma l'ha feta servir
     get mrt() { return cur.mrt; },
     get mrtInfo() { return cur.mrt ? colorRT.textures[1] : null; },
