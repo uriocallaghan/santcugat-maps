@@ -1370,11 +1370,11 @@ function frameInner(now) {
   // En repòs només es redibuixa per les ombres dels núvols (uns 8 px per segon: n'hi ha prou amb 6 fotogrames per
   // segon, passos d'un píxel i escaig amb vores suaus) o pels estils animats (30 fps). Al mòbil i a les captures, mai.
   const st0 = STYLES[current];
-  // (i si la finestra no té el focus, res: el mapa queda obert al darrere mentre es treballa en una altra aplicació)
+  // (i si la pestanya és amagada, res)
   // (amb cotxes a la vista, les ombres dels núvols s'aturen: cada fotograma complet costa ~25 ms i feia anar els cotxes a
   // batzegades; de tan a prop, el núvol gairebé no es mou)
   const carsShown = carsVisible() && traffic.ready; // (carsVisible també demana lanes.bin en acostar-s'hi)
-  const idleEvery = !quiet && !document.hasFocus() ? 0 : st0.animate ? 31 : !quiet && !isMobile && usesClouds(st0) && !carsShown ? 166 : 0;
+  const idleEvery = !quiet && document.hidden ? 0 : st0.animate ? 31 : !quiet && !isMobile && usesClouds(st0) && !carsShown ? 166 : 0;
   // en parar de moure's, uns quants fotogrames més perquè l'antiparpelleig i l'oclusió convergeixin; després, res
   // (també després de cada canvi: una peça que arriba, un canvi d'estil)
   let force = false;
@@ -1383,12 +1383,17 @@ function frameInner(now) {
   const dirtyNow = dirty || force; // canvi real (càrrega, estil, mida)
   if (force) dirty = true;
   const moved = view.x !== prev.x || view.z !== prev.z || view.h !== prev.h;
-  // trànsit: mentre res més no canvia, els cotxes es mouen a 30 fps sobre la darrera imatge acabada (sense refer l'escena)
-  const carsOn = !quiet && document.hasFocus() && carsShown;
+  // trànsit: mentre res més no canvia, els cotxes es mouen sobre la darrera imatge acabada (sense refer l'escena)
+  const carsOn = !quiet && !document.hidden && carsShown;
   // a cada fotograma de la pantalla (el moviment és llis): còpia de la imatge acabada + una crida instanciada
   // (també amb el dit o el ratolí a sobre sense moure'l: l'antiparpelleig sempre deixa una imatge acabada de la vista
   // actual, així que mai no s'aturen)
-  const carsIdle = () => { if (carsOn && post.hasFinal && now - lastCars >= carsEvery) carsFrame(now); };
+  const carsIdle = () => {
+    if (!carsOn) return;
+    if (!post.hasFinal) { dirty = true; return; }
+    if (now < lastCars) lastCars = now;
+    if (now - lastCars >= carsEvery) carsFrame(now);
+  };
   if (!dirty && !moved && !(idleEvery && now - lastDraw >= idleEvery)) { carsIdle(); return; }
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
