@@ -1520,7 +1520,7 @@ const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
 let carsEvery = 4, carsEma = 16.7, carsN = 0;
 function carsFrame(now, frozen = false, afterFull = false) {
   const gap = now - lastCars;
-  const dt = lastCars ? Math.min(0.25, gap / 1000) : 0;
+  const dt = lastCars ? Math.max(0, Math.min(0.25, gap / 1000)) : 0;
   lastCars = now;
   if (isMobile && !afterFull && carsEvery < 30 && gap < 100) {
     carsEma = carsEma * 0.95 + gap * 0.05;
