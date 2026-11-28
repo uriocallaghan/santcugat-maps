@@ -30,29 +30,26 @@
       #loader .lt-t i { position: absolute; left: 2px; top: 2px; font: 500 6.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; font-style: normal; opacity: 0; transition: opacity .4s; }
       #loader .lt-t.on i { opacity: .4; }
       #loader .lt-cur { position: absolute; left: 0; top: 0; width: calc(100% * 7.142857 / 39); height: calc(100% * 7.142857 / 42); border: 1px solid #1b1a17; transition: transform .35s cubic-bezier(.3, .7, .2, 1); animation: lt-blink .8s steps(2, jump-none) infinite; }
-      #loader .lt-meta { margin-top: 26px; display: flex; flex-direction: column; gap: 8px; }
-      #loader .lt-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-      #loader .lt-row b { font-size: 15px; font-weight: 500; letter-spacing: -.01em; }
-      #loader .lt-pct, #loader .lt-feed, #loader .lt-smp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
-      #loader .lt-pct { font-size: 11px; white-space: pre; }
-      #loader .lt-bar { height: 1px; background: rgba(27, 26, 23, .15); }
-      #loader .lt-bar i { display: block; height: 100%; background: #1b1a17; transform-origin: left; transform: scaleX(0); transition: transform .5s cubic-bezier(.3, .7, .2, 1); }
-      #loader .lt-msg { margin: 0; font-size: 10px; letter-spacing: .04em; color: #6b675e; }
+      #loader .lt-meta { margin-top: 30px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+      /* el percentatge, amb les vores rugoses d'impremta dels vídeos d'InspiredBy (filtre #lt-rough, que bull) */
+      #loader .lt-pct { font: 500 44px/1 Inter, system-ui, -apple-system, sans-serif; letter-spacing: -.03em; font-variant-numeric: tabular-nums; white-space: pre; filter: url(#lt-rough); padding: 4px 8px; }
+      #loader .lt-feed, #loader .lt-smp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+      #loader .lt-msg { margin: 0; font-size: 11px; letter-spacing: .02em; color: #6b675e; }
+      #loader .lt-msg:empty { display: none; }
       #loader .lt-feed, #loader .lt-smp { position: absolute; top: 50%; width: 230px; height: 400px; margin-top: -200px; overflow: hidden; font-size: 8.5px; line-height: 16px; color: rgba(27, 26, 23, .34); white-space: pre; -webkit-mask-image: linear-gradient(transparent, #000 20%, #000 80%, transparent); mask-image: linear-gradient(transparent, #000 20%, #000 80%, transparent); }
       #loader .lt-feed { left: 40px; display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 80px; box-sizing: border-box; }
       #loader .lt-feed span { animation: lt-in .35s ease-out both; }
       #loader .lt-smp { right: 40px; text-align: right; }
       #loader .lt-smp div { animation: lt-up 30s linear infinite; }
-      #loader .lt-src { position: absolute; right: 40px; top: 36px; margin: 0; font-size: 10px; line-height: 1.35; letter-spacing: .04em; color: #6b675e; text-align: right; }
       @keyframes lt-flash { from { opacity: 1; } to { opacity: 0; } }
       @keyframes lt-blink { from { opacity: 1; } to { opacity: .15; } }
       @keyframes lt-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
       @keyframes lt-up { from { transform: translateY(0); } to { transform: translateY(-50%); } }
       @media (max-width: 700px) {
         #loader .lt-c { width: min(250px, 66vw); transform: translate(-50%, -46%); }
-        #loader .lt-feed { left: 16px; right: 16px; top: max(14px, env(safe-area-inset-top)); width: auto; height: 22vh; margin-top: 0; padding-bottom: 0; }
+        #loader .lt-feed { left: 16px; right: 16px; top: max(14px, env(safe-area-inset-top)); width: auto; height: 22vh; margin-top: 0; padding-bottom: 0; align-items: center; }
         #loader .lt-smp, #loader .lt-t i { display: none; }
-        #loader .lt-src { left: 16px; right: 16px; top: auto; bottom: max(16px, env(safe-area-inset-bottom)); text-align: center; }
+        #loader .lt-pct { font-size: 40px; }
       }
       @media (prefers-reduced-motion: reduce) {
         #loader .lt-cur, #loader .lt-smp div, #loader .lt-feed span, #loader .lt-t.on::after { animation: none; }
@@ -91,13 +88,24 @@
     <div id="loader">
       <div class="lt-feed" aria-hidden="true"></div>
       <div class="lt-smp" aria-hidden="true"><div></div></div>
-      <p class="lt-src">48 km² · 53–441 m<br />ICGC · Cadastre · OSM</p>
+      <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+        <!-- text rugós: es difumina, s'hi suma soroll a dues escales (gra fi + taques) i es torna a llindar -->
+        <filter id="lt-rough" x="-5%" y="-10%" width="110%" height="120%" color-interpolation-filters="sRGB">
+          <feGaussianBlur in="SourceAlpha" stdDeviation="1.1" result="b" />
+          <feTurbulence class="lt-n" type="fractalNoise" baseFrequency="0.85" numOctaves="1" seed="1" result="fi" />
+          <feTurbulence class="lt-n" type="fractalNoise" baseFrequency="0.16" numOctaves="1" seed="1" result="co" />
+          <feComposite in="fi" in2="co" operator="arithmetic" k2="0.55" k3="0.45" result="n" />
+          <feComposite in="b" in2="n" operator="arithmetic" k2="1" k3="0.8" k4="-0.4" result="m" />
+          <feComponentTransfer in="m" result="t"><feFuncA type="linear" slope="5" intercept="-2" /></feComponentTransfer>
+          <feFlood flood-color="#1b1a17" />
+          <feComposite in2="t" operator="in" />
+        </filter>
+      </svg>
       <div class="lt-c">
         <div class="lt-map" aria-hidden="true"><b class="lt-cur"></b></div>
-        <div class="lt-meta" role="status">
-          <div class="lt-row"><b>Sant Cugat del Vallès</b><span class="lt-pct">  0 %</span></div>
-          <div class="lt-bar"><i></i></div>
-          <p class="lt-msg">Carregant el mapa peça a peça · 2 × 2 km</p>
+        <div class="lt-meta" role="status" aria-label="Carregant el mapa de Sant Cugat del Vallès">
+          <span class="lt-pct">0 %</span>
+          <p class="lt-msg"></p>
         </div>
       </div>
     </div>
@@ -122,7 +130,7 @@
         map.insertAdjacentHTML('beforeend', list.map((t) =>
           '<div class="lt-t" style="left:' + f((t.tx * T * 100) / W) + '%;top:' + f((t.ty * T * 100) / H) + '%;width:' + f((T * 100) / W) + '%;height:' + f((T * 100) / H) + '%">' +
           '<svg viewBox="0 0 ' + f(T) + ' ' + f(T) + '"><path d="' + t.d + '"/></svg><i>b_' + t.ty + '_' + t.tx + '</i></div>').join(''));
-        const els = map.querySelectorAll('.lt-t'), pct = L.querySelector('.lt-pct'), bar = L.querySelector('.lt-bar i');
+        const els = map.querySelectorAll('.lt-t'), pct = L.querySelector('.lt-pct');
         L.querySelector('.lt-smp div').textContent = smp.concat(smp).join('\n');
         let lit = 0, shown = -1;
         const set = (p) => {
@@ -132,7 +140,7 @@
           cur.style.transform = 'translate(' + t.tx * 100 + '%,' + t.ty * 100 + '%)';
           cur.style.visibility = lit >= list.length ? 'hidden' : '';
           const v = Math.round(p * 100);
-          if (v !== shown) { shown = v; pct.textContent = String(v).padStart(3) + ' %'; bar.style.transform = 'scaleX(' + p + ')'; }
+          if (v !== shown) { shown = v; pct.textContent = v + ' %'; }
         };
         window.__loader = { set };
         set(0);
@@ -144,6 +152,15 @@
           if (!document.body.classList.contains('ready')) {
             const name = String((u && u.url) || u).split('?')[0].split('/').pop();
             if (/\.(bin|webp|json|gz)$/.test(name)) p.then((r) => { const n = +r.headers.get('content-length'); line('GET  ' + name.padEnd(13) + (n ? dot(n / 1024) + ' KB' : '').padStart(9) + '  ' + r.status); }, () => line('GET  ' + name.padEnd(13) + '    error'));
+        // el soroll de les vores «bull»: canvia de llavor unes 8 vegades per segon, fins que el mapa és a punt
+        const ns = L.querySelectorAll('.lt-n');
+        if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          let sd = 1;
+          const boil = setInterval(() => {
+            if (document.body.classList.contains('ready')) return clearInterval(boil);
+            sd = (sd % 3) + 1; ns.forEach((n) => n.setAttribute('seed', sd));
+          }, 125);
+        }
           }
           return p;
         };
