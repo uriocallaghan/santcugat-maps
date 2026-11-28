@@ -157,10 +157,6 @@ h1 span { display: block; font-style: italic; font-size: 0.5em; margin-top: 8px;
 #style-list button.active span { color: rgba(0,0,0,.45); }
 
 /* estils clars: textes foscos */
-.ui-light .title, .ui-light .credits, .ui-light .credits a { color: #23211d; text-shadow: none; }
-.ui-light .eyebrow, .ui-light h1 span { color: rgba(35,33,29,.62); }
-.ui-light .scalebar i { border-color: rgba(35,33,29,.8); filter: none; }
-.ui-light .scalebar i::after { color: #23211d; text-shadow: none; }
 .ui-light .styles, .ui-light #style-list { background: rgba(255,255,255,.62); border-color: rgba(0,0,0,.1); }
 .ui-light .styles button, .ui-light #style-list button { color: #1d1c19; }
 .ui-light .styles .arrow { color: rgba(0,0,0,.55); }

@@ -37,7 +37,8 @@ const pickDpr = () => fullDpr() * resScale;
 let dpr = pickDpr();
 renderer.setPixelRatio(dpr);
 renderer.setSize(VW(), VH());
-const BG = new THREE.Color('#14181d');
+const BG_HEX = '#000000'; // fons fora del terme: negre a tots els estils
+const BG = new THREE.Color(BG_HEX);
 let dirty = true; // cal tornar a dibuixar (càrrega, estil, mida)
 // un canvi real en el contingut (no només la vista): cal redibuixar i la memòria cau del pla ja no val
 let panGen = 0;
@@ -1584,7 +1585,7 @@ function applyStyle(i) {
   current = (i + STYLES.length) % STYLES.length;
   const st = STYLES[current];
   const U = shared;
-  BG.set(st.bg); U.uBg.value = BG;
+  BG.set(BG_HEX); U.uBg.value = BG;
   setSun(st.sun[0], st.sun[1]);
   U.uSunCol.value.set(st.sun[2]).multiplyScalar(st.sun[3]);
   U.uAmb.value.set(st.amb[0]).multiplyScalar(st.amb[1]);
@@ -1610,13 +1611,13 @@ function applyStyle(i) {
   const P = post.uniforms, p = st.post;
   P.uExposure.value = p.exposure; P.uContrast.value = p.contrast; P.uSat.value = p.sat; srgb(P.uTint.value, p.tint);
   P.uGrain.value = p.grain; P.uVignette.value = p.vignette;
-  srgb(P.uBgD.value, st.bg);
+  srgb(P.uBgD.value, BG_HEX);
   for (let j = 0; j < 12; j++) srgb(P.uC.value[j], st.colors[j] || '#000000');
   for (let j = 0; j < 8; j++) P.uP.value[j] = st.params[j] ?? 0;
   P.uLight.value.set(toSun.x, -toSun.z).normalize();
   // interfície
   document.body.classList.toggle('ui-light', st.ui === 'light');
-  document.documentElement.style.setProperty('--bg', st.bg);
+  document.documentElement.style.setProperty('--bg', BG_HEX);
   styleName.textContent = st.name;
   styleSub.textContent = st.sub;
   styleNum.textContent = num(current) + ' / ' + STYLES.length;
