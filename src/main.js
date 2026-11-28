@@ -76,7 +76,7 @@ async function retry(fn, tries = 4) {
 }
 const fetchOk = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(r.status + ' ' + url); return r; };
 // si la càrrega inicial falla del tot, es diu (abans la barra es quedava aturada per sempre)
-const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader p').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
+const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader .lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
 addEventListener('unhandledrejection', loadFailed);
 addEventListener('error', loadFailed);
 const meta = await retry(async () => (await fetchOk(dataUrl('map.json'))).json());
@@ -249,9 +249,9 @@ function treeCovers(x0, z0, x1, z1) {
 }
 
 // ---------- Càrrega ----------
-const progressEl = document.querySelector('#loader i');
+// (la pantalla de càrrega és a index.html: encén una peça de 2 km del terme per cada tros de progrés)
 let progress = 0;
-const bump = (v) => { progress = Math.min(1, progress + v); progressEl.style.width = progress * 100 + '%'; };
+const bump = (v) => { progress = Math.min(1, progress + v); window.__loader?.set(progress); };
 // textures de dades: sense conversió de color ni premultiplicació (els valors són classes i alçades)
 async function loadTexture(url, exact = false) {
   const img = await retry(async () => createImageBitmap(await (await fetchOk(url)).blob(), { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' }));

@@ -71,13 +71,7 @@ h1 span { display: block; font-style: italic; font-size: 0.5em; margin-top: 8px;
 .label::after { content: ''; width: 1px; height: 22px; background: linear-gradient(rgba(255,255,255,0.9), rgba(255,255,255,0)); }
 .label.major { font: 400 17px/1 'Fraunces', Georgia, serif; letter-spacing: 0.01em; }
 
-#loader {
-  position: fixed; inset: 0; display: grid; place-content: center; gap: 14px; justify-items: center;
-  background: #141a22; color: rgba(255,255,255,.6); font-size: 13px; letter-spacing: 0.04em; transition: opacity 0.9s ease;
-}
-#loader .bar { width: 180px; height: 2px; background: rgba(255, 255, 255, 0.12); overflow: hidden; border-radius: 2px; }
-#loader i { display: block; height: 100%; width: 0; background: rgba(255,255,255,.8); transition: width 0.3s; }
-.ready #loader { opacity: 0; pointer-events: none; }
+/* (la pantalla de càrrega té els estils a index.html, perquè surti al primer dibuix) */
 
 @media (max-width: 640px) {
   .title { left: 16px; top: max(18px, env(safe-area-inset-top)); }

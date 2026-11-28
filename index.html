@@ -11,8 +11,54 @@
     
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+    <!-- (no bloqueja el primer dibuix: la pantalla de càrrega surt abans que arribin les fonts) -->
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="/src/style.css" />
+    <style>
+      /* pantalla de càrrega: el terme en peces de 2 km. Tot el que es mou són transform/opacity (ho anima el compositor
+         encara que el fil principal estigui ocupat descomprimint i compilant) */
+      #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; background: #f2f0ea; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .7s ease, visibility 0s linear .7s; }
+      .ready #loader { opacity: 0; visibility: hidden; pointer-events: none; }
+      #loader .lt-c { position: absolute; left: 50%; top: 50%; width: min(290px, 70vw); transform: translate(-50%, -54%); }
+      #loader .lt-map { position: relative; aspect-ratio: 39 / 42; }
+      #loader .lt-map::before { content: ''; position: absolute; inset: -12px; opacity: .14; background-image: linear-gradient(90deg, #1b1a17 1px, transparent 1px), linear-gradient(#1b1a17 1px, transparent 1px); background-size: calc((100% - 24px) * 7.142857 / 39) calc((100% - 24px) * 7.142857 / 42); background-position: 12px 12px; }
+      #loader .lt-t { position: absolute; opacity: .14; transform: scale(.9); transition: opacity .45s ease, transform .7s cubic-bezier(.2, 1.5, .4, 1); }
+      #loader .lt-t.on { opacity: 1; transform: none; }
+      #loader .lt-t svg { display: block; width: 100%; height: 100%; overflow: visible; fill: #1b1a17; }
+      #loader .lt-t::after { content: ''; position: absolute; inset: 0; border: 1px solid #1b1a17; opacity: 0; }
+      #loader .lt-t.on::after { animation: lt-flash .9s ease-out; }
+      #loader .lt-t i { position: absolute; left: 2px; top: 2px; font: 500 6.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; font-style: normal; opacity: 0; transition: opacity .4s; }
+      #loader .lt-t.on i { opacity: .4; }
+      #loader .lt-cur { position: absolute; left: 0; top: 0; width: calc(100% * 7.142857 / 39); height: calc(100% * 7.142857 / 42); border: 1px solid #1b1a17; transition: transform .35s cubic-bezier(.3, .7, .2, 1); animation: lt-blink .8s steps(2, jump-none) infinite; }
+      #loader .lt-meta { margin-top: 26px; display: flex; flex-direction: column; gap: 8px; }
+      #loader .lt-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+      #loader .lt-row b { font-size: 15px; font-weight: 500; letter-spacing: -.01em; }
+      #loader .lt-pct, #loader .lt-feed, #loader .lt-smp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+      #loader .lt-pct { font-size: 11px; white-space: pre; }
+      #loader .lt-bar { height: 1px; background: rgba(27, 26, 23, .15); }
+      #loader .lt-bar i { display: block; height: 100%; background: #1b1a17; transform-origin: left; transform: scaleX(0); transition: transform .5s cubic-bezier(.3, .7, .2, 1); }
+      #loader .lt-msg { margin: 0; font-size: 10px; letter-spacing: .04em; color: #6b675e; }
+      #loader .lt-feed, #loader .lt-smp { position: absolute; top: 50%; width: 230px; height: 400px; margin-top: -200px; overflow: hidden; font-size: 8.5px; line-height: 16px; color: rgba(27, 26, 23, .34); white-space: pre; -webkit-mask-image: linear-gradient(transparent, #000 20%, #000 80%, transparent); mask-image: linear-gradient(transparent, #000 20%, #000 80%, transparent); }
+      #loader .lt-feed { left: 40px; display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 80px; box-sizing: border-box; }
+      #loader .lt-feed span { animation: lt-in .35s ease-out both; }
+      #loader .lt-smp { right: 40px; text-align: right; }
+      #loader .lt-smp div { animation: lt-up 30s linear infinite; }
+      #loader .lt-src { position: absolute; right: 40px; top: 36px; margin: 0; font-size: 10px; line-height: 1.35; letter-spacing: .04em; color: #6b675e; text-align: right; }
+      @keyframes lt-flash { from { opacity: 1; } to { opacity: 0; } }
+      @keyframes lt-blink { from { opacity: 1; } to { opacity: .15; } }
+      @keyframes lt-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+      @keyframes lt-up { from { transform: translateY(0); } to { transform: translateY(-50%); } }
+      @media (max-width: 700px) {
+        #loader .lt-c { width: min(250px, 66vw); transform: translate(-50%, -46%); }
+        #loader .lt-feed { left: 16px; right: 16px; top: max(14px, env(safe-area-inset-top)); width: auto; height: 22vh; margin-top: 0; padding-bottom: 0; }
+        #loader .lt-smp, #loader .lt-t i { display: none; }
+        #loader .lt-src { left: 16px; right: 16px; top: auto; bottom: max(16px, env(safe-area-inset-bottom)); text-align: center; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #loader .lt-cur, #loader .lt-smp div, #loader .lt-feed span, #loader .lt-t.on::after { animation: none; }
+        #loader .lt-t { transition: opacity .3s; transform: none; }
+      }
+    </style>
   </head>
   <body>
     <canvas id="scene"></canvas>
@@ -42,7 +88,67 @@
       Reconstrucció a partir de dades © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> , arbres i espais verds de l'<a href="https://geociutat.santcugat.cat" target="_blank" rel="noopener">Ajuntament de Sant Cugat</a> i relleu © <a href="https://www.icgc.cat" target="_blank" rel="noopener">ICGC</a>
     </footer>
 
-    <div id="loader"><div class="bar"><i></i></div><p>Carregant el territori…</p></div>
+    <div id="loader">
+      <div class="lt-feed" aria-hidden="true"></div>
+      <div class="lt-smp" aria-hidden="true"><div></div></div>
+      <p class="lt-src">48 km² · 53–441 m<br />ICGC · Cadastre · OSM</p>
+      <div class="lt-c">
+        <div class="lt-map" aria-hidden="true"><b class="lt-cur"></b></div>
+        <div class="lt-meta" role="status">
+          <div class="lt-row"><b>Sant Cugat del Vallès</b><span class="lt-pct">  0 %</span></div>
+          <div class="lt-bar"><i></i></div>
+          <p class="lt-msg">Carregant el mapa peça a peça · 2 × 2 km</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      // el terme municipal en cel·les de 280 m (OSM + relleu de 5 m de l'ICGC): cada xifra és la franja d'alçada (0 = 53 m,
+      // 9 = 441 m), '.' és fora del terme. Es parteix en peces de 2 km, que s'encenen a mesura que avança la càrrega.
+      (() => {
+        const L = document.getElementById('loader'), map = L.querySelector('.lt-map'), cur = L.querySelector('.lt-cur');
+        const R = '......................................./.................455.................../................4445.................../................3455.................../.................4455................../.................444555................/.................444444................/................4334444................/................3333334................/...............33333333................/...............232233333.............../...............222233232.............../...............2222222222............../.............2222222222222............./.............22222222222222............/............1221122222222211.........../............12111222222221111........../...........1111112222222111111........./...........11111222222222111111......../..........1111111222222111111112......./.....000.01111111112222111111112......./....001211111111222222211221111112...../....0011111112222222222222222221222..../00011121211111112223222222222222323..../..1....3322111122233222233322223323..../.......44322122233333232233332334234.../.......64322222222333333333433334334.../.......54322222222223333433444443334.../........4333333333333333343454454434.../.........4344444.44333443444554545445../..........4........34444445445564554468/...................33335556456665665568/..................232234566555675775578/..................322.3455665567677567./...................33..33467.767877678./...................434...455.87798878../....................44............98.../.....................4................./.....................65................/.....................76................/......................8................/.......................................'.split('/');
+        const W = 39, H = 42, T = 2000 / 280, f = (v) => +v.toFixed(2);
+        const dot = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+        const tiles = {}, smp = [];
+        R.forEach((row, j) => [...row].forEach((c, i) => {
+          if (c === '.') return;
+          const tx = Math.floor(i / T), ty = Math.floor(j / T), k = tx + '_' + ty;
+          const t = tiles[k] || (tiles[k] = { tx, ty, d: '' });
+          const w = f(0.215 + c * 0.0846), x = f(i - tx * T + (1 - w) / 2), y = f(j - ty * T + (1 - w) / 2);
+          t.d += 'M' + x + ' ' + y + 'h' + w + 'v' + w + 'h-' + w + 'z';
+          if ((i * 7 + j * 13) % 11 === 0) smp.push(dot(416700 + i * 280 + ((i * 97) % 280)) + '  ' + dot(4596900 - j * 280 - ((j * 61) % 280)) + '  ' + (53 + (+c + 0.5) * 38.8).toFixed(1).replace('.', ',').padStart(5) + ' m');
+        }));
+        const list = Object.values(tiles).sort((a, b) => Math.hypot(a.tx - 2.5, a.ty - 2.5) - Math.hypot(b.tx - 2.5, b.ty - 2.5));
+        map.insertAdjacentHTML('beforeend', list.map((t) =>
+          '<div class="lt-t" style="left:' + f((t.tx * T * 100) / W) + '%;top:' + f((t.ty * T * 100) / H) + '%;width:' + f((T * 100) / W) + '%;height:' + f((T * 100) / H) + '%">' +
+          '<svg viewBox="0 0 ' + f(T) + ' ' + f(T) + '"><path d="' + t.d + '"/></svg><i>b_' + t.ty + '_' + t.tx + '</i></div>').join(''));
+        const els = map.querySelectorAll('.lt-t'), pct = L.querySelector('.lt-pct'), bar = L.querySelector('.lt-bar i');
+        L.querySelector('.lt-smp div').textContent = smp.concat(smp).join('\n');
+        let lit = 0, shown = -1;
+        const set = (p) => {
+          const n = Math.min(list.length, Math.max(1, Math.ceil(p * list.length)));
+          for (; lit < n; lit++) els[lit].classList.add('on');
+          const t = list[Math.min(lit, list.length - 1)];
+          cur.style.transform = 'translate(' + t.tx * 100 + '%,' + t.ty * 100 + '%)';
+          cur.style.visibility = lit >= list.length ? 'hidden' : '';
+          const v = Math.round(p * 100);
+          if (v !== shown) { shown = v; pct.textContent = String(v).padStart(3) + ' %'; bar.style.transform = 'scaleX(' + p + ')'; }
+        };
+        window.__loader = { set };
+        set(0);
+        // registre de les baixades de dades reals (nom, mida i estat), mentre dura la càrrega
+        const feed = L.querySelector('.lt-feed'), of = window.fetch;
+        const line = (s) => { const e = document.createElement('span'); e.textContent = s; feed.append(e); if (feed.childElementCount > 30) feed.firstElementChild.remove(); };
+        window.fetch = function (u) {
+          const p = of.apply(this, arguments);
+          if (!document.body.classList.contains('ready')) {
+            const name = String((u && u.url) || u).split('?')[0].split('/').pop();
+            if (/\.(bin|webp|json|gz)$/.test(name)) p.then((r) => { const n = +r.headers.get('content-length'); line('GET  ' + name.padEnd(13) + (n ? dot(n / 1024) + ' KB' : '').padStart(9) + '  ' + r.status); }, () => line('GET  ' + name.padEnd(13) + '    error'));
+          }
+          return p;
+        };
+      })();
+    </script>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>
