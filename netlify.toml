@@ -12,3 +12,16 @@
   [headers.values]
     # cada publicació demana les dades amb una versió nova a la URL (?v=…): es poden desar una setmana sense revalidar
     Cache-Control = "public, max-age=604800, immutable"
+
+# l'adreça antiga porta a la principal (amb el mateix camí i paràmetres)
+[[redirects]]
+  from = "https://santcugat.oriol.studio/*"
+  to = "https://santcugat.uriocallaghan.com/:splat"
+  status = 301
+  force = true
+
+[[redirects]]
+  from = "http://santcugat.oriol.studio/*"
+  to = "https://santcugat.uriocallaghan.com/:splat"
+  status = 301
+  force = true
