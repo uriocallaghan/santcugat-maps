@@ -1695,8 +1695,8 @@ const styleButtons = STYLES.map((st, j) => {
   styleItems.appendChild(it);
   return it;
 });
-// ---------- Dock de làmines: els cinc estils públics, numerats com les làmines d'un atles (sense nom) ----------
-// Cada làmina és només la seva icona, blanca i sense fons. Sota el
+// ---------- Dock de làmines: els cinc estils públics, cadascun amb una icona (sense nom) ----------
+// Cada làmina és una rajola amb la seva icona blanca (el «Classic dock» en fosc). Sota el
 // punter s'amplien com al Dock del Mac; en pantalles tàctils no (no hi ha punter que passi per sobre).
 const PLATES = ['alba-rosada', 'campanya', 'daurada-mati', 'daurada', 'posta-de-foc'];
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
@@ -1719,24 +1719,6 @@ const plates = PLATES.map((id) => STYLES.findIndex((st) => st.id === id)).filter
   dock.appendChild(el);
   return { el, j };
 });
-if (matchMedia('(hover: hover) and (pointer: fine)').matches) {
-  const R = 110, MAX = 0.75; // abast de l'ampliació (px) i ampliació màxima (+75 %)
-  let raf = 0, px = null;
-  const mag = () => {
-    raf = 0;
-    for (const { el } of plates) {
-      let s = 1;
-      if (px != null) {
-        const r = el.getBoundingClientRect(), d = Math.abs(px - (r.left + r.width / 2));
-        s += MAX * Math.max(0, Math.cos(Math.min(1, d / R) * Math.PI / 2)) ** 2;
-      }
-      el.style.setProperty('--s', s.toFixed(3));
-    }
-  };
-  dock.addEventListener('pointermove', (e) => { px = e.clientX; if (!raf) raf = requestAnimationFrame(mag); });
-  dock.addEventListener('pointerleave', () => { px = null; dock.classList.add('settle'); mag(); setTimeout(() => dock.classList.remove('settle'), 220); });
-  dock.addEventListener('pointerenter', () => { dock.classList.add('settle'); setTimeout(() => dock.classList.remove('settle'), 120); });
-}
 function refreshMarks() {
   STYLES.forEach((st, j) => {
     const m = marks[st.id], it = styleButtons[j];

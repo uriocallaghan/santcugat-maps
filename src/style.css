@@ -218,37 +218,34 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
   .credits { font-size: 7.5px; line-height: 1.3; padding: 0 24px; opacity: .85; }
 }
 
-/* ---------- dock de làmines (I–V): sense noms, amb ampliació sota el punter com el Dock del Mac ---------- */
+/* ---------- dock de làmines: el «Classic dock» (10A) en fosc. Rajoles arrodonides dins una safata de vidre;
+   la de sota el punter creix i les del costat una mica, com al Dock del Mac ---------- */
 .dock {
-  --t: 40px; /* mida de la làmina en repòs */
-  position: fixed; left: 50%; bottom: max(34px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 5;
-  display: flex; align-items: flex-end; gap: 2px; height: calc(var(--t) + 12px); padding: 6px 10px;
-  /* vidre fosc a tots els estils (també als clars): un fil de llum a dalt, ombra llarga a sota */
-  background: linear-gradient(180deg, rgba(42, 42, 46, 0.78), rgba(16, 16, 19, 0.86)); border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 20px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
-  backdrop-filter: blur(22px) saturate(1.6); -webkit-backdrop-filter: blur(22px) saturate(1.6);
+  --spring: cubic-bezier(.3, 1.25, .45, 1); --ease: cubic-bezier(.2, .7, .2, 1);
+  position: fixed; left: 50%; bottom: max(30px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 5;
+  display: flex; align-items: flex-end; gap: 8px; padding: 8px; border-radius: 24px;
+  background: rgba(18, 18, 20, .62); backdrop-filter: blur(26px) saturate(140%); -webkit-backdrop-filter: blur(26px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, .12); box-shadow: 0 18px 40px rgba(0, 0, 0, .4);
   opacity: 0; transition: opacity .8s ease .4s;
 }
 .ready .dock { opacity: 1; }
 .picker-on .dock { display: none; }
 .dock .plate {
-  --s: 1;
-  position: relative; flex: none; width: calc(var(--t) * var(--s)); height: calc(var(--t) * var(--s));
-  appearance: none; border: 0; padding: 0; background: none; cursor: pointer;
-  display: grid; place-items: center; -webkit-tap-highlight-color: transparent;
+  position: relative; flex: none; display: grid; place-items: center; width: 52px; height: 52px; border-radius: 15px;
+  appearance: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  background: #2a2a2d; color: #fff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .07), 0 2px 6px rgba(0, 0, 0, .25);
+  transition: width .25s var(--ease), height .25s var(--ease), margin .25s var(--ease);
 }
-.dock.settle .plate { transition: width .2s ease, height .2s ease; }
-/* només la icona, totalment blanca (la triada es marca amb el punt de sota) */
-.dock .plate { color: #fff; }
-.dock .plate svg { width: calc(22px * var(--s)); height: calc(22px * var(--s)); fill: currentColor; display: block; }
+.dock .plate svg { width: 24px; height: 24px; fill: currentColor; display: block; }
+@media (hover: hover) and (pointer: fine) {
+  .dock .plate:hover { width: 68px; height: 68px; margin-bottom: 6px; }
+  .dock .plate:hover + .plate, .dock .plate:has(+ .plate:hover) { width: 60px; height: 60px; margin-bottom: 3px; }
+}
 /* la làmina oberta: un punt a sota, com l'app oberta al Dock */
-.dock .plate::after {
-  content: ''; position: absolute; left: 50%; bottom: -3px; width: 3px; height: 3px; margin-left: -1.5px; border-radius: 50%;
-  background: #fff; opacity: 0; transition: opacity .2s;
-}
-.dock .plate.on::after { opacity: 1; }
+.dock .plate.on::after { content: ''; position: absolute; bottom: -6px; left: 50%; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: #fff; }
 .dock .plate:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 @media (max-width: 640px) {
-  .dock { --t: 44px; gap: 2px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: linear-gradient(180deg, rgba(38, 38, 42, 0.92), rgba(16, 16, 19, 0.94)); }
-  body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 102px); }
+  .dock { gap: 7px; padding: 7px; border-radius: 22px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(22, 22, 24, .88); }
+  .dock .plate { width: 48px; height: 48px; border-radius: 14px; }
+  body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 104px); }
 }
