@@ -223,25 +223,25 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
 .dock {
   --spring: cubic-bezier(.3, 1.25, .45, 1); --ease: cubic-bezier(.2, .7, .2, 1);
   position: fixed; left: 50%; bottom: max(30px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 5;
-  display: flex; align-items: flex-end; gap: 8px; padding: 8px; border-radius: 24px;
-  background: rgba(10, 10, 11, .8); backdrop-filter: blur(26px) saturate(140%); -webkit-backdrop-filter: blur(26px) saturate(140%);
+  display: flex; align-items: flex-end; gap: 6px; padding: 6px; border-radius: 18px;
+  background: rgba(16, 16, 18, .68); backdrop-filter: blur(26px) saturate(140%); -webkit-backdrop-filter: blur(26px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, .12); box-shadow: 0 18px 40px rgba(0, 0, 0, .4);
   opacity: 0; transition: opacity .8s ease .4s;
 }
 .ready .dock { opacity: 1; }
 .picker-on .dock { display: none; }
 .dock .plate {
-  position: relative; flex: none; display: grid; place-items: center; width: 52px; height: 52px; border-radius: 15px;
+  position: relative; flex: none; display: grid; place-items: center; width: 42px; height: 42px; border-radius: 12px;
   appearance: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent;
   background: #000; color: #fff; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .06), 0 2px 6px rgba(0, 0, 0, .3);
 }
-.dock .plate svg { width: 24px; height: 24px; fill: currentColor; display: block; transition: opacity .25s ease; }
+.dock .plate svg { width: 19px; height: 19px; fill: currentColor; display: block; transition: opacity .25s ease; }
 @media (hover: hover) { .dock .plate:hover svg { opacity: .3; } }
 /* la làmina oberta: un punt a sota, com l'app oberta al Dock */
-.dock .plate.on::after { content: ''; position: absolute; bottom: -6px; left: 50%; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: #fff; }
+.dock .plate.on::after { content: ''; position: absolute; bottom: -5px; left: 50%; width: 3px; height: 3px; margin-left: -1.5px; border-radius: 50%; background: #fff; }
 .dock .plate:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 @media (max-width: 640px) {
-  .dock { gap: 7px; padding: 7px; border-radius: 22px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(10, 10, 11, .92); }
-  .dock .plate { width: 48px; height: 48px; border-radius: 14px; }
-  body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 104px); }
+  .dock { gap: 6px; padding: 6px; border-radius: 18px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(16, 16, 18, .84); }
+  .dock .plate { width: 42px; height: 42px; border-radius: 12px; }
+  body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 92px); }
 }
