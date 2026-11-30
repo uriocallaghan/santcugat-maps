@@ -25,3 +25,9 @@
   to = "https://santcugat.uriocallaghan.com/:splat"
   status = 301
   force = true
+
+# el service worker s'ha de revisar a cada visita perquè les publicacions noves arribin
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"
