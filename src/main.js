@@ -799,20 +799,6 @@ function stepZoom(now) {
   if (p >= 1) zoomAnim.on = false;
 }
 
-// Escala gràfica
-const scaleEl = document.getElementById('scale');
-const SCALE_STEPS = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000], scaleLast = { w: -1, m: -1 };
-function updateScale() {
-  const mpp = (2 * halfH * view.h) / VH();
-  const target = mpp * 110;
-  let m = SCALE_STEPS[0];
-  for (const b of SCALE_STEPS) if (Math.abs(b - target) < Math.abs(m - target)) m = b;
-  // amb el balanceig l'alçada canvia a cada fotograma: només es toca el DOM quan el valor canvia de debò
-  const w = Math.round(m / mpp);
-  if (w !== scaleLast.w) { scaleLast.w = w; scaleEl.style.width = w + 'px'; }
-  if (m !== scaleLast.m) { scaleLast.m = m; scaleEl.dataset.label = m >= 1000 ? m / 1000 + ' km' : m + ' m'; }
-}
-
 // Ajusta la càmera del sol a la zona visible: caixa ajustada a la vista vista des del sol (amb el sol baix, la
 // vista s'escurça en aquella direcció i així no es perden texels). Mides en passos de √2 i posició enganxada a la
 // graella de texels: entre redibuixats les ombres no tremolen. Només es torna a dibuixar quan la vista surt de la caixa.
@@ -1433,7 +1419,6 @@ function frameInner(now) {
   shadowGrow = OPT.zc && busy && !useCache && OPT.grow && zc.dir > 0 ? 1.45 : 1; // (només allunyant-se: acostant-s'hi la còpia nova és més petita que la vista)
   updateShadow();
   updateTreeH();
-  updateScale();
   const mode = post.MODES[STYLES[current].mode];
   // Res de l'escena no ha canviat (els fotogrames d'assentament després d'aturar-se: només convergeix l'antiparpelleig):
   // el render il·luminat i el d'informació del fotograma anterior encara valen, només es refà la passada final.
