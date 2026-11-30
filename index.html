@@ -3,6 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Sant Cugat" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <title>Sant Cugat des de dalt</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%2314181d%22/%3E%3Cpath d=%22M8 22h16M11 18h10M14 14h4%22 stroke=%22%23e8c79a%22 stroke-width=%222.4%22 stroke-linecap=%22round%22/%3E%3C/svg%3E" />
     <meta name="description" content="Sant Cugat del Vallès i Collserola vistos des de dalt, reconstruïts a partir de dades obertes." />
@@ -17,7 +24,8 @@
     <style>
       /* pantalla de càrrega: el terme en peces de 2 km. Tot el que es mou són transform/opacity (ho anima el compositor
          encara que el fil principal estigui ocupat descomprimint i compilant) */
-      #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; background: #f2f0ea; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .7s ease, visibility 0s linear .7s; }
+      #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .7s ease, visibility 0s linear .7s; }
+      #loader .lt-bg { position: absolute; inset: 0; background: #f2f0ea; }
       .ready #loader { opacity: 0; visibility: hidden; pointer-events: none; }
       #loader .lt-c { position: absolute; left: 50%; top: 50%; width: min(290px, 70vw); transform: translate(-50%, -54%); }
       #loader .lt-map { position: relative; aspect-ratio: 39 / 42; }
@@ -88,6 +96,7 @@
     </footer>
 
     <div id="loader">
+      <div class="lt-bg" aria-hidden="true"></div>
       <div class="lt-feed" aria-hidden="true"></div>
       <div class="lt-smp" aria-hidden="true"><div></div></div>
       <svg width="0" height="0" style="position: absolute" aria-hidden="true">
@@ -146,14 +155,6 @@
         };
         window.__loader = { set };
         set(0);
-        // registre de les baixades de dades reals (nom, mida i estat), mentre dura la càrrega
-        const feed = L.querySelector('.lt-feed'), of = window.fetch;
-        const line = (s) => { const e = document.createElement('span'); e.textContent = s; feed.append(e); if (feed.childElementCount > 30) feed.firstElementChild.remove(); };
-        window.fetch = function (u) {
-          const p = of.apply(this, arguments);
-          if (!document.body.classList.contains('ready')) {
-            const name = String((u && u.url) || u).split('?')[0].split('/').pop();
-            if (/\.(bin|webp|json|gz)$/.test(name)) p.then((r) => { const n = +r.headers.get('content-length'); line('GET  ' + name.padEnd(13) + (n ? dot(n / 1024) + ' KB' : '').padStart(9) + '  ' + r.status); }, () => line('GET  ' + name.padEnd(13) + '    error'));
         // el soroll de les vores «bull»: canvia de llavor unes 8 vegades per segon, fins que el mapa és a punt
         const ns = L.querySelectorAll('.lt-n');
         if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -163,6 +164,14 @@
             sd = (sd % 3) + 1; ns.forEach((n) => n.setAttribute('seed', sd));
           }, 125);
         }
+        // registre de les baixades de dades reals (nom, mida i estat), mentre dura la càrrega
+        const feed = L.querySelector('.lt-feed'), of = window.fetch;
+        const line = (s) => { const e = document.createElement('span'); e.textContent = s; feed.append(e); if (feed.childElementCount > 30) feed.firstElementChild.remove(); };
+        window.fetch = function (u) {
+          const p = of.apply(this, arguments);
+          if (!document.body.classList.contains('ready')) {
+            const name = String((u && u.url) || u).split('?')[0].split('/').pop();
+            if (/\.(bin|webp|json|gz)$/.test(name)) p.then((r) => { const n = +r.headers.get('content-length'); line('GET  ' + name.padEnd(13) + (n ? dot(n / 1024) + ' KB' : '').padStart(9) + '  ' + r.status); }, () => line('GET  ' + name.padEnd(13) + '    error'));
           }
           return p;
         };

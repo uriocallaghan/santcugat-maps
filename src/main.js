@@ -11,13 +11,13 @@ const DATA = '/data/';
 // versió de les dades (canvia a cada compilació): el navegador no pot barrejar dades antigues amb codi nou
 const DATA_V = typeof __DATA_V__ !== 'undefined' ? __DATA_V__ : 'dev'; // (a les captures sense el client de Vite no hi és)
 const dataUrl = (n) => DATA + n + '?v=' + DATA_V;
-// mida de la finestra, mai zero: una pestanya que es carrega amagada o una finestra minimitzada donen 0 × 0, i la
+const canvas = document.getElementById('scene');
+// mida del llenç (o finestra), mai zero: una pestanya que es carrega amagada o una finestra minimitzada donen 0 × 0, i la
 // relació d'aspecte (0 / 0 = NaN) deixava la càmera i el zoom en NaN per sempre
-const VW = () => Math.max(1, innerWidth), VH = () => Math.max(1, innerHeight);
+const VW = () => Math.max(1, canvas.clientWidth || innerWidth), VH = () => Math.max(1, canvas.clientHeight || innerHeight);
 const isMobile = matchMedia('(pointer: coarse)').matches || VW() < 700;
 
 // ---------- Renderer i càmera zenital ----------
-const canvas = document.getElementById('scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
 // resolució per pressupost de píxels: nítid en pantalles petites, lleuger en les grans
 // (en un portàtil Retina, 2,1 M de píxels feien dibuixar a ~1,2× i el navegador ho estirava a 2×: d'aquí el desenfocament)
@@ -36,7 +36,7 @@ const fullDpr = () => THREE.MathUtils.clamp(Math.sqrt(BUDGET / (VW() * VH())), 1
 const pickDpr = () => fullDpr() * resScale;
 let dpr = pickDpr();
 renderer.setPixelRatio(dpr);
-renderer.setSize(VW(), VH());
+renderer.setSize(VW(), VH(), false);
 const BG_HEX = '#000000'; // fons fora del terme: negre a tots els estils
 const BG = new THREE.Color(BG_HEX);
 let dirty = true; // cal tornar a dibuixar (càrrega, estil, mida)
@@ -1248,7 +1248,7 @@ function setRes() {
   ev('setRes');
   dpr = pickDpr();
   renderer.setPixelRatio(dpr);
-  renderer.setSize(VW(), VH());
+  renderer.setSize(VW(), VH(), false);
   post.resize();
   touch();
 }
@@ -1312,7 +1312,7 @@ function applySize() {
   camera.aspect = VW() / VH();
   dpr = pickDpr();
   renderer.setPixelRatio(dpr);
-  renderer.setSize(VW(), VH());
+  renderer.setSize(VW(), VH(), false);
   post.resize();
   sizeTreeH();
   shadowDirty = true;
@@ -1561,6 +1561,7 @@ function setCars(on) {
   dirty = true;
 }
 addEventListener('resize', applySize);
+visualViewport?.addEventListener('resize', applySize);
 // la finestra passa a una pantalla amb una altra densitat de píxels: no sempre hi ha «resize»
 {
   const watchDpr = () => matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { applySize(); watchDpr(); }, { once: true });
@@ -1873,6 +1874,9 @@ renderer.setAnimationLoop(frame);
 // la pantalla de càrrega es treu quan ja s'han dibuixat els primers fotogrames sencers (ombres i antiparpelleig inclosos)
 await new Promise((r) => { let k = 0; const f = () => (++k >= 3 ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); });
 document.body.classList.add('ready');
+document.querySelector('meta[name="theme-color"]')?.setAttribute('content', BG_HEX);
+// es treu del DOM un cop esvaït: a Safari d'iOS 26 un fixed invisible encara tenyia les barres del seu color de fons
+setTimeout(() => document.getElementById('loader')?.remove(), 750);
 // (el programa dels vehicles, compilat ara que la pantalla de càrrega ja no hi és i no hi ha res a fer)
 whenIdle(() => traffic.precompile(camera));
 whenIdle(() => post.precompile(STYLES[current].mode));
