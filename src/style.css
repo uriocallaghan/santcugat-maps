@@ -248,10 +248,10 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
 
 /* marc negre arrodonit a tota la vora de la finestra (per sobre del mapa, per sota dels controls) */
 body::after {
-  content: ''; position: fixed; inset: 10px; border-radius: 22px; pointer-events: none; z-index: 4;
+  content: ''; position: fixed; inset: 5px; border-radius: 12px; pointer-events: none; z-index: 4;
   box-shadow: 0 0 0 100vmax #000;
 }
-@media (max-width: 640px) { body::after { inset: 6px; border-radius: 18px; } }
+@media (max-width: 640px) { body::after { inset: 4px; border-radius: 10px; } }
 .credits, .scalebar { z-index: 5; }
 /* (amb el marc, crèdits, escala i dock entren una mica cap a dins) */
 @media (min-width: 761px) { .credits { left: 28px !important; bottom: 20px !important; } .scalebar { left: 34px !important; bottom: 44px !important; } .dock { bottom: max(40px, env(safe-area-inset-bottom)); } }
