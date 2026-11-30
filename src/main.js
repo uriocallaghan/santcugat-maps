@@ -1622,6 +1622,7 @@ function applyStyle(i) {
   styleSub.textContent = st.sub;
   styleNum.textContent = num(current) + ' / ' + STYLES.length;
   for (const [j, b] of styleButtons.entries()) b.classList.toggle('active', j === current);
+  for (const p of plates) p.el.classList.toggle('on', p.j === current);
   refreshMarks();
   history.replaceState(null, '', '#' + st.id);
   try { localStorage.setItem('estil', st.id); } catch {}
@@ -1694,6 +1695,40 @@ const styleButtons = STYLES.map((st, j) => {
   styleItems.appendChild(it);
   return it;
 });
+// ---------- Dock de làmines: els cinc estils públics, numerats com les làmines d'un atles (sense nom) ----------
+// Cada làmina és una mostra de la llum del seu estil (sol → cobertes → cel) amb el número romà al damunt. Sota el
+// punter s'amplien com al Dock del Mac; en pantalles tàctils no (no hi ha punter que passi per sobre).
+const PLATES = ['alba-rosada', 'campanya', 'daurada-mati', 'daurada', 'posta-de-foc'];
+const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
+const dock = document.getElementById('dock');
+const plates = PLATES.map((id) => STYLES.findIndex((st) => st.id === id)).filter((j) => j >= 0).map((j, k) => {
+  const st = STYLES[j], el = document.createElement('button');
+  el.className = 'plate';
+  el.setAttribute('aria-label', `Làmina ${ROMAN[k]}: ${st.name}`);
+  el.style.setProperty('--sw', `linear-gradient(165deg, ${st.sun[2]} 0%, ${st.roof[0]} 58%, ${st.amb[0]} 100%)`);
+  el.innerHTML = `<i>${ROMAN[k]}</i>`;
+  el.addEventListener('click', () => applyStyle(j));
+  dock.appendChild(el);
+  return { el, j };
+});
+if (matchMedia('(hover: hover) and (pointer: fine)').matches) {
+  const R = 110, MAX = 0.75; // abast de l'ampliació (px) i ampliació màxima (+75 %)
+  let raf = 0, px = null;
+  const mag = () => {
+    raf = 0;
+    for (const { el } of plates) {
+      let s = 1;
+      if (px != null) {
+        const r = el.getBoundingClientRect(), d = Math.abs(px - (r.left + r.width / 2));
+        s += MAX * Math.max(0, Math.cos(Math.min(1, d / R) * Math.PI / 2)) ** 2;
+      }
+      el.style.setProperty('--s', s.toFixed(3));
+    }
+  };
+  dock.addEventListener('pointermove', (e) => { px = e.clientX; if (!raf) raf = requestAnimationFrame(mag); });
+  dock.addEventListener('pointerleave', () => { px = null; dock.classList.add('settle'); mag(); setTimeout(() => dock.classList.remove('settle'), 220); });
+  dock.addEventListener('pointerenter', () => { dock.classList.add('settle'); setTimeout(() => dock.classList.remove('settle'), 120); });
+}
 function refreshMarks() {
   STYLES.forEach((st, j) => {
     const m = marks[st.id], it = styleButtons[j];
@@ -1810,6 +1845,7 @@ addEventListener('keydown', (e) => {
   if (e.key === '.' || e.code === 'Period' || e.code === 'NumpadDecimal') { e.preventDefault(); openCompare(); return; }
   if (cmp.open && e.key === 'Escape') { closeCompare(); return; }
   if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); document.body.classList.remove('list-open'); document.body.classList.toggle('picker-on'); return; }
+  if (!document.body.classList.contains('picker-on') && /^[1-9]$/.test(e.key) && plates[e.key - 1]) { applyStyle(plates[e.key - 1].j); return; }
   if (!document.body.classList.contains('picker-on')) { if (e.key === 'c' || e.key === 'C') { setCars(!carsWanted); toast(carsWanted ? 'Cotxes: activats (C per amagar-los)' : 'Cotxes: amagats (C per mostrar-los)'); } return; }
   if (e.key === 'ArrowRight') step(1);
   else if (e.key === 'ArrowLeft') step(-1);
