@@ -245,3 +245,18 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
   .dock .plate { width: 46px; height: 46px; border-radius: 14px; }
   body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 98px); }
 }
+
+/* marc negre arrodonit a tota la vora de la finestra (per sobre del mapa, per sota dels controls) */
+body::after {
+  content: ''; position: fixed; inset: 10px; border-radius: 22px; pointer-events: none; z-index: 4;
+  box-shadow: 0 0 0 100vmax #000;
+}
+@media (max-width: 640px) { body::after { inset: 6px; border-radius: 18px; } }
+.credits, .scalebar { z-index: 5; }
+/* (amb el marc, crèdits, escala i dock entren una mica cap a dins) */
+@media (min-width: 761px) { .credits { left: 28px !important; bottom: 20px !important; } .scalebar { left: 34px !important; bottom: 44px !important; } .dock { bottom: max(40px, env(safe-area-inset-bottom)); } }
+@media (max-width: 640px) {
+  body:not(.picker-on) .credits { bottom: max(14px, env(safe-area-inset-bottom)); }
+  .dock { bottom: calc(max(14px, env(safe-area-inset-bottom)) + 30px); }
+  body:not(.picker-on) .scalebar { bottom: calc(max(14px, env(safe-area-inset-bottom)) + 98px); }
+}
