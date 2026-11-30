@@ -1696,8 +1696,7 @@ const styleButtons = STYLES.map((st, j) => {
   return it;
 });
 // ---------- Dock de làmines: els cinc estils públics, cadascun amb una icona (sense nom) ----------
-// Cada làmina és una rajola amb la seva icona blanca (el «Classic dock» en fosc). Sota el
-// punter s'amplien com al Dock del Mac; en pantalles tàctils no (no hi ha punter que passi per sobre).
+// Cada làmina és una rajola negra amb la seva icona blanca (el «Classic dock» en fosc).
 const PLATES = ['alba-rosada', 'campanya', 'daurada-mati', 'daurada', 'posta-de-foc'];
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
 // una icona geomètrica per estil (blanca, 24 × 24): sol que surt amb halo; camps; sol de llevant a la cantonada;
