@@ -220,11 +220,13 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
 
 /* ---------- dock de làmines (I–V): sense noms, amb ampliació sota el punter com el Dock del Mac ---------- */
 .dock {
-  --t: 44px; /* mida de la làmina en repòs */
+  --t: 40px; /* mida de la làmina en repòs */
   position: fixed; left: 50%; bottom: max(34px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 5;
-  display: flex; align-items: flex-end; gap: 8px; height: calc(var(--t) + 16px); padding: 8px 10px;
-  background: rgba(14, 16, 20, 0.42); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 18px;
-  backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  display: flex; align-items: flex-end; gap: 2px; height: calc(var(--t) + 12px); padding: 6px 10px;
+  /* vidre fosc a tots els estils (també als clars): un fil de llum a dalt, ombra llarga a sota */
+  background: linear-gradient(180deg, rgba(42, 42, 46, 0.78), rgba(16, 16, 19, 0.86)); border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 20px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(22px) saturate(1.6); -webkit-backdrop-filter: blur(22px) saturate(1.6);
   opacity: 0; transition: opacity .8s ease .4s;
 }
 .ready .dock { opacity: 1; }
@@ -232,23 +234,21 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
 .dock .plate {
   --s: 1;
   position: relative; flex: none; width: calc(var(--t) * var(--s)); height: calc(var(--t) * var(--s));
-  appearance: none; border: 0; padding: 0; cursor: pointer; border-radius: calc(11px * var(--s));
-  background: var(--sw); box-shadow: inset 0 0 0 1px rgba(255,255,255,.22), 0 2px 8px rgba(0,0,0,.28);
+  appearance: none; border: 0; padding: 0; background: none; cursor: pointer;
   display: grid; place-items: center; -webkit-tap-highlight-color: transparent;
 }
-.dock.settle .plate { transition: width .2s ease, height .2s ease, border-radius .2s ease; }
-.dock .plate i {
-  font: 400 calc(15px * var(--s))/1 'Fraunces', Georgia, serif; font-style: normal; font-variation-settings: 'opsz' 144;
-  letter-spacing: .04em; color: rgba(28, 24, 20, .82); text-shadow: 0 1px 0 rgba(255,255,255,.25);
-}
+.dock.settle .plate { transition: width .2s ease, height .2s ease; }
+/* només la icona, totalment blanca (la triada es marca amb el punt de sota) */
+.dock .plate { color: #fff; }
+.dock .plate svg { width: calc(22px * var(--s)); height: calc(22px * var(--s)); fill: currentColor; display: block; }
 /* la làmina oberta: un punt a sota, com l'app oberta al Dock */
 .dock .plate::after {
-  content: ''; position: absolute; left: 50%; bottom: -7px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%;
-  background: rgba(255,255,255,.9); opacity: 0; transition: opacity .2s;
+  content: ''; position: absolute; left: 50%; bottom: -3px; width: 3px; height: 3px; margin-left: -1.5px; border-radius: 50%;
+  background: #fff; opacity: 0; transition: opacity .2s;
 }
 .dock .plate.on::after { opacity: 1; }
 .dock .plate:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 @media (max-width: 640px) {
-  .dock { --t: 40px; gap: 7px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: linear-gradient(180deg, rgba(38, 38, 42, 0.92), rgba(16, 16, 19, 0.94)); }
+  .dock { --t: 44px; gap: 2px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: linear-gradient(180deg, rgba(38, 38, 42, 0.92), rgba(16, 16, 19, 0.94)); }
   body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 102px); }
 }
