@@ -1683,23 +1683,24 @@ const styleButtons = STYLES.map((st, j) => {
 });
 // ---------- Dock de làmines: els cinc estils públics, cadascun amb una icona (sense nom) ----------
 // Cada làmina és una rajola negra amb la seva icona blanca (el «Classic dock» en fosc).
-const PLATES = ['alba-rosada', 'campanya', 'daurada-mati', 'daurada', 'posta-de-foc'];
+// (Alba rosada, amagada del dock; Hora daurada passa al primer lloc)
+const PLATES = ['daurada', 'campanya', 'daurada-mati', 'posta-de-foc'];
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
 // una icona geomètrica per estil (blanca, 24 × 24): sol que surt amb halo; camps; sol de llevant a la cantonada;
 // sol de ponent (el mateix, a l'altra banda); sol que es pon i el seu reflex
-const ICONS = [
-  '<path d="M4 17a8 8 0 0 1 16 0z"/><path d="M1 17a11 11 0 0 1 22 0h-1.6a9.4 9.4 0 0 0-18.8 0z"/><rect x="1" y="19.4" width="22" height="1.6"/>',
-  '<circle cx="7" cy="7" r="4.6"/><circle cx="17" cy="7" r="4.6"/><circle cx="7" cy="17" r="4.6"/><circle cx="17" cy="17" r="4.6"/>',
-  '<path d="M2 22V5a17 17 0 0 1 17 17z"/><circle cx="19.5" cy="4.5" r="2.5"/>',
-  '<path d="M22 22H5A17 17 0 0 1 22 5z"/><circle cx="4.5" cy="4.5" r="2.5"/>',
-  '<path d="M3 11a9 9 0 0 1 18 0z"/><path d="M3 13.2a9 9 0 0 0 18 0z"/>',
-];
+const ICONS = {
+  'alba-rosada': '<path d="M4 17a8 8 0 0 1 16 0z"/><path d="M1 17a11 11 0 0 1 22 0h-1.6a9.4 9.4 0 0 0-18.8 0z"/><rect x="1" y="19.4" width="22" height="1.6"/>',
+  campanya: '<circle cx="7" cy="7" r="4.6"/><circle cx="17" cy="7" r="4.6"/><circle cx="7" cy="17" r="4.6"/><circle cx="17" cy="17" r="4.6"/>',
+  'daurada-mati': '<path d="M2 22V5a17 17 0 0 1 17 17z"/><circle cx="19.5" cy="4.5" r="2.5"/>',
+  daurada: '<path d="M22 22H5A17 17 0 0 1 22 5z"/><circle cx="4.5" cy="4.5" r="2.5"/>',
+  'posta-de-foc': '<path d="M3 11a9 9 0 0 1 18 0z"/><path d="M3 13.2a9 9 0 0 0 18 0z"/>',
+};
 const dock = document.getElementById('dock');
 const plates = PLATES.map((id) => STYLES.findIndex((st) => st.id === id)).filter((j) => j >= 0).map((j, k) => {
   const st = STYLES[j], el = document.createElement('button');
   el.className = 'plate';
   el.setAttribute('aria-label', `Làmina ${ROMAN[k]}: ${st.name}`);
-  el.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[k] || ''}</svg>`;
+  el.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[st.id] || ''}</svg>`;
   el.addEventListener('click', () => applyStyle(j));
   dock.appendChild(el);
   return { el, j };
@@ -1831,10 +1832,10 @@ addEventListener('keydown', (e) => {
 });
 {
   let id = location.hash.slice(1);
-  // per defecte, Alba rosada (el selector és amagat: la tecla espai el mostra o l'amaga)
-  if (!id) id = 'alba-rosada';
+  // per defecte, Hora daurada (la primera del dock; el selector complet és amagat: la tecla espai el mostra o l'amaga)
+  if (!id) id = 'daurada';
   const j = STYLES.findIndex((st) => st.id === id);
-  applyStyle(j >= 0 ? j : Math.max(0, STYLES.findIndex((st) => st.id === 'alba-rosada')));
+  applyStyle(j >= 0 ? j : Math.max(0, STYLES.findIndex((st) => st.id === 'daurada')));
 }
 addEventListener('hashchange', () => {
   const j = STYLES.findIndex((st) => st.id === location.hash.slice(1));
