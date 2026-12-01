@@ -26,6 +26,19 @@
   status = 301
   force = true
 
+# www. davant del subdomini porta a l'adreça principal
+[[redirects]]
+  from = "https://www.santcugat.uriocallaghan.com/*"
+  to = "https://santcugat.uriocallaghan.com/:splat"
+  status = 301
+  force = true
+
+[[redirects]]
+  from = "http://www.santcugat.uriocallaghan.com/*"
+  to = "https://santcugat.uriocallaghan.com/:splat"
+  status = 301
+  force = true
+
 # el service worker s'ha de revisar a cada visita perquè les publicacions noves arribin
 [[headers]]
   for = "/sw.js"
