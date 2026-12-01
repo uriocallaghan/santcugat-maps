@@ -26,10 +26,13 @@ const MAX_N = 4596500;
 const FGC_URL =
   'https://dadesobertes.fgc.cat/api/explore/v2.1/catalog/datasets/posicionament-dels-trens/records?' +
   new URLSearchParams({
-    select: 'id,lin,geo_point_2d,dir,origen,desti,estacionat_a,en_hora,tipus_unitat',
+    select: 'id,lin,geo_point_2d,dir,origen,desti,estacionat_a,en_hora,tipus_unitat,record_timestamp',
     where: "lin IN ('S1','S2') AND in_bbox(geo_point_2d, 41.422, 2.036, 41.496, 2.098)",
     limit: '40',
   }).toString();
+
+// FGC publica les posicions cada ~2 minuts: record_timestamp diu de quan són (dts a la resposta), perquè el navegador
+// pugui extrapolar on és cada tren ara i no prengui una posició antiga per actual.
 
 // Horari de servei S1/S2 al pas per Sant Cugat (hora local Europe/Madrid):
 //  - dl–dv matinada (nits de dg a dj): aturat de 01:00 a 04:55
@@ -111,18 +114,25 @@ export default async (req) => {
   }
 
   try {
-    const r = await fetch(FGC_URL, {
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!r.ok) throw new Error(`FGC HTTP ${r.status}`);
-    const data = await r.json();
+    // (un reintent: l'API d'FGC de vegades talla la connexió)
+    let data = null, lastErr = null;
+    for (let k = 0; k < 2 && !data; k++) {
+      try {
+        const r = await fetch(FGC_URL, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000) });
+        if (!r.ok) throw new Error(`FGC HTTP ${r.status}`);
+        data = await r.json();
+      } catch (e) { lastErr = e; }
+    }
+    if (!data) throw lastErr || new Error('FGC');
     const trains = [];
+    let dts = 0;
     for (const rec of data.results || []) {
       const p = rec.geo_point_2d;
       if (!p || typeof p.lat !== 'number' || typeof p.lon !== 'number') continue;
       const [x, z] = wgs84ToLocal(p.lat, p.lon);
       if (!Number.isFinite(x) || !Number.isFinite(z)) continue;
+      const rts = Date.parse(rec.record_timestamp || '');
+      if (Number.isFinite(rts) && rts > dts) dts = rts;
       const lin = String(rec.lin || '').trim();
       if (lin !== 'S1' && lin !== 'S2') continue;
       trains.push({
@@ -138,7 +148,7 @@ export default async (req) => {
         u: String(rec.tipus_unitat || '').trim() || null,
       });
     }
-    return new Response(JSON.stringify({ ts, closed: false, trains }), {
+    return new Response(JSON.stringify({ ts, dts: dts && dts <= ts + 60000 ? dts : null, closed: false, trains }), {
       status: 200,
       headers: {
         'content-type': 'application/json',

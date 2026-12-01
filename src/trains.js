@@ -146,7 +146,6 @@ export function createTrains() {
       dir: opts?.dir || null,
       liveTarget: opts?.liveTarget || null,
       lastSeen: opts?.lastSeen || 0,
-      liveHeld: false,
       holds: [], app: -1, appD: 0, ti, sg, s,
       v: opts?.v ?? Math.min(vAt(t, s), 12 + Math.random() * 8),
       nc, Lc, len: nc * Lc + (nc - 1) * GAP,
@@ -297,43 +296,87 @@ export function createTrains() {
     return best;
   }
 
-  // distància amb signe (+ endavant, − enrere) des del cap del tren fins a un objectiu (ti, s) seguint les vies
-  function signedTrackDist(tr, targetTi, targetS, maxFwd = 950) {
-    // mateixa via
-    if (tr.ti === targetTi) return (targetS - tr.s) * tr.sg;
-    // endavant per la ruta del tren
-    let curTi = tr.ti, curSg = tr.sg;
-    let dist = curSg > 0 ? T[curTi].len - tr.s : tr.s;
+  // via següent seguint la línia (S1 cap a Mira-sol / Hospital General, S2 cap a Volpelleres / Sant Joan); -1 si s'acaba
+  const nextFor = (ti, sg, lin) => {
+    const raw = T[ti].next[sg > 0 ? 1 : 0];
+    if (!raw.length) return -1;
+    const list = filterAlive(raw);
+    if (list.length === 1) return list[0];
+    if (lin === 'S1') return list.find((c) => leadsToS1(c)) ?? list[0];
+    if (lin === 'S2') return list.find((c) => !leadsToS1(c)) ?? list[0];
+    return list[0];
+  };
+
+  // distància endavant per les vies des de (ti, sg, s) fins a (targetTi, targetS), o NaN si no s'hi arriba
+  function fwdDist(ti, sg, s, lin, targetTi, targetS, maxFwd) {
+    if (ti === targetTi) { const d = (targetS - s) * sg; return d >= 0 ? d : NaN; }
+    let curTi = ti, curSg = sg;
+    let dist = curSg > 0 ? T[curTi].len - s : s;
     let hops = 0;
-    while (dist < maxFwd && hops++ < 5) {
-      const raw = T[curTi].next[curSg > 0 ? 1 : 0];
-      if (!raw.length) break;
-      const list = filterAlive(raw);
-      let code = list[0];
-      if (list.length > 1) {
-        if (tr.lin === 'S1') code = list.find((c) => leadsToS1(c)) ?? list[0];
-        else if (tr.lin === 'S2') code = list.find((c) => !leadsToS1(c)) ?? list[0];
-      }
-      const j = code >> 1, e = code & 1, nt = T[j];
-      const nsg = e ? -1 : 1;
-      if (j === targetTi) {
-        const into = nsg > 0 ? targetS : nt.len - targetS;
-        return dist + into;
-      }
+    while (dist < maxFwd && hops++ < 80) {
+      const code = nextFor(curTi, curSg, lin);
+      if (code < 0) break;
+      const j = code >> 1, nt = T[j], nsg = (code & 1) ? -1 : 1;
+      if (j === targetTi) return dist + (nsg > 0 ? targetS : nt.len - targetS);
       dist += nt.len;
       curTi = j; curSg = nsg;
     }
-    // enrere per l'historial recent (si la predicció s'ha avançat lleugerament al tren real)
-    let back = tr.sg > 0 ? tr.s : T[tr.ti].len - tr.s;
-    for (let k = tr.hist.length - 2; k >= 0 && back < 350; k--) {
-      const [hti, hsg, hent, hexit] = tr.hist[k];
-      if (hti === targetTi) {
-        const fromExit = (hexit - targetS) * hsg;
-        return -(back + fromExit);
-      }
-      back += Math.abs(hexit - hent);
-    }
     return NaN;
+  }
+
+  // avança d metres per les vies des de (ti, sg, s) seguint la línia (s'atura al final si la via s'acaba)
+  function walk(ti, sg, s, lin, d) {
+    let curTi = ti, curSg = sg, cs = s + sg * d;
+    for (let hop = 0; hop < 80; hop++) {
+      const ct = T[curTi];
+      const over = curSg > 0 ? cs - ct.len : -cs;
+      if (over <= 0) break;
+      const code = nextFor(curTi, curSg, lin);
+      if (code < 0) { cs = curSg > 0 ? ct.len - 1 : 1; break; }
+      curTi = code >> 1; curSg = (code & 1) ? -1 : 1;
+      cs = curSg > 0 ? over : T[curTi].len - over;
+    }
+    return { ti: curTi, sg: curSg, s: Math.max(0.5, Math.min(T[curTi].len - 0.5, cs)) };
+  }
+
+  // distància amb signe (+ endavant, − enrere) des del cap del tren fins a un objectiu (ti, s) seguint les vies
+  // (amb les dades d'FGC cada ~2 minuts, l'objectiu pot ser uns quants quilòmetres endavant o enrere)
+  function signedTrackDist(tr, targetTi, targetS, targetSg = tr.sg, maxFwd = 6000) {
+    if (tr.ti === targetTi) return (targetS - tr.s) * tr.sg;
+    const f = fwdDist(tr.ti, tr.sg, tr.s, tr.lin, targetTi, targetS, maxFwd);
+    if (!Number.isNaN(f)) return f;
+    // enrere: el tren ja ha passat l'objectiu (mirem endavant des de l'objectiu fins al tren)
+    if (!T[targetTi]) return NaN;
+    const b = fwdDist(targetTi, targetSg, targetS, tr.lin, tr.ti, tr.s, maxFwd);
+    return Number.isNaN(b) ? NaN : -b;
+  }
+
+  // Les dades d'FGC es renoven cada ~2 minuts (no a cada consulta): cada posició es fa servir amb la seva hora real
+  // (dts, de record_timestamp) i, a partir d'aquí, s'extrapola on és ara el tren a la velocitat comercial (amb les parades).
+  const V_COM = 10; // m/s, velocitat comercial habitual per Sant Cugat amb les parades (mesurada amb les dades d'FGC)
+  const MAX_EXTRAP = 180; // s: més enllà no extrapolem (dades massa antigues)
+  let lastSig = '';
+  let lastDataTs = 0;
+  let liveEver = false;
+
+  // on hauria de ser ara el cap del tren segons l'última dada d'FGC: [ti, sg, s] i si encara és aturat a l'andana
+  function liveExpected(lt, lin, now) {
+    const age = (now - lt.ts) / 1000; // (lt.ts ja inclou l'estada a l'andana si l'API deia «estacionat»)
+    if (age <= 0) return { ti: lt.ti, sg: lt.sg, s: lt.s, held: !!lt.st, wait: -age };
+    const w = walk(lt.ti, lt.sg, lt.s, lin, Math.min(age, MAX_EXTRAP) * lt.speed);
+    w.held = false; w.wait = 0;
+    return w;
+  }
+
+  // col·loca un tren directament en una posició (sense historial: el reconstrueix enrere)
+  function placeAt(tr, pos) {
+    tr.ti = pos.ti; tr.sg = pos.sg; tr.s = pos.s;
+    tr.hist = [[pos.ti, pos.sg, pos.sg > 0 ? 0 : T[pos.ti].len, NaN]];
+    backfillHist(tr);
+    tr.nxt = pickNext(tr);
+    tr.done = -1e9;
+    tr.stopAt = null;
+    tr.dwell = 0;
   }
 
   // aplica un snapshot rebut de /api/trens (snapshotTs ja descompta la capçalera HTTP Age de la CDN)
@@ -346,85 +389,77 @@ export function createTrains() {
       trains.length = 0;
       liveMode = true;
     }
-    const list = Array.isArray(payload.trains) ? payload.trains : [];
+    liveEver = true;
+    const list = (Array.isArray(payload.trains) ? payload.trains : []).filter((r) => r && r.id);
+    // la mateixa captura d'FGC que l'última vegada: no hi ha informació nova (només confirma que els trens hi són)
+    const sig = list.map((r) => r.id + ':' + r.x + ',' + r.z + ',' + (r.st || '')).sort().join('|');
+    const dts = Number(payload.dts) || 0;
+    if (sig === lastSig && (!dts || dts === lastDataTs)) {
+      for (const tr of trains) if (tr.liveId && list.some((r) => r.id === tr.liveId)) tr.lastSeen = now;
+      return;
+    }
+    lastSig = sig;
+    // hora real de la dada: la d'FGC si la tenim (mai en el futur), si no, la de la consulta
+    const dataTs = dts ? Math.min(dts, snapshotTs) : snapshotTs;
+    lastDataTs = dts || 0;
     const seen = new Set();
 
     for (const rec of list) {
-      if (!rec || !rec.id) continue;
       const snap = snapLive(rec);
       if (!snap) continue;
       seen.add(rec.id);
-
+      const lin = rec.lin || null;
       const existing = trains.find((t) => t.liveId === rec.id);
-      let speed = existing?.liveTarget?.speed ?? 16;
-      if (existing?.liveTarget && !rec.st && !existing.liveTarget.st) {
-        const dtS = (snapshotTs - existing.liveTarget.ts) / 1000;
-        if (dtS >= 4 && dtS <= 45) {
-          const moved = signedTrackDist({ ti: existing.liveTarget.ti, sg: existing.liveTarget.sg, s: existing.liveTarget.s, lin: existing.lin, hist: existing.hist }, snap.ti, snap.s);
-          if (!Number.isNaN(moved) && moved >= 0) {
-            speed = Math.max(4, Math.min(V_MAX, speed * 0.4 + (moved / dtS) * 0.6));
-          }
+
+      // velocitat comercial mesurada entre dues dades d'FGC (inclou les parades pel camí)
+      let speed = existing?.liveTarget?.speed ?? V_COM;
+      const pt = existing?.liveTarget;
+      if (pt && pt.dts < dataTs) {
+        const dtS = (dataTs - pt.dts) / 1000;
+        if (dtS >= 20 && dtS <= 420) {
+          const moved = fwdDist(pt.ti, pt.sg, pt.s, lin, snap.ti, snap.s, 8000);
+          if (!Number.isNaN(moved)) speed = Math.max(4, Math.min(20, speed * 0.4 + (moved / dtS) * 0.6));
         }
       }
-      const liveTarget = { ti: snap.ti, sg: snap.sg, s: snap.s, stopCenter: snap.stopCenter, st: rec.st || null, ts: snapshotTs, speed };
+      // estacionat: hi seguirà fins acabar l'estada habitual de l'estació (comptada des de l'hora de la dada)
+      const dwell = rec.st ? (STATIONS[rec.st]?.[2] ?? 25) : 0;
+      const liveTarget = { ti: snap.ti, sg: snap.sg, s: snap.s, stopCenter: snap.stopCenter, st: rec.st || null, dts: dataTs, ts: dataTs + dwell * 1000, speed };
+      const exp = liveExpected(liveTarget, lin, now);
 
       if (existing) {
         existing.lastSeen = now;
-        existing.lin = rec.lin || existing.lin;
+        existing.lin = lin || existing.lin;
         existing.col = existing.lin === 'S1' ? FGC_S1 : FGC_GREEN;
-        const prevSt = existing.liveTarget?.st || null;
         existing.liveTarget = liveTarget;
-        // si l'API diu que ja ha arrencat d'una estació, alliberem la retenció
-        if (prevSt && !rec.st && existing.liveHeld) {
-          existing.liveHeld = false;
+        existing.fadeOut = false;
+        const d = signedTrackDist(existing, exp.ti, exp.s, exp.sg);
+        if (Number.isNaN(d) || Math.abs(d) > 700) {
+          // massa lluny per atrapar-lo amb suavitat (p. ex. la pestanya havia estat en segon pla): el reposicionem
+          placeAt(existing, exp);
+          existing.v = exp.held ? 0 : Math.min(vAt(T[exp.ti], exp.s), 14);
+          if (exp.held) { existing.dwell = exp.wait; existing.stopAt = snap.stopCenter; }
+          existing.alpha = 0;
+          poseTrain(existing);
+          existing.prev.set(existing.cars);
+        } else if (existing.dwell > 0 && d > 40 && !exp.held) {
+          // aturat per predicció local però el real ja és més endavant: arrenca
           existing.dwell = 0;
           if (existing.stopAt !== null && existing.stopAt !== undefined) existing.done = existing.stopAt;
           existing.stopAt = null;
         }
-        // si estava aturat per predicció local però l'API diu que ja circula més endavant, arrenca
-        if (!rec.st && existing.dwell > 0) {
-          const d = signedTrackDist(existing, snap.ti, snap.s);
-          if (d > 25) {
-            existing.dwell = 0;
-            existing.liveHeld = false;
-            if (existing.stopAt !== null && existing.stopAt !== undefined) existing.done = existing.stopAt;
-            existing.stopAt = null;
-          }
-        }
-        // si el salt és enorme (p. ex. la pestanya havia estat en segon pla), reposicionem suaument
-        const d = signedTrackDist(existing, snap.ti, snap.s);
-        if (Number.isNaN(d) || Math.abs(d) > 650) {
-          existing.ti = snap.ti;
-          existing.sg = snap.sg;
-          existing.s = snap.s;
-          existing.v = rec.st ? 0 : Math.min(vAt(T[snap.ti], snap.s), 14);
-          existing.hist = [[snap.ti, snap.sg, snap.sg > 0 ? 0 : T[snap.ti].len, NaN]];
-          backfillHist(existing);
-          existing.nxt = pickNext(existing);
-          existing.dwell = rec.st ? 999 : 0;
-          existing.liveHeld = !!rec.st;
-          existing.done = -1e9;
-          existing.alpha = 0;
-          poseTrain(existing);
-          existing.prev.set(existing.cars);
-        }
       } else {
-        const tr = make(snap.ti, snap.sg, snap.s, snap.sg > 0 ? 0 : T[snap.ti].len, {
+        const tr = make(exp.ti, exp.sg, exp.s, exp.sg > 0 ? 0 : T[exp.ti].len, {
           liveId: rec.id,
-          lin: rec.lin,
+          lin,
           dir: rec.dir,
           liveTarget,
           lastSeen: now,
-          v: rec.st ? 0 : Math.min(vAt(T[snap.ti], snap.s), 14),
+          v: exp.held ? 0 : Math.min(vAt(T[exp.ti], exp.s), 14),
           alpha: 0,
         });
         backfillHist(tr);
         tr.nxt = pickNext(tr);
-        if (rec.st) {
-          tr.dwell = 999;
-          tr.liveHeld = true;
-          tr.stopAt = snap.stopCenter;
-        }
+        if (exp.held) { tr.dwell = exp.wait; tr.stopAt = snap.stopCenter; }
         poseTrain(tr);
         tr.prev.set(tr.cars);
         trains.push(tr);
@@ -435,7 +470,6 @@ export function createTrains() {
     // (p. ex. canvi d'ID d'FGC o fi de servei) o un altre tren ocupa el seu lloc, s'esvaeixen de seguida
     for (const tr of trains) {
       if (tr.liveId && !seen.has(tr.liveId)) {
-        if (tr.liveHeld) { tr.liveHeld = false; tr.dwell = 0; }
         tr.liveTarget = null;
         at(T[tr.ti], Math.max(0, Math.min(T[tr.ti].len, tr.s)));
         const nearEdge = P[1] > 9400 || P[1] < 3200 || P[0] < 4200;
@@ -460,7 +494,8 @@ export function createTrains() {
     if (!isFgcServiceOpen()) {
       liveClosed = true;
       liveFails = 0;
-      if (liveMode) for (const tr of trains) { tr.liveTarget = null; tr.liveHeld = false; tr.fadeOut = true; }
+      if (liveMode) for (const tr of trains) { tr.liveTarget = null; tr.fadeOut = true; }
+      lastSig = '';
       schedulePoll(60000);
       return;
     }
@@ -477,12 +512,15 @@ export function createTrains() {
       schedulePoll(data.closed ? 60000 : POLL_MS);
     } catch (err) {
       liveFails++;
-      // després de 2 errors seguits, cau silenciosament a la simulació fins que torni la xarxa
-      if (liveFails >= 2 && liveMode) {
+      // si mai no hem rebut dades en directe, després de 2 errors seguits cau a la simulació; si ja en teníem, els trens
+      // reals continuen extrapolant-se i només hi caiem després d'uns quants errors (un error puntual no els esborra)
+      if (liveFails >= (liveEver ? 5 : 2) && liveMode) {
         console.warn('trens FGC en directe no disponibles, mode simulat:', err?.message || err);
         liveMode = false;
         trains.length = 0;
         filled = false;
+        lastSig = '';
+        liveEver = false;
       }
       const backoff = Math.min(120000, POLL_MS * Math.pow(1.5, Math.min(liveFails, 5)));
       schedulePoll(backoff);
@@ -708,10 +746,8 @@ export function createTrains() {
       const t = T[tr.ti];
       if (tr.nxt === -2) tr.nxt = pickNext(tr);
       if (tr.dwell > 0) {
-        if (!tr.liveHeld) {
-          tr.dwell -= dt;
-          if (tr.dwell <= 0) { tr.done = tr.stopAt; tr.stopAt = null; }
-        }
+        tr.dwell -= dt;
+        if (tr.dwell <= 0) { tr.done = tr.stopAt; tr.stopAt = null; }
         tr.v = 0;
         continue;
       }
@@ -719,18 +755,18 @@ export function createTrains() {
       tr.stopDwell = 25;
       let vt = target(tr);
 
-      // convergència suau cap a la posició real d'FGC (sense salts ni saltar-se andanes ni corbes)
-      if (tr.liveTarget) {
+      // convergència suau cap a on hauria de ser ara segons l'última dada d'FGC (sense salts ni saltar-se andanes)
+      // (si la dada té més de 3 minuts, p. ex. FGC ha deixat d'actualitzar, el tren segueix pel seu compte)
+      if (tr.liveTarget && now - tr.liveTarget.ts < MAX_EXTRAP * 1000) {
         const lt = tr.liveTarget;
-        const err = signedTrackDist(tr, lt.ti, lt.s);
-        if (!Number.isNaN(err)) {
-          if (lt.st) {
-            // l'API indica que està estacionat a l'andana: frena suaument fins aturar-se i s'hi queda retingut
+        if (lt.st && now < lt.ts) {
+          // l'API el donava estacionat i encara no ha acabat l'estada: frena fins a l'andana i s'hi espera
+          const err = signedTrackDist(tr, lt.ti, lt.s, lt.sg);
+          if (!Number.isNaN(err) && err > -20) {
             if (err <= 4) {
               if (tr.v < 0.25) {
                 tr.v = 0;
-                tr.dwell = 999;
-                tr.liveHeld = true;
+                tr.dwell = (lt.ts - now) / 1000;
                 tr.stopAt = lt.stopCenter ?? tr.stopAt;
                 continue;
               }
@@ -738,14 +774,17 @@ export function createTrains() {
             } else {
               vt = Math.min(vt, Math.sqrt(2 * B_DEC * 0.85 * err));
             }
-          } else {
-            // en circulació: ajusta suaument la velocitat amb la velocitat real mesurada entre captures
-            const age = Math.max(0, (now - lt.ts) / 1000);
-            const expectedErr = err + Math.min(age, 25) * (lt.speed ?? 16);
+          }
+        } else {
+          // en circulació: error respecte de la posició extrapolada (positiu: el real és més endavant)
+          const age = Math.max(0, (now - lt.ts) / 1000);
+          const err = signedTrackDist(tr, lt.ti, lt.s, lt.sg);
+          if (!Number.isNaN(err)) {
+            const expectedErr = err + age * lt.speed;
             if (expectedErr > 35 && tr.stopAt === null) {
-              vt = Math.min(V_MAX * 1.2, vt * (1 + Math.min(0.22, (expectedErr - 35) / 300)));
+              vt = Math.min(V_MAX * 1.25, vt * (1 + Math.min(0.3, (expectedErr - 35) / 300)));
             } else if (expectedErr < -35) {
-              vt = Math.min(vt, Math.max(3, vt * Math.max(0.45, 1 + (expectedErr + 35) / 180)));
+              vt = Math.min(vt, Math.max(2, vt * Math.max(0.35, 1 + (expectedErr + 35) / 180)));
             }
           }
         }
@@ -759,6 +798,16 @@ export function createTrains() {
       // aturat a l'andana: comença la parada (amb estada específica de l'estació: ~38 s a SC, ~25 s a la resta)
       if (tr.stopAt !== null && tr.v < 0.05 && vt < 0.3) {
         tr.dwell = tr.liveId ? (tr.stopDwell || 25) : 20 + Math.random() * 12;
+        // tren real que va endarrerit (o avançat) respecte de la seva posició extrapolada: escurça (o allarga) la parada
+        const lt = tr.liveTarget;
+        if (lt && now >= lt.ts && now - lt.ts < MAX_EXTRAP * 1000) {
+          const err = signedTrackDist(tr, lt.ti, lt.s, lt.sg);
+          if (!Number.isNaN(err)) {
+            const e = err + ((now - lt.ts) / 1000) * lt.speed;
+            if (e > 120) tr.dwell = Math.max(8, tr.dwell - (e - 120) / 15);
+            else if (e < -120) tr.dwell = Math.min(60, tr.dwell + (-e - 120) / 15);
+          }
+        }
         tr.v = 0;
         continue;
       }
@@ -879,6 +928,7 @@ export function createTrains() {
       if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
       lastUpdateTs = 0;
       lastFetchTs = 0;
+      lastSig = '';
     },
     update(dt, view, halfW, halfH) {
       if (!T) return;
