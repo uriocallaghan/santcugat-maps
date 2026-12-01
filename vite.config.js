@@ -54,6 +54,39 @@ export default defineConfig({
     // les precàrregues de l'index.html porten la mateixa versió que les peticions del visor: sense, el navegador baixava
     // flat.bin.gz (13 MB) i les textures fx dues vegades (una per la precàrrega, sense versió, i una pel visor)
     { name: 'data-version', transformIndexHtml: (html) => html.replaceAll('__DATA_V__', V) },
+    // en desenvolupament local (`npm run dev`), serveix /api/trens directament des de netlify/functions/trens.mjs
+    // amb memòria cau de 20 s en memòria (equivalent a la CDN de Netlify en producció)
+    {
+      name: 'dev-api-trens',
+      apply: 'serve',
+      configureServer(server) {
+        let cached = null;
+        let cachedAt = 0;
+        server.middlewares.use('/api/trens', async (req, res) => {
+          const now = Date.now();
+          if (cached && now - cachedAt < 20000) {
+            res.statusCode = cached.status;
+            res.setHeader('content-type', 'application/json');
+            res.setHeader('age', String(Math.floor((now - cachedAt) / 1000)));
+            res.end(cached.body);
+            return;
+          }
+          try {
+            const { default: handler } = await import('./netlify/functions/trens.mjs');
+            const r = await handler(new Request(`http://localhost/api/trens`, { method: req.method || 'GET' }));
+            const body = await r.text();
+            if (r.ok) { cached = { status: r.status, body }; cachedAt = now; }
+            res.statusCode = r.status;
+            res.setHeader('content-type', 'application/json');
+            res.end(body);
+          } catch (e) {
+            res.statusCode = 502;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ error: String(e?.message || e), trains: [] }));
+          }
+        });
+      },
+    },
     {
       name: 'pwa-sw',
       apply: 'build',

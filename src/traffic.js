@@ -28,6 +28,7 @@ const A_MAX = 1.6, B_COMF = 2.4, S0 = 2.2, T_HW = 1.2;
 const CLAIM = XO.claim ?? 6;
 
 import { parseLanes } from './lanes-parse.js';
+import { createOcclusion, K as OCC_K, STRIDE as OCC_STRIDE } from './occlusion.js';
 
 // colors reals del parc mòbil: molts blancs, grisos i negres
 const PAINT = [
@@ -53,7 +54,25 @@ const vert = /* glsl */ `
 attribute vec4 iPos;   // x, z, dirX, dirZ
 attribute vec4 iBody;  // llargada, amplada, tipus, alfa
 attribute vec3 iCol;
-attribute vec4 iClip;  // pla de la boca d'un túnel (punt, normal cap a dins): el tren s'hi retalla
+attribute vec4 iClip;  // pla de la boca d'un túnel (|zw| ≈ 1) o 1r pont superior (|zw| = semiamplada + 10)
+attribute vec4 iClip2; // 2n pont superior simultani (p. ex. viaducte de dues calçades o túnel + pont)
+// qui el tapa (src/occlusion.js): fins a 6 trams de via (o de calçada elevada, per als trens) [a.x, a.z, b.x, b.z] i les
+// seves mitges amplades. Al vèrtex es passen a coordenades del tram (fora de l'eix / mitja amplada, al llarg / mitja
+// llargada): són afins, i interpolades donen al píxel la posició exacta dins el rectangle del tram
+attribute vec4 iOc0, iOc1, iOc2, iOc3, iOc4, iOc5;
+attribute vec4 iOcW0, iOcW1;
+varying vec4 vOcA, vOcB, vOcC;
+// (el mateix, per al punt del vehicle que fa l'ombra que cau aquí, w − ombra: sota la via no li toca el sol)
+varying vec4 vOcSA, vOcSB, vOcSC;
+vec2 ocLocal(vec4 c, float hw, vec2 w) {
+  if (hw <= 0.) return vec2(1e4);
+  vec2 ab = c.zw - c.xy;
+  float L = max(length(ab), 1e-3);
+  vec2 t = ab / L;
+  vec2 r = w - c.xy;
+  // (un pam més enllà dels extrems: els trams consecutius d'una corba no hi deixen cap escletxa)
+  return vec2(dot(r, vec2(-t.y, t.x)) / hw, (dot(r, t) - L * .5) / (L * .5 + .4));
+}
 uniform vec2 uShadowW; // desplaçament de l'ombra per metre d'alçada (sentit contrari al sol)
 uniform float uPx;
 varying vec2 vL;       // coordenades locals (m): x endavant, y a l'esquerra
@@ -62,8 +81,10 @@ varying vec3 vCol;
 varying vec2 vSh;      // on cau l'ombra del sostre, en coordenades locals
 varying vec2 vW;       // posició a terra (m)
 varying vec4 vClip;
+varying vec4 vClip2;
 void main() {
   vClip = iClip;
+  vClip2 = iClip2;
   vec2 d = iPos.zw, n = vec2(-d.y, d.x);
   float t = iBody.z;
   // alçada de qui fa l'ombra: autobús 3,1 m, furgoneta 2,1, cotxe 1,45, moto i bicicleta (amb el conductor) 1,5
@@ -77,6 +98,13 @@ void main() {
   vL = q;
   vec2 w = iPos.xy + d * q.x + n * q.y;
   vW = w;
+  vOcA = vec4(ocLocal(iOc0, iOcW0.x, w), ocLocal(iOc1, iOcW0.y, w));
+  vOcB = vec4(ocLocal(iOc2, iOcW0.z, w), ocLocal(iOc3, iOcW0.w, w));
+  vOcC = vec4(ocLocal(iOc4, iOcW1.x, w), ocLocal(iOc5, iOcW1.y, w));
+  vec2 ws = w - sh;
+  vOcSA = vec4(ocLocal(iOc0, iOcW0.x, ws), ocLocal(iOc1, iOcW0.y, ws));
+  vOcSB = vec4(ocLocal(iOc2, iOcW0.z, ws), ocLocal(iOc3, iOcW0.w, ws));
+  vOcSC = vec4(ocLocal(iOc4, iOcW1.x, ws), ocLocal(iOc5, iOcW1.y, ws));
   vBody = iBody; vCol = iCol;
   gl_Position = projectionMatrix * viewMatrix * vec4(w.x, 0., w.y, 1.);
   gl_Position.z = gl_Position.w * .99994; // per sobre de tot el pla, per sota de qualsevol volum
@@ -91,12 +119,24 @@ uniform sampler2D uTreeH;
 uniform vec4 uTHRect;
 uniform vec2 uTHUV;
 uniform float uTreeScale;
+// màscara del terme municipal (igual que post.js): cap vehicle ni ombra fora dels límits
+uniform sampler2D tMask;
+uniform float uSize, uMaskOn;
 varying vec2 vL;
 varying vec4 vBody;
 varying vec3 vCol;
 varying vec2 vSh;
 varying vec2 vW;
 varying vec4 vClip;
+varying vec4 vClip2;
+varying vec4 vOcA, vOcB, vOcC;
+varying vec4 vOcSA, vOcSB, vOcSC;
+bool inOc(vec2 o) { return abs(o.x) < 1. && abs(o.y) < 1.; }
+// el punt del vehicle a una fracció g de l'escombrat de l'ombra (vL − vSh·g) és sota una via? (afí: es pot barrejar)
+bool ocAt(float g) {
+  vec4 a = mix(vOcA, vOcSA, g), b = mix(vOcB, vOcSB, g), c = mix(vOcC, vOcSC, g);
+  return inOc(a.xy) || inOc(a.zw) || inOc(b.xy) || inOc(b.zw) || inOc(c.xy) || inOc(c.zw);
+}
 float box(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
 float ell(vec2 p, vec2 r) { return (length(p / r) - 1.) * min(r.x, r.y); }
 // silueta de cada tipus (distància amb signe, metres): la màquina i el conductor per separat (fan ombres diferents)
@@ -116,12 +156,26 @@ float rider(vec2 p, float L, float W, float t) {
   return ell(p - vec2(-L * .12, 0.), t < 3.5 ? vec2(.36, W * .5) : vec2(.22, W * .5));
 }
 float shape(vec2 p, float L, float W, float t) { return min(machine(p, L, W, t), rider(p, L, W, t)); }
+bool clippedBy(vec4 c, vec2 w) {
+  float cl = length(c.zw);
+  if (cl > 1.5) return abs(dot(w - c.xy, c.zw / cl)) < cl - 10.;
+  return cl > .5 && dot(w - c.xy, c.zw) > 0.;
+}
 void main() {
   // tapat per un volum (edifici, arbre, pont): la profunditat de l'escena és més a prop
   if (uDepthOn > .5 && texture2D(tDepth, gl_FragCoord.xy / uRes).r < gl_FragCoord.z - 1e-6) discard;
-  // dins el túnel: més enllà del pla de la boca no es veu res (el tren hi entra, o en surt, de mica en mica)
-  if (dot(vClip.zw, vClip.zw) > .5 && dot(vW - vClip.xy, vClip.zw) > 0.) discard;
+  // dins el túnel (pla de la boca) o sota fins a dos ponts superiors simultanis
+  if (clippedBy(vClip, vW) || clippedBy(vClip2, vW)) discard;
+  // sota una via del tren (o, un tren, sota una calçada): mai no es dibuixa al damunt (src/occlusion.js)
+  if (inOc(vOcA.xy) || inOc(vOcA.zw) || inOc(vOcB.xy) || inOc(vOcB.zw) || inOc(vOcC.xy) || inOc(vOcC.zw)) discard;
   float L = vBody.x * .5, W = vBody.y * .5, type = vBody.z, alpha = vBody.w;
+  // fora dels límits municipals: no es dibuixa res (ni carrosseria, ni ombra, ni llums)
+  if (uMaskOn > .5) {
+    vec2 mu = vec2(vW.x / uSize, 1. - vW.y / uSize);
+    float mk = (min(mu.x, mu.y) < 0. || max(mu.x, mu.y) > 1.) ? 0. : smoothstep(.42, .58, texture2D(tMask, mu).r);
+    alpha *= mk;
+    if (alpha <= .003) discard;
+  }
   // sota la copa d'un arbre no es veu (ni el vehicle ni la seva ombra): de dalt estant, la capçada el tapa
   if (uTHRect.z > 0.) {
     vec2 tu = (vW - uTHRect.xy) / uTHRect.zw;
@@ -147,9 +201,12 @@ void main() {
     float m0 = 0., m1 = boxy ? 1. : type < 3.5 ? .5 : .42, r0 = type < 3.5 ? .3 : .45;
     int N = boxy ? int(clamp(ceil(length(vSh) / .35) + 1., 3., 16.)) : 16;
     float iN = 1. / float(N - 1);
+    bool anyOc = abs(vOcA.x) < 1e3; // (algun tram de via a prop: si no, ni es mira)
     for (int k = 0; k < 16; k++) {
       if (k >= N) break;
       float f = float(k) * iN;
+      // la part del vehicle que és sota la via no fa ombra (el sol no hi arriba)
+      if (anyOc && ocAt(mix(m0, m1, f))) continue;
       vec2 ps = vL - vSh * mix(m0, m1, f);
       sd = min(sd, machine(ps, L * .97, W * .94, type));
       // tren: l'ombra passa per sobre del passadís entre cotxes (una sola ombra per tota la composició)
@@ -311,13 +368,21 @@ export function createTraffic({ renderer, fetchBin }) {
   const aBody = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
   const aCol = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 3), 3).setUsage(THREE.DynamicDrawUsage);
   const aClip = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute('iPos', aPos); geo.setAttribute('iBody', aBody); geo.setAttribute('iCol', aCol); geo.setAttribute('iClip', aClip);
+  const aClip2 = new THREE.InstancedBufferAttribute(new Float32Array(MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('iPos', aPos); geo.setAttribute('iBody', aBody); geo.setAttribute('iCol', aCol); geo.setAttribute('iClip', aClip); geo.setAttribute('iClip2', aClip2);
   geo.instanceCount = 0;
-  const ATTRS = [aPos, aBody, aCol, aClip];
+  const ATTRS = [aPos, aBody, aCol, aClip, aClip2];
+  // qui tapa cada vehicle (src/occlusion.js): K trams [a, b] i les seves mitges amplades, en un sol bloc per instància
+  const occBuf = new THREE.InstancedInterleavedBuffer(new Float32Array(MAX * OCC_STRIDE), OCC_STRIDE).setUsage(THREE.DynamicDrawUsage);
+  for (let k = 0; k < OCC_K; k++) geo.setAttribute('iOc' + k, new THREE.InterleavedBufferAttribute(occBuf, 4, k * 4));
+  geo.setAttribute('iOcW0', new THREE.InterleavedBufferAttribute(occBuf, 4, OCC_K * 4));
+  geo.setAttribute('iOcW1', new THREE.InterleavedBufferAttribute(occBuf, 4, OCC_K * 4 + 4));
+  const occ = createOcclusion();
   const uniforms = {
     tDepth: { value: null }, uRes: { value: new THREE.Vector2(1, 1) }, uShadowW: { value: new THREE.Vector2() }, uPx: { value: 1 },
     uNight: { value: 0 }, uDepthOn: { value: 0 }, uShade: { value: 1 }, uSat: { value: 1 }, uTint: { value: new THREE.Vector3(1, 1, 1) }, uAlpha: { value: 1 },
     uTreeH: { value: null }, uTHRect: { value: new THREE.Vector4() }, uTHUV: { value: new THREE.Vector2(1, 1) }, uTreeScale: { value: 1 },
+    tMask: { value: null }, uSize: { value: 12000 }, uMaskOn: { value: 0 },
   };
   const mat = new THREE.ShaderMaterial({ vertexShader: vert, fragmentShader: frag, uniforms, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
   const mesh = new THREE.Mesh(geo, mat);
@@ -335,12 +400,148 @@ export function createTraffic({ renderer, fetchBin }) {
       w.postMessage(buf); // (còpia: si el treballador falla, encara es pot llegir aquí)
     }).catch(() => parseLanes(buf));
   };
+  // ---------- ponts i passos elevats (ocultació de vehicles i trens que hi passen per sota) ----------
+  // Cada tauler: { x0, z0, ux, uz, nx, nz, len, hw, layer, kind } (kind: 0 tren, 1 passera, 2 carretera)
+  const OVG = 64;
+  let ovGrid = null;
+  function rebuildOverpasses() {
+    const decks = [];
+    const addDeck = (x0, z0, x1, z1, hw, layer, kind) => {
+      const dx = x1 - x0, dz = z1 - z0, len = Math.hypot(dx, dz);
+      if (len < 1) return;
+      const ux = dx / len, uz = dz / len;
+      decks.push({ x0, z0, ux, uz, nx: -uz, nz: ux, len, hw, layer, kind });
+    };
+    // 1) ponts del tren, passos inferiors sota via i passeres (rails.bin)
+    if (trains.decks) {
+      for (const [x0, z0, x1, z1, hw, layer, kind] of trains.decks) addDeck(x0, z0, x1, z1, hw, layer, kind);
+    }
+    // 2) ponts i viaductes de carretera (lanes.bin: carrils amb layer > 0 agrupats en cordes de ≥ 4 m per no perdre
+    // cap pont corb mostrejat cada < 1 m, i fusionats costat a costat en un sol tauler)
+    if (D) {
+      const raw = [];
+      for (let l = 0; l < D.N; l++) {
+        const ly = D.layer[l];
+        if (ly <= 0) continue;
+        const a = D.ptStart[l], m = D.ptCount[l];
+        const hw = (D.flags[l] & 128) ? 1.8 : 2.6;
+        let k0 = 0;
+        for (let k = 1; k < m; k++) {
+          const ax = D.px[a + k0], az = D.pz[a + k0], bx = D.px[a + k], bz = D.pz[a + k];
+          const d = Math.hypot(bx - ax, bz - az);
+          if (d >= 4 || k === m - 1) {
+            if (d >= 0.5) raw.push({ ax, az, bx, bz, hw, layer: ly });
+            k0 = k;
+          }
+        }
+      }
+      // ordenem de més llarg a més curt perquè un tram curt no es mengi un pont llarg paral·lel
+      raw.sort((a, b) => Math.hypot(b.bx - b.ax, b.bz - b.az) - Math.hypot(a.bx - a.ax, a.bz - a.az));
+      const used = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) {
+        if (used[i]) continue;
+        used[i] = 1;
+        const s0 = raw[i], dx = s0.bx - s0.ax, dz = s0.bz - s0.az, L = Math.hypot(dx, dz);
+        const ux = dx / L, uz = dz / L, nx = -uz, nz = ux;
+        let uMin = 0, uMax = L, vMin = -s0.hw, vMax = s0.hw;
+        // fusiona només carrils paral·lels costat a costat sobre el tram original [0, L] (mai en corba ni rampes separades)
+        for (let j = i + 1; j < raw.length; j++) {
+          if (used[j] || raw[j].layer !== s0.layer) continue;
+          const s1 = raw[j], dx1 = s1.bx - s1.ax, dz1 = s1.bz - s1.az, L1 = Math.hypot(dx1, dz1);
+          if (Math.abs((dx1 * ux + dz1 * uz) / L1) < 0.94) continue;
+          const ua = (s1.ax - s0.ax) * ux + (s1.az - s0.az) * uz;
+          const ub = (s1.bx - s0.ax) * ux + (s1.bz - s0.az) * uz;
+          const va = (s1.ax - s0.ax) * nx + (s1.az - s0.az) * nz;
+          const vb = (s1.bx - s0.ax) * nx + (s1.bz - s0.az) * nz;
+          const loU = Math.min(ua, ub), hiU = Math.max(ua, ub);
+          const ov = Math.min(hiU, L) - Math.max(loU, 0);
+          if (ov < Math.min(L, L1) * 0.35) continue;
+          const midV = (va + vb) / 2;
+          if (Math.abs(midV - (vMin + vMax) / 2) > 9.5 || Math.abs(va - vb) > 2.2) continue;
+          if (ov >= L1 * 0.85) used[j] = 1; // mai no descartis un tram paral·lel que sobresurt més enllà de s0
+          uMin = Math.min(uMin, Math.max(-2, loU)); uMax = Math.max(uMax, Math.min(L + 2, hiU));
+          vMin = Math.min(vMin, Math.min(va, vb) - s1.hw);
+          vMax = Math.max(vMax, Math.max(va, vb) + s1.hw);
+        }
+        const vMid = (vMin + vMax) / 2, hw = Math.min(16, (vMax - vMin) / 2);
+        addDeck(s0.ax + ux * uMin + nx * vMid, s0.az + uz * uMin + nz * vMid, s0.ax + ux * uMax + nx * vMid, s0.az + uz * uMax + nz * vMid, hw, s0.layer, 2);
+      }
+    }
+    const grid = new Map();
+    for (const d of decks) {
+      const x1 = d.x0 + d.ux * d.len, z1 = d.z0 + d.uz * d.len, pad = d.hw + 14;
+      const i0 = Math.floor((Math.min(d.x0, x1) - pad) / OVG), i1 = Math.floor((Math.max(d.x0, x1) + pad) / OVG);
+      const j0 = Math.floor((Math.min(d.z0, z1) - pad) / OVG), j1 = Math.floor((Math.max(d.z0, z1) + pad) / OVG);
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const k = j * 4096 + i;
+        let a = grid.get(k); if (!a) grid.set(k, (a = []));
+        a.push(d);
+      }
+    }
+    ovGrid = grid;
+  }
+  const onRailBridge = (wx, wz) => {
+    if (!ovGrid) return 0;
+    const list = ovGrid.get(Math.floor(wz / OVG) * 4096 + Math.floor(wx / OVG));
+    if (!list) return 0;
+    let best = 0;
+    for (const d of list) {
+      if (d.kind !== 0 || d.layer <= 0) continue;
+      const rx = wx - d.x0, rz = wz - d.z0, u = rx * d.ux + rz * d.uz;
+      if (u < -2 || u > d.len + 2) continue;
+      if (Math.abs(rx * d.nx + rz * d.nz) <= d.hw + 1.5 && d.layer > best) best = d.layer;
+    }
+    return best;
+  };
+  const clipUnderBridge = (wx, wz, ex, ez, vehLen, vehLayer, Cl, Cl2, off, nearBridgeEnd, slot1Used, isTrain = false) => {
+    if (!ovGrid) return;
+    const list = ovGrid.get(Math.floor(wz / OVG) * 4096 + Math.floor(wx / OVG));
+    if (!list) return;
+    let b1 = null, p1 = 1e9, b2 = null, p2 = 1e9;
+    const reach = vehLen * 0.55 + 6.0;
+    for (const d of list) {
+      if (d.layer <= vehLayer) continue;
+      // a l'estrep d'un pont de carretera (a < 10 m de pujar-hi/baixar-ne), no retallis el carril d'accés
+      if (nearBridgeEnd && d.kind === 2 && Math.abs(ex * d.ux + ez * d.uz) > 0.75) continue;
+      const rx = wx - d.x0, rz = wz - d.z0;
+      const u = rx * d.ux + rz * d.uz;
+      const padU = d.kind === 2 ? 0.6 : 1.0;
+      if (u < -padU || u > d.len + padU) continue;
+      const av = Math.abs(rx * d.nx + rz * d.nz);
+      const pen = av - d.hw;
+      if (pen >= reach) continue;
+      // per a cotxes sota ponts de carretera (kind === 2), un vehicle a nivell de terra que circula paral·lel (carrer
+      // lateral o accés a l'estrep) no hi passa per sota; als ponts ferroviaris (kind === 0), passeres (kind === 1) i
+      // trens sota ponts de carretera (isTrain) no hi ha mai accessos compartits, així que es retalla a qualsevol angle
+      if (!isTrain && d.kind === 2 && vehLayer >= 0) {
+        const par = Math.abs(ex * d.ux + ez * d.uz);
+        if (par > 0.93) continue;
+        if (par > 0.85 && (u < 5 || u > d.len - 5 || av > d.hw - 1.5)) continue;
+      }
+      if (pen < p1) {
+        if (b1 && (b1.kind !== d.kind || Math.hypot(b1.x0 - d.x0, b1.z0 - d.z0) > 4)) { b2 = b1; p2 = p1; }
+        b1 = d; p1 = pen;
+      } else if (pen < p2 && b1 && (b1.kind !== d.kind || Math.hypot(b1.x0 - d.x0, b1.z0 - d.z0) > 4)) {
+        b2 = d; p2 = pen;
+      }
+    }
+    if (b1) {
+      const dst = slot1Used ? Cl2 : Cl;
+      const sc = b1.hw + 10;
+      dst[off] = b1.x0; dst[off + 1] = b1.z0; dst[off + 2] = b1.nx * sc; dst[off + 3] = b1.nz * sc;
+      if (!slot1Used && b2) {
+        const sc2 = b2.hw + 10;
+        Cl2[off] = b2.x0; Cl2[off + 1] = b2.z0; Cl2[off + 2] = b2.nx * sc2; Cl2[off + 3] = b2.nz * sc2;
+      }
+    }
+  };
+
   const trains = createTrains();
   let tLoading = false;
   const ensure = () => {
     if (!trains.ready && !tLoading && !XO.noTrains) {
       tLoading = true;
-      fetchBin('rails.bin').then((b) => trains.load(b)).catch((e) => console.warn('trens:', e)).finally(() => { tLoading = false; });
+      fetchBin('rails.bin').then((b) => { trains.load(b); occ.load(trains.occ); rebuildOverpasses(); }).catch((e) => console.warn('trens:', e)).finally(() => { tLoading = false; });
     }
     if (D || loading || failed) return;
     loading = true;
@@ -348,6 +549,7 @@ export function createTraffic({ renderer, fetchBin }) {
       .then((buf) => parseOff(buf))
       .then((d) => {
         D = d;
+        rebuildOverpasses();
         laneFirst = new Int32Array(D.N).fill(-1); slowN = new Uint16Array(D.N); laneLast = new Int32Array(D.N).fill(-1); reserved = new Uint8Array(D.N); tailStamp = new Uint32Array(D.N); tailMin = new Float32Array(D.N);
         resETA = new Float64Array(D.N); resStamp = new Uint32Array(D.N); resBy = new Int32Array(D.N); tailBy = new Int32Array(D.N);
         confAt = new Float32Array(D.conf.length).fill(NaN);
@@ -1213,39 +1415,69 @@ export function createTraffic({ renderer, fetchBin }) {
   function draw(cam, opts) {
     if (!D || (!n && !trains.count)) return;
     const P = aPos.array, B = aBody.array, C = aCol.array;
-    // els trens primer (són a terra, i els cotxes dels ponts que els creuen hi passen per sobre)
-    const Cl = aClip.array;
-    let m = trains.fill(P, B, C, 0, MAX, Cl);
-    const m0 = m;
-    // primer els de sota (pas inferior), després els del nivell del carrer i, al damunt, els dels ponts
-    for (let pass = 0; pass < 3; pass++) for (let i = 0; i < n; i++) {
-      if (alpha[i] <= 0 || m >= MAX) continue;
-      const ly = D.layer[lane[i]], ps = ly < 0 ? 0 : ly > 0 ? 2 : 1;
-      if (ps !== pass) continue;
-      // entre la postura del pas anterior i la de l'actual; i el desplaçament lateral (a la dreta del rumb)
-      let ex = phx[i] + (hx[i] - phx[i]) * frac, ez = phz[i] + (hz[i] - phz[i]) * frac;
-      const el = Math.hypot(ex, ez) || 1; ex /= el; ez /= el;
-      P[m * 4] = pcx[i] + (cx[i] - pcx[i]) * frac - ez * lat[i]; P[m * 4 + 1] = pcz[i] + (cz[i] - pcz[i]) * frac + ex * lat[i]; P[m * 4 + 2] = ex; P[m * 4 + 3] = ez;
-      B[m * 4] = clen[i]; B[m * 4 + 1] = cwid[i]; B[m * 4 + 2] = ctype[i]; B[m * 4 + 3] = alpha[i];
-      C[m * 3] = paint[i * 3]; C[m * 3 + 1] = paint[i * 3 + 1]; C[m * 3 + 2] = paint[i * 3 + 2];
-      // túnel: retallat pel pla de la boca (el que queda dins no es veu)
-      Cl[m * 4] = Cl[m * 4 + 1] = Cl[m * 4 + 2] = Cl[m * 4 + 3] = 0;
-      const l = lane[i];
-      if (hidden(l) || (nxt[i] >= 0 && hidden(nxt[i])) || (prv[i] >= 0 && hidden(prv[i]))) {
-        let pl = -1, back = false;
-        if (hidden(l)) { if (s[i] < D.len[l] * 0.5) pl = l; else { pl = nxt[i]; back = true; } }
-        else if (nxt[i] >= 0 && hidden(nxt[i]) && s[i] > D.len[l] - clen[i] - 2) pl = nxt[i];
-        else if (prv[i] >= 0 && hidden(prv[i])) { pl = l; back = true; }
-        if (pl >= 0) {
-          const a = D.ptStart[pl];
-          const dx = D.px[a + 1] - D.px[a], dz = D.pz[a + 1] - D.pz[a], dl = Math.hypot(dx, dz) || 1;
-          Cl[m * 4] = D.px[a]; Cl[m * 4 + 1] = D.pz[a]; Cl[m * 4 + 2] = (back ? -dx : dx) / dl; Cl[m * 4 + 3] = (back ? -dz : dz) / dl;
-        } else if (hidden(l)) continue; // (al mig del túnel, sense res a fora)
+    const Cl = aClip.array, Cl2 = aClip2.array, OA = occBuf.array;
+    let m = 0;
+    // ordre vertical real:
+    //  pass 0: cotxes en pas inferior (layer < 0)
+    //  pass 1: trens a nivell de terra + cotxes a nivell de carrer (layer = 0)
+    //  pass 2: trens damunt pont ferroviari (layer > 0) + cotxes en ponts de carretera (layer > 0)
+    for (let pass = 0; pass < 3; pass++) {
+      if (pass >= 1) {
+        const m0 = m;
+        m = trains.fill(P, B, C, m, MAX, Cl, pass, clipUnderBridge, onRailBridge, Cl2);
+        // cada cotxe del tren: amagat sota les calçades (i altres vies) que passen per damunt de la seva via
+        for (let j = m0; j < m; j++) {
+          const x = P[j * 4], z = P[j * 4 + 1], ex = P[j * 4 + 2], ez = P[j * 4 + 3];
+          occ.fill(OA, j, x, z, ex, ez, B[j * 4] * 0.5 + 5, occ.railLayer(x, z, ex, ez), true);
+        }
       }
-      m++;
+      for (let i = 0; i < n; i++) {
+        if (alpha[i] <= 0 || m >= MAX) continue;
+        const l = lane[i], ly = D.layer[l], ps = ly < 0 ? 0 : ly > 0 ? 2 : 1;
+        if (ps !== pass) continue;
+        // entre la postura del pas anterior i la de l'actual; i el desplaçament lateral (a la dreta del rumb)
+        let ex = phx[i] + (hx[i] - phx[i]) * frac, ez = phz[i] + (hz[i] - phz[i]) * frac;
+        const el = Math.hypot(ex, ez) || 1; ex /= el; ez /= el;
+        const wx = pcx[i] + (cx[i] - pcx[i]) * frac - ez * lat[i], wz = pcz[i] + (cz[i] - pcz[i]) * frac + ex * lat[i];
+        P[m * 4] = wx; P[m * 4 + 1] = wz; P[m * 4 + 2] = ex; P[m * 4 + 3] = ez;
+        B[m * 4] = clen[i]; B[m * 4 + 1] = cwid[i]; B[m * 4 + 2] = ctype[i]; B[m * 4 + 3] = alpha[i];
+        C[m * 3] = paint[i * 3]; C[m * 3 + 1] = paint[i * 3 + 1]; C[m * 3 + 2] = paint[i * 3 + 2];
+        // túnel: retallat pel pla de la boca (Cl); ponts superiors: fins a dos taulers simultanis (Cl / Cl2)
+        Cl[m * 4] = Cl[m * 4 + 1] = Cl[m * 4 + 2] = Cl[m * 4 + 3] = 0;
+        Cl2[m * 4] = Cl2[m * 4 + 1] = Cl2[m * 4 + 2] = Cl2[m * 4 + 3] = 0;
+        let hasTunnel = false;
+        if (hidden(l) || (nxt[i] >= 0 && hidden(nxt[i])) || (prv[i] >= 0 && hidden(prv[i]))) {
+          // profundament dins d'un túnel llarg: no cal dibuixar-lo (estalvia instàncies i evita retalls erronis en túnels corbs)
+          if (hidden(l) && s[i] > clen[i] + 10 && s[i] < D.len[l] - clen[i] - 10) continue;
+          let pl = -1, back = false;
+          if (hidden(l)) { if (s[i] < D.len[l] * 0.5) pl = l; else { pl = nxt[i]; back = true; } }
+          else if (nxt[i] >= 0 && hidden(nxt[i]) && s[i] > D.len[l] - clen[i] - 2) pl = nxt[i];
+          else if (prv[i] >= 0 && hidden(prv[i]) && s[i] < clen[i] + 10) { pl = l; back = true; }
+          if (pl >= 0) {
+            const a = D.ptStart[pl];
+            const dx = D.px[a + 1] - D.px[a], dz = D.pz[a + 1] - D.pz[a], dl = Math.hypot(dx, dz) || 1;
+            Cl[m * 4] = D.px[a]; Cl[m * 4 + 1] = D.pz[a]; Cl[m * 4 + 2] = (back ? -dx : dx) / dl; Cl[m * 4 + 3] = (back ? -dz : dz) / dl;
+            hasTunnel = true;
+          } else if (hidden(l)) continue; // (al mig del túnel, sense res a fora)
+        }
+        const nearBridgeEnd =
+          (nxt[i] >= 0 && D.layer[nxt[i]] > ly && D.len[l] - s[i] < 10) ||
+          (prv[i] >= 0 && D.layer[prv[i]] > ly && s[i] < 10);
+        clipUnderBridge(wx, wz, ex, ez, clen[i], ly, Cl, Cl2, m * 4, nearBridgeEnd, hasTunnel);
+        // via del tren: mai per sobre d'un cotxe que no hi passi estrictament per damunt. La capa del vehicle és la del
+        // seu carril o, a menys d'un cotxe i escaig de l'extrem, la més alta amb el carril veí (la rampa d'un pont: el
+        // cotxe que hi puja ja és a dalt quan la via li queda a sota)
+        let oly = ly;
+        const near = clen[i] * 0.5 + 6;
+        if (nxt[i] >= 0 && D.len[l] - s[i] < near) oly = Math.max(oly, D.layer[nxt[i]]);
+        if (prv[i] >= 0 && s[i] < near) oly = Math.max(oly, D.layer[prv[i]]);
+        occ.fill(OA, m, wx, wz, ex, ez, clen[i] * 0.5 + 5, oly, false);
+        m++;
+      }
     }
     geo.instanceCount = m;
-    for (let k = 0; k < 4; k++) { const a = ATTRS[k]; a.clearUpdateRanges(); a.addUpdateRange(0, m * a.itemSize); a.needsUpdate = true; }
+    for (let k = 0; k < ATTRS.length; k++) { const a = ATTRS[k]; a.clearUpdateRanges(); a.addUpdateRange(0, m * a.itemSize); a.needsUpdate = true; }
+    occBuf.clearUpdateRanges(); occBuf.addUpdateRange(0, m * OCC_STRIDE); occBuf.needsUpdate = true;
     uniforms.tDepth.value = opts.depth;
     uniforms.uDepthOn.value = opts.depth ? 1 : 0;
     uniforms.uRes.value.copy(opts.res);
@@ -1258,6 +1490,8 @@ export function createTraffic({ renderer, fetchBin }) {
     uniforms.uAlpha.value = opts.alpha ?? 1;
     if (opts.trees) { uniforms.uTreeH.value = opts.trees.tex; uniforms.uTHRect.value.copy(opts.trees.rect); uniforms.uTHUV.value.copy(opts.trees.uv); uniforms.uTreeScale.value = opts.trees.scale; }
     else uniforms.uTHRect.value.set(0, 0, 0, 0);
+    if (opts.mask) { uniforms.tMask.value = opts.mask; uniforms.uSize.value = opts.size || 12000; uniforms.uMaskOn.value = 1; }
+    else uniforms.uMaskOn.value = 0;
     const ac = renderer.autoClear;
     renderer.autoClear = false;
     renderer.setRenderTarget(null);

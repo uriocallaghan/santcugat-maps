@@ -1,22 +1,49 @@
 // Trens de l'FGC (línia Barcelona-Vallès) per les vies reals (scripts/rails.mjs).
 //
-// Pocs trens (una bombolla al voltant de la vista, com els cotxes), cadascun una composició de 4 o 5 cotxes articulats
-// que segueixen la via (cada cotxe amb els dos bogis sobre la via: als revolts es dobleguen com de debò).
-//  - via doble: per l'esquerra; via única: en tots dos sentits, però no s'hi entra si n'hi ve un de cara;
-//  - parades a cada andana (uns 25 s), frenant i arrencant suaument;
-//  - seguiment del tren del davant (distància de seguretat llarga, com un bloqueig de senyals);
-//  - a les boques de túnel i a la vora del mapa la via s'acaba: el tren hi entra (els cotxes que hi passen ja no es
-//    veuen) o en surt cotxe a cotxe.
+// Sincronització en temps real (S1 i S2 dins el terme municipal de Sant Cugat) a través de /api/trens
+// (amb memòria cau compartida a la CDN de Netlify i silenci nocturn fora d'horari FGC).
+// Si l'API no respon o no hi ha connexió, cau automàticament a la simulació local.
+//
+// Cada tren és una composició de 4 cotxes articulats (sèries 112/113/115) que segueixen la via
+// (cada cotxe amb els dos bogis sobre la via: als revolts es dobleguen com de debò).
 // Es dibuixen amb la mateixa crida instanciada que els cotxes (src/traffic.js): tipus 5 (cotxe), 6 i 7 (cabina).
 
 const XO = globalThis.__trafficOpt || {};
 const V_MAX = 25; // 90 km/h
 const A_ACC = 0.75, B_DEC = 0.9; // m/s²
 const GAP = 0.7; // entre cotxes
-// colors de les línies (la franja de les cabines): S1 Terrassa, taronja; S2 Sabadell, verd; la resta, el gris FGC
-// (el verd de l'FGC: el logotip i els detalls de les unitats noves)
+// colors de les línies (la franja de les cabines): S1 Terrassa, taronja; S2 Sabadell, verd FGC
 const FGC_GREEN = [0.42, 0.7, 0.18];
+const FGC_S1 = [0.93, 0.45, 0.12];
 const CS = 9; // valors per cotxe
+
+// Les 8 estacions FGC dins el terme municipal de Sant Cugat [x, z, estada típica en segons]
+const STATIONS = {
+  LP: [7610, 9919, 25], // Les Planes
+  LF: [6088, 7928, 25], // La Floresta
+  VD: [5692, 6489, 25], // Valldoreix
+  SC: [6529, 5390, 38], // Sant Cugat Centre (enllaç S1/S2: parada una mica més llarga)
+  MS: [5147, 5222, 25], // Mira-sol
+  HG: [3894, 4435, 25], // Hospital General
+  VO: [6109, 3932, 25], // Volpelleres
+  SJ: [6402, 2918, 25], // Sant Joan
+};
+
+// Horari de servei S1/S2 al pas per Sant Cugat (Europe/Madrid):
+//  - dl–dv matinada (nits de dg a dj): aturat de 01:00 a 04:55
+//  - ds–dg matinada (nits de dv i ds): aturat de 03:00 a 04:55
+const madridFmt = typeof Intl !== 'undefined'
+  ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Madrid', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  : null;
+
+function isFgcServiceOpen(now = new Date()) {
+  if (!madridFmt) return true;
+  const parts = Object.fromEntries(madridFmt.formatToParts(now).map((p) => [p.type, p.value]));
+  const mins = (Number(parts.hour) % 24) * 60 + Number(parts.minute);
+  const weekendMorning = parts.weekday === 'Sat' || parts.weekday === 'Sun';
+  const closeMins = weekendMorning ? 180 : 60;
+  return !(mins >= closeMins && mins < 295);
+}
 
 export function parseRails(buf) {
   const R = JSON.parse(new TextDecoder().decode(buf));
@@ -39,15 +66,34 @@ export function parseRails(buf) {
     }
     let x0 = 1e9, z0 = 1e9, x1 = -1e9, z1 = -1e9;
     for (let i = 0; i < n; i++) { x0 = Math.min(x0, px[i]); x1 = Math.max(x1, px[i]); z0 = Math.min(z0, pz[i]); z1 = Math.max(z1, pz[i]); }
-    return { px, pz, cum, vmax, len: cum[n - 1], dir: t.d, layer: t.l, next: t.n, s1: t.s1, hidden: !!t.h, bb: [x0, z0, x1, z1], stops: [] };
+    // vector global del tram per identificar sentit ascendent (cap al Vallès) vs descendent (cap a Barcelona)
+    const gdx = px[n - 1] - px[0], gdz = pz[n - 1] - pz[0], gl = Math.hypot(gdx, gdz) || 1;
+    const ascDot = (gdx / gl) * -0.3 + (gdz / gl) * -0.95; // > 0 si la geometria avança cap al Vallès
+    return { px, pz, cum, vmax, len: cum[n - 1], dir: t.d, layer: t.l, next: t.n, s1: !!t.s1, hidden: !!t.h, ascDot, bb: [x0, z0, x1, z1], stops: [] };
   });
-  for (const [t, s, L] of R.stops) if (T[t]) T[t].stops.push([s, L]);
+  for (const [ti, s, L] of R.stops) {
+    const t = T[ti];
+    if (!t) continue;
+    // etiquetar cada andana amb el codi d'estació FGC i la seva estada habitual
+    let lo = 0, hi = t.cum.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (t.cum[m] <= s) lo = m; else hi = m; }
+    const l = t.cum[lo + 1] - t.cum[lo] || 1e-6, f = (s - t.cum[lo]) / l;
+    const sx = t.px[lo] + (t.px[lo + 1] - t.px[lo]) * f, sz = t.pz[lo] + (t.pz[lo + 1] - t.pz[lo]) * f;
+    let code = null, dwell = 25, best = 140;
+    for (const [k, [kx, kz, kd]] of Object.entries(STATIONS)) {
+      const d = Math.hypot(sx - kx, sz - kz);
+      if (d < best) { best = d; code = k; dwell = kd; }
+    }
+    t.stops.push([s, L, code, dwell]);
+  }
   // nodes dels extrems (a 2 m): on es troben tres extrems o més hi ha un canvi d'agulles (bloqueig: un tren a la vegada)
   const nid = new Map(), cnt = [];
   const node = (x, z) => { const k = Math.round(x / 2) + ',' + Math.round(z / 2); let id = nid.get(k); if (id === undefined) { nid.set(k, (id = cnt.length)); cnt.push(0); } cnt[id]++; return id; };
   for (const t of T) { const n = t.px.length; t.na = node(t.px[0], t.pz[0]); t.nb = node(t.px[n - 1], t.pz[n - 1]); }
   T.sw = cnt.map((c) => c >= 3);
   for (const t of T) t.stops.sort((a, b) => a[0] - b[0]);
+  T.decks = R.decks || [];
+  T.occ = R.occ || []; // qui tapa qui (src/occlusion.js)
   return T;
 }
 
@@ -71,18 +117,42 @@ export function createTrains() {
     return Math.min(t.vmax[lo], t.vmax[hi]);
   };
   const region = [0, 0, 0, 0], vis = [0, 0, 0, 0];
-  let lastT = null, uid = 0;
+  let uid = 0;
   let filled = false;
+
+  // ---------- estat de sincronització en temps real ----------
+  const LIVE_ENABLED = !XO.simTrains && typeof fetch === 'function';
+  const POLL_MS = 20000;
+  let liveMode = LIVE_ENABLED; // false només si cau a simulació per errors repetits
+  let liveClosed = false;
+  let liveFails = 0;
+  let liveTimer = null;
+  let lastFetchTs = 0;
+  let lastUpdateTs = 0;
+  let polling = false;
+  let started = false;
 
   // ---------- un tren ----------
   // hist: les vies per on ha passat [via, sentit, entrada, sortida]; la del cap és la darrera (sense sortida)
-  function make(ti, sg, s, entered) {
+  function make(ti, sg, s, entered, opts = null) {
     // unitats de 4 cotxes (Mc-M-R-Mc), 79,5 m entre topalls i 2,75 m d'amplada (sèries 112, 113 i 115)
     const nc = 4, Lc = (79.5 - 3 * GAP) / 4;
     const t = T[ti];
+    const lin = opts?.lin || (t.s1 ? 'S1' : null);
     return {
-      id: ++uid, holds: [], app: -1, appD: 0, ti, sg, s, v: Math.min(vAt(t, s), 12 + Math.random() * 8), nc, Lc, len: nc * Lc + (nc - 1) * GAP,
-      hist: [[ti, sg, entered, NaN]], nxt: -2, dwell: 0, done: -1e9, alpha: filled ? 0 : 1, fade: 1, col: FGC_GREEN,
+      id: ++uid,
+      liveId: opts?.liveId || null,
+      lin,
+      dir: opts?.dir || null,
+      liveTarget: opts?.liveTarget || null,
+      lastSeen: opts?.lastSeen || 0,
+      liveHeld: false,
+      holds: [], app: -1, appD: 0, ti, sg, s,
+      v: opts?.v ?? Math.min(vAt(t, s), 12 + Math.random() * 8),
+      nc, Lc, len: nc * Lc + (nc - 1) * GAP,
+      hist: [[ti, sg, entered, NaN]], nxt: -2, dwell: 0, done: -1e9,
+      alpha: opts?.alpha ?? (filled ? 0 : 1), fade: 1,
+      col: lin === 'S1' ? FGC_S1 : FGC_GREEN,
       // (pantògraf: al cotxe motor del mig)
       panto: 0b0010,
       // per cotxe: x, z, dirX, dirZ, visible, i el pla de la boca del túnel (x, z, normal cap a dins; normal 0: cap)
@@ -90,12 +160,358 @@ export function createTrains() {
       prev: new Float32Array(nc * CS),
     };
   }
+
+  // comprova si una branca porta cap a la S1 (Mira-sol / Hospital General), mirant fins a 2 salts
+  const leadsToS1 = (code, depth = 2) => {
+    const ti = code >> 1, u = T[ti];
+    if (!u) return false;
+    if (u.s1) return true;
+    if (depth <= 0) return false;
+    const outEnd = (code & 1) ? 0 : 1;
+    return u.next[outEnd].some((nx) => leadsToS1(nx, depth - 1));
+  };
+
+  // evita branques curtes sense sortida (p. ex. un canvi d'agulles en contra-sentit) quan hi ha continuació
+  const filterAlive = (list) => {
+    if (list.length <= 1) return list;
+    const alive = list.filter((code) => {
+      const u = T[code >> 1], outE = (code & 1) ? 0 : 1;
+      return !(u.len < 200 && u.next[outE].length === 0);
+    });
+    return alive.length ? alive : list;
+  };
+
   // via següent (a l'extrem cap on va): -1 si s'acaba
   const pickNext = (tr) => {
-    const t = T[tr.ti], list = t.next[tr.sg > 0 ? 1 : 0];
-    if (!list.length) return -1;
+    const t = T[tr.ti], raw = t.next[tr.sg > 0 ? 1 : 0];
+    if (!raw.length) return -1;
+    const list = filterAlive(raw);
+    if (list.length === 1) return list[0];
+    // als canvis d'agulles (Sant Cugat Centre): respecta la branca de la línia real
+    if (tr.lin === 'S1') {
+      const m = list.find((c) => leadsToS1(c));
+      if (m !== undefined) return m;
+    } else if (tr.lin === 'S2') {
+      const m = list.find((c) => !leadsToS1(c));
+      if (m !== undefined) return m;
+    }
     return list[(Math.random() * list.length) | 0];
   };
+
+  // omple l'historial enrere fins a 3 trams perquè els 4 cotxes es vegin sencers en aparèixer prop d'un canvi
+  function backfillHist(tr) {
+    let curTi = tr.ti, curSg = tr.sg;
+    let avail = curSg > 0 ? tr.s : T[curTi].len - tr.s;
+    let guard = 0;
+    while (avail < tr.len + 5 && guard++ < 3) {
+      const startEnd = curSg > 0 ? 0 : 1;
+      const entryCode = curTi * 2 + startEnd;
+      let prevTi = -1, prevSg = 1, bestRank = -1;
+      for (let i = 0; i < T.length; i++) {
+        if (T[i].len < 3) continue;
+        let sg = 0;
+        if (T[i].next[1].includes(entryCode) && (T[i].dir === 0 || T[i].dir === 1)) sg = 1;
+        else if (T[i].next[0].includes(entryCode) && (T[i].dir === 0 || T[i].dir === -1)) sg = -1;
+        if (!sg) continue;
+        const matchLin = tr.lin === 'S1' ? (T[i].s1 ? 2 : 0) : tr.lin === 'S2' ? (!T[i].s1 ? 2 : 0) : 1;
+        const rank = matchLin + (T[i].len > 50 ? 1 : 0);
+        if (rank > bestRank) { bestRank = rank; prevTi = i; prevSg = sg; }
+      }
+      if (prevTi < 0) break;
+      const pt = T[prevTi];
+      tr.hist[0][2] = curSg > 0 ? 0 : T[curTi].len;
+      tr.hist.unshift([prevTi, prevSg, prevSg > 0 ? 0 : pt.len, prevSg > 0 ? pt.len : 0]);
+      avail += pt.len;
+      curTi = prevTi; curSg = prevSg;
+    }
+  }
+
+  // projecta una posició real (x, z, lin, dir, st) sobre el tram de rails.bin més adequat
+  function snapLive(rec, trainLen = 79.5) {
+    const wantAsc = rec.dir !== 'D';
+    // 1) si l'API diu que està estacionat a una de les 8 estacions, encaixa directament a la seva andana
+    if (rec.st && STATIONS[rec.st]) {
+      let best = null, bestScore = 1e9;
+      for (let ti = 0; ti < T.length; ti++) {
+        const t = T[ti];
+        const sg = t.dir || (wantAsc ? (t.ascDot >= 0 ? 1 : -1) : (t.ascDot >= 0 ? -1 : 1));
+        if ((t.ascDot * sg > 0) !== wantAsc) continue;
+        for (const [ss, L, code] of t.stops) {
+          if (code !== rec.st) continue;
+          const stopS = Math.max(1, Math.min(t.len - 1.5, ss + sg * Math.min(trainLen, L + 10) / 2));
+          at(t, stopS);
+          const dist = Math.hypot(P[0] - rec.x, P[1] - rec.z);
+          const branchPen = rec.lin === 'S1' ? (t.s1 ? 0 : 10) : (t.s1 ? 10 : 0);
+          if (dist + branchPen < bestScore) {
+            bestScore = dist + branchPen;
+            best = { ti, sg, s: stopS, stopCenter: ss, dist };
+          }
+        }
+      }
+      if (best) return best;
+    }
+
+    // 2) en circulació: cerca el punt més proper en una via compatible amb el sentit i la línia
+    let best = null, bestScore = 1e9;
+    for (let ti = 0; ti < T.length; ti++) {
+      const t = T[ti];
+      // descarta micro-trams (< 5 m) i vies fora de caixa
+      if (t.len < 5) continue;
+      if (rec.x < t.bb[0] - 180 || rec.x > t.bb[2] + 180 || rec.z < t.bb[1] - 180 || rec.z > t.bb[3] + 180) continue;
+      const sg = t.dir || (wantAsc ? (t.ascDot >= 0 ? 1 : -1) : (t.ascDot >= 0 ? -1 : 1));
+      if ((t.ascDot * sg > 0) !== wantAsc) continue;
+      // mai no encaixis en un tram curt sense sortida (p. ex. canvi d'agulles en contra-sentit)
+      if (t.len < 60 && t.next[sg > 0 ? 1 : 0].length === 0) continue;
+      const n = t.px.length;
+      let localBestD = 1e9, localS = 0;
+      for (let i = 0; i < n - 1; i++) {
+        const ax = t.px[i], az = t.pz[i], ex = t.px[i + 1] - ax, ez = t.pz[i + 1] - az;
+        const l2 = ex * ex + ez * ez || 1e-9;
+        const u = Math.max(0, Math.min(1, ((rec.x - ax) * ex + (rec.z - az) * ez) / l2));
+        const d = Math.hypot(rec.x - ax - ex * u, rec.z - az - ez * u);
+        if (d < localBestD) { localBestD = d; localS = t.cum[i] + u * (t.cum[i + 1] - t.cum[i]); }
+      }
+      if (localBestD > 160) continue;
+      // preferència de branca (S1 vs S2)
+      const branchPen = rec.lin === 'S1' ? (t.s1 ? 0 : 20) : (t.s1 ? 20 : 0);
+      const score = localBestD + branchPen;
+      if (score < bestScore) {
+        bestScore = score;
+        // geo_point_2d és el centre del tren; tr.s és el morro (+trainLen/2). Si passa del final del tram, avança a la via següent
+        let curTi = ti, curSg = sg, sHead = localS + sg * (trainLen * 0.5);
+        for (let hop = 0; hop < 3; hop++) {
+          const ct = T[curTi];
+          const over = curSg > 0 ? sHead - ct.len : -sHead;
+          if (over <= 0) break;
+          const raw = ct.next[curSg > 0 ? 1 : 0];
+          if (!raw.length) { sHead = curSg > 0 ? ct.len - 1 : 1; break; }
+          const list = filterAlive(raw);
+          const code = list.length === 1 ? list[0] : rec.lin === 'S1' ? (list.find((c) => leadsToS1(c)) ?? list[0]) : rec.lin === 'S2' ? (list.find((c) => !leadsToS1(c)) ?? list[0]) : list[0];
+          curTi = code >> 1; curSg = (code & 1) ? -1 : 1;
+          sHead = curSg > 0 ? over : T[curTi].len - over;
+        }
+        const ft = T[curTi];
+        best = { ti: curTi, sg: curSg, s: Math.max(1, Math.min(ft.len - 1, sHead)), stopCenter: null, dist: localBestD };
+      }
+    }
+    return best;
+  }
+
+  // distància amb signe (+ endavant, − enrere) des del cap del tren fins a un objectiu (ti, s) seguint les vies
+  function signedTrackDist(tr, targetTi, targetS, maxFwd = 950) {
+    // mateixa via
+    if (tr.ti === targetTi) return (targetS - tr.s) * tr.sg;
+    // endavant per la ruta del tren
+    let curTi = tr.ti, curSg = tr.sg;
+    let dist = curSg > 0 ? T[curTi].len - tr.s : tr.s;
+    let hops = 0;
+    while (dist < maxFwd && hops++ < 5) {
+      const raw = T[curTi].next[curSg > 0 ? 1 : 0];
+      if (!raw.length) break;
+      const list = filterAlive(raw);
+      let code = list[0];
+      if (list.length > 1) {
+        if (tr.lin === 'S1') code = list.find((c) => leadsToS1(c)) ?? list[0];
+        else if (tr.lin === 'S2') code = list.find((c) => !leadsToS1(c)) ?? list[0];
+      }
+      const j = code >> 1, e = code & 1, nt = T[j];
+      const nsg = e ? -1 : 1;
+      if (j === targetTi) {
+        const into = nsg > 0 ? targetS : nt.len - targetS;
+        return dist + into;
+      }
+      dist += nt.len;
+      curTi = j; curSg = nsg;
+    }
+    // enrere per l'historial recent (si la predicció s'ha avançat lleugerament al tren real)
+    let back = tr.sg > 0 ? tr.s : T[tr.ti].len - tr.s;
+    for (let k = tr.hist.length - 2; k >= 0 && back < 350; k--) {
+      const [hti, hsg, hent, hexit] = tr.hist[k];
+      if (hti === targetTi) {
+        const fromExit = (hexit - targetS) * hsg;
+        return -(back + fromExit);
+      }
+      back += Math.abs(hexit - hent);
+    }
+    return NaN;
+  }
+
+  // aplica un snapshot rebut de /api/trens (snapshotTs ja descompta la capçalera HTTP Age de la CDN)
+  function applyLiveSnapshot(payload, snapshotTs = Date.now()) {
+    if (!T) return;
+    const now = Date.now();
+    liveClosed = !!payload.closed;
+    if (!liveMode) {
+      // tornem de simulació a directe: netegem els trens simulats
+      trains.length = 0;
+      liveMode = true;
+    }
+    const list = Array.isArray(payload.trains) ? payload.trains : [];
+    const seen = new Set();
+
+    for (const rec of list) {
+      if (!rec || !rec.id) continue;
+      const snap = snapLive(rec);
+      if (!snap) continue;
+      seen.add(rec.id);
+
+      const existing = trains.find((t) => t.liveId === rec.id);
+      let speed = existing?.liveTarget?.speed ?? 16;
+      if (existing?.liveTarget && !rec.st && !existing.liveTarget.st) {
+        const dtS = (snapshotTs - existing.liveTarget.ts) / 1000;
+        if (dtS >= 4 && dtS <= 45) {
+          const moved = signedTrackDist({ ti: existing.liveTarget.ti, sg: existing.liveTarget.sg, s: existing.liveTarget.s, lin: existing.lin, hist: existing.hist }, snap.ti, snap.s);
+          if (!Number.isNaN(moved) && moved >= 0) {
+            speed = Math.max(4, Math.min(V_MAX, speed * 0.4 + (moved / dtS) * 0.6));
+          }
+        }
+      }
+      const liveTarget = { ti: snap.ti, sg: snap.sg, s: snap.s, stopCenter: snap.stopCenter, st: rec.st || null, ts: snapshotTs, speed };
+
+      if (existing) {
+        existing.lastSeen = now;
+        existing.lin = rec.lin || existing.lin;
+        existing.col = existing.lin === 'S1' ? FGC_S1 : FGC_GREEN;
+        const prevSt = existing.liveTarget?.st || null;
+        existing.liveTarget = liveTarget;
+        // si l'API diu que ja ha arrencat d'una estació, alliberem la retenció
+        if (prevSt && !rec.st && existing.liveHeld) {
+          existing.liveHeld = false;
+          existing.dwell = 0;
+          if (existing.stopAt !== null && existing.stopAt !== undefined) existing.done = existing.stopAt;
+          existing.stopAt = null;
+        }
+        // si estava aturat per predicció local però l'API diu que ja circula més endavant, arrenca
+        if (!rec.st && existing.dwell > 0) {
+          const d = signedTrackDist(existing, snap.ti, snap.s);
+          if (d > 25) {
+            existing.dwell = 0;
+            existing.liveHeld = false;
+            if (existing.stopAt !== null && existing.stopAt !== undefined) existing.done = existing.stopAt;
+            existing.stopAt = null;
+          }
+        }
+        // si el salt és enorme (p. ex. la pestanya havia estat en segon pla), reposicionem suaument
+        const d = signedTrackDist(existing, snap.ti, snap.s);
+        if (Number.isNaN(d) || Math.abs(d) > 650) {
+          existing.ti = snap.ti;
+          existing.sg = snap.sg;
+          existing.s = snap.s;
+          existing.v = rec.st ? 0 : Math.min(vAt(T[snap.ti], snap.s), 14);
+          existing.hist = [[snap.ti, snap.sg, snap.sg > 0 ? 0 : T[snap.ti].len, NaN]];
+          backfillHist(existing);
+          existing.nxt = pickNext(existing);
+          existing.dwell = rec.st ? 999 : 0;
+          existing.liveHeld = !!rec.st;
+          existing.done = -1e9;
+          existing.alpha = 0;
+          poseTrain(existing);
+          existing.prev.set(existing.cars);
+        }
+      } else {
+        const tr = make(snap.ti, snap.sg, snap.s, snap.sg > 0 ? 0 : T[snap.ti].len, {
+          liveId: rec.id,
+          lin: rec.lin,
+          dir: rec.dir,
+          liveTarget,
+          lastSeen: now,
+          v: rec.st ? 0 : Math.min(vAt(T[snap.ti], snap.s), 14),
+          alpha: 0,
+        });
+        backfillHist(tr);
+        tr.nxt = pickNext(tr);
+        if (rec.st) {
+          tr.dwell = 999;
+          tr.liveHeld = true;
+          tr.stopAt = snap.stopCenter;
+        }
+        poseTrain(tr);
+        tr.prev.set(tr.cars);
+        trains.push(tr);
+      }
+    }
+
+    // trens que ja no arriben a l'API: si són prop de la vora, els deixem sortir suaument; si desapareixen a l'interior
+    // (p. ex. canvi d'ID d'FGC o fi de servei) o un altre tren ocupa el seu lloc, s'esvaeixen de seguida
+    for (const tr of trains) {
+      if (tr.liveId && !seen.has(tr.liveId)) {
+        if (tr.liveHeld) { tr.liveHeld = false; tr.dwell = 0; }
+        tr.liveTarget = null;
+        at(T[tr.ti], Math.max(0, Math.min(T[tr.ti].len, tr.s)));
+        const nearEdge = P[1] > 9400 || P[1] < 3200 || P[0] < 4200;
+        const overlapped = trains.some((o) => o !== tr && o.liveId && seen.has(o.liveId) && o.ti === tr.ti && Math.abs(o.s - tr.s) < 110);
+        if (!nearEdge || overlapped) tr.fadeOut = true;
+      }
+    }
+  }
+
+  function schedulePoll(delayMs) {
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+    if (!LIVE_ENABLED) return;
+    liveTimer = setTimeout(pollLive, delayMs);
+  }
+
+  async function pollLive() {
+    if (!LIVE_ENABLED || !T || polling) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    // si el trànsit està desactivat o el zoom és llunyà (> 30 s sense dibuixar), atura el polling fins que tornin a ser visibles
+    if (lastUpdateTs && Date.now() - lastUpdateTs > 30000) return;
+    // silenci nocturn: cap crida a /api/trens fora de l'horari FGC; els últims trens s'esvaeixen suaument
+    if (!isFgcServiceOpen()) {
+      liveClosed = true;
+      liveFails = 0;
+      if (liveMode) for (const tr of trains) { tr.liveTarget = null; tr.liveHeld = false; tr.fadeOut = true; }
+      schedulePoll(60000);
+      return;
+    }
+    polling = true;
+    lastFetchTs = Date.now();
+    try {
+      const r = await fetch('/api/trens', { headers: { accept: 'application/json' } });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const ageSec = Math.max(0, Math.min(60, Number(r.headers?.get?.('age')) || 0));
+      const snapshotTs = Date.now() - ageSec * 1000;
+      const data = await r.json();
+      liveFails = 0;
+      applyLiveSnapshot(data, snapshotTs);
+      schedulePoll(data.closed ? 60000 : POLL_MS);
+    } catch (err) {
+      liveFails++;
+      // després de 2 errors seguits, cau silenciosament a la simulació fins que torni la xarxa
+      if (liveFails >= 2 && liveMode) {
+        console.warn('trens FGC en directe no disponibles, mode simulat:', err?.message || err);
+        liveMode = false;
+        trains.length = 0;
+        filled = false;
+      }
+      const backoff = Math.min(120000, POLL_MS * Math.pow(1.5, Math.min(liveFails, 5)));
+      schedulePoll(backoff);
+    } finally {
+      polling = false;
+    }
+  }
+
+  function startLive() {
+    if (started || !LIVE_ENABLED) return;
+    started = true;
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+        } else {
+          const elapsed = Date.now() - lastFetchTs;
+          schedulePoll(elapsed >= POLL_MS ? 200 : POLL_MS - elapsed);
+        }
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        if (typeof document === 'undefined' || !document.hidden) schedulePoll(300);
+      });
+    }
+    pollLive();
+  }
+
   // punt a la distància b per darrere del cap, pel camí fet: deixa el punt i la direcció de la via a P, i diu si és dins un
   // túnel (o més enllà del final d'una via sense sortida, o abans de l'entrada coneguda: el tren encara n'ha de sortir).
   // Torna també el sentit de marxa en aquell punt (+1 / −1 respecte de la direcció de la via) a lastSg.
@@ -234,15 +650,33 @@ export function createTrains() {
       } else v = vAt(t, s);
       best = Math.min(best, Math.sqrt(v * v + 2 * B_DEC * d));
     }
-    // vagons del darrere: no acceleren fins que la cua surt de la corba (aproximat: la velocitat del cap de fa un moment)
-    // parada: el centre del tren al centre de l'andana
-    for (const [ss, L] of t.stops) {
+    // parada: el centre del tren al centre de l'andana (mira aquesta via i les següents fins a la distància de frenada H,
+    // perquè andanes com Sant Cugat baixada, Volpelleres baixada o La Floresta pujada són a menys de 150 m de l'inici del tram)
+    for (const [ss, L, _code, dwell] of t.stops) {
       if (Math.abs(ss - tr.done) < 1) continue;
-      const stopS = ss + tr.sg * Math.min(tr.len, L + 10) / 2;
+      const stopS = Math.max(1, Math.min(t.len - 1.5, ss + tr.sg * Math.min(tr.len, L + 10) / 2));
       const d = (stopS - s0) * tr.sg;
       if (d < -2 || d > H) continue;
       tr.stopAt = ss;
+      tr.stopDwell = dwell;
       best = Math.min(best, Math.sqrt(2 * B_DEC * 0.85 * Math.max(0, d)));
+    }
+    let lookTi = tr.ti, lookSg = tr.sg, lookCode = tr.nxt;
+    let baseDist = lookSg > 0 ? t.len - s0 : s0;
+    for (let hop = 0; hop < 3 && lookCode >= 0 && baseDist < H; hop++) {
+      const u = T[lookCode >> 1], usg = (lookCode & 1) ? -1 : 1;
+      for (const [ss, L] of u.stops) {
+        const stopS = Math.max(1, Math.min(u.len - 1.5, ss + usg * Math.min(tr.len, L + 10) / 2));
+        const d = baseDist + (usg > 0 ? stopS : u.len - stopS);
+        if (d < 0 || d > H) continue;
+        best = Math.min(best, Math.sqrt(2 * B_DEC * 0.85 * d));
+      }
+      baseDist += u.len;
+      lookTi = lookCode >> 1; lookSg = usg;
+      const raw = u.next[usg > 0 ? 1 : 0];
+      if (!raw.length) break;
+      const list = filterAlive(raw);
+      lookCode = list.length === 1 ? list[0] : tr.lin === 'S1' ? (list.find((c) => leadsToS1(c)) ?? list[0]) : tr.lin === 'S2' ? (list.find((c) => !leadsToS1(c)) ?? list[0]) : list[0];
     }
     return best;
   }
@@ -268,20 +702,66 @@ export function createTrains() {
     }
   }
   function step(dt) {
+    const now = Date.now();
     holds();
     for (const tr of trains) {
       const t = T[tr.ti];
       if (tr.nxt === -2) tr.nxt = pickNext(tr);
-      if (tr.dwell > 0) { tr.dwell -= dt; tr.v = 0; if (tr.dwell <= 0) { tr.done = tr.stopAt; tr.stopAt = null; } continue; }
+      if (tr.dwell > 0) {
+        if (!tr.liveHeld) {
+          tr.dwell -= dt;
+          if (tr.dwell <= 0) { tr.done = tr.stopAt; tr.stopAt = null; }
+        }
+        tr.v = 0;
+        continue;
+      }
       tr.stopAt = null;
+      tr.stopDwell = 25;
       let vt = target(tr);
+
+      // convergència suau cap a la posició real d'FGC (sense salts ni saltar-se andanes ni corbes)
+      if (tr.liveTarget) {
+        const lt = tr.liveTarget;
+        const err = signedTrackDist(tr, lt.ti, lt.s);
+        if (!Number.isNaN(err)) {
+          if (lt.st) {
+            // l'API indica que està estacionat a l'andana: frena suaument fins aturar-se i s'hi queda retingut
+            if (err <= 4) {
+              if (tr.v < 0.25) {
+                tr.v = 0;
+                tr.dwell = 999;
+                tr.liveHeld = true;
+                tr.stopAt = lt.stopCenter ?? tr.stopAt;
+                continue;
+              }
+              vt = 0;
+            } else {
+              vt = Math.min(vt, Math.sqrt(2 * B_DEC * 0.85 * err));
+            }
+          } else {
+            // en circulació: ajusta suaument la velocitat amb la velocitat real mesurada entre captures
+            const age = Math.max(0, (now - lt.ts) / 1000);
+            const expectedErr = err + Math.min(age, 25) * (lt.speed ?? 16);
+            if (expectedErr > 35 && tr.stopAt === null) {
+              vt = Math.min(V_MAX * 1.2, vt * (1 + Math.min(0.22, (expectedErr - 35) / 300)));
+            } else if (expectedErr < -35) {
+              vt = Math.min(vt, Math.max(3, vt * Math.max(0.45, 1 + (expectedErr + 35) / 180)));
+            }
+          }
+        }
+      }
+
       // tren de davant: distància de seguretat d'uns 60 m més 3 s
       const g = gapAhead(tr, 600);
       if (g < Infinity) vt = Math.min(vt, Math.sqrt(2 * B_DEC * Math.max(0, g - 60 - tr.v * 3)));
       const a = vt > tr.v ? Math.min(A_ACC, (vt - tr.v) / dt) : Math.max(-B_DEC * 1.6, (vt - tr.v) / dt);
       tr.v = Math.max(0, tr.v + a * dt);
-      // aturat a l'andana: comença la parada
-      if (tr.stopAt !== null && tr.v < 0.05 && vt < 0.3) { tr.dwell = 20 + Math.random() * 12; tr.v = 0; continue; }
+      // aturat a l'andana: comença la parada (amb estada específica de l'estació: ~38 s a SC, ~25 s a la resta)
+      if (tr.stopAt !== null && tr.v < 0.05 && vt < 0.3) {
+        tr.dwell = tr.liveId ? (tr.stopDwell || 25) : 20 + Math.random() * 12;
+        tr.v = 0;
+        continue;
+      }
       tr.s += tr.sg * tr.v * dt;
       // canvi de via
       while (tr.s > t.len + 1e-3 || tr.s < -1e-3) {
@@ -302,24 +782,36 @@ export function createTrains() {
     for (let k = trains.length - 1; k >= 0; k--) {
       const tr = trains[k], t = T[tr.ti];
       poseTrain(tr);
-      // tot el tren dins el túnel (o fora de la zona): fora
-      // (fora de la zona pel cap i per la cua)
+      const past = tr.nxt < 0 && (tr.sg > 0 ? tr.s - t.len : -tr.s) > tr.len + 5;
+      if (tr.liveId) {
+        // els trens reals no es descarten per càmera; surten pel final de via/túnel o s'esvaeixen si desapareixen
+        const stale = tr.fadeOut || (!tr.liveTarget && now - tr.lastSeen > 45000);
+        if (past) { trains.splice(k, 1); continue; }
+        if (stale) {
+          tr.alpha = Math.max(0, tr.alpha - dt * 0.8);
+          if (tr.alpha <= 0.01) { trains.splice(k, 1); continue; }
+        } else {
+          tr.alpha = Math.min(1, tr.alpha + dt * 1.5);
+        }
+        tr.age = (tr.age || 0) + dt;
+        continue;
+      }
+      // mode simulat: fora de la zona de vista (pel cap i per la cua)
       at(t, Math.max(0, Math.min(t.len, tr.s)));
       let inR = P[0] > region[0] - 300 && P[0] < region[2] + 300 && P[1] > region[1] - 300 && P[1] < region[3] + 300;
       if (!inR) { hiddenAt(tr, tr.len); const q = P; if (q[0] > region[0] - 300 && q[0] < region[2] + 300 && q[1] > region[1] - 300 && q[1] < region[3] + 300) inR = true; }
-      const past = tr.nxt < 0 && (tr.sg > 0 ? tr.s - t.len : -tr.s) > tr.len + 5;
       if (past || !inR) { trains.splice(k, 1); continue; }
       tr.age = (tr.age || 0) + dt;
       tr.alpha = Math.min(1, tr.alpha + dt * 1.5);
     }
   }
 
-  // via (dins la zona) amb pes per longitud
+  // via (dins la zona) amb pes per longitud (només mode simulat)
   let cand = null, candW = null, candTot = 0, target_ = 0, rkey = '';
   function setRegion(view, halfW, halfH) {
     const m = Math.max(400, Math.max(halfW, halfH) * 0.5);
     region[0] = view.x - halfW - m; region[1] = view.z - halfH - m; region[2] = view.x + halfW + m; region[3] = view.z + halfH + m;
-    const k = [400, 400].map(() => 0) && Math.floor(region[0] / 400) + ',' + Math.floor(region[1] / 400) + ',' + Math.floor(region[2] / 400) + ',' + Math.floor(region[3] / 400);
+    const k = Math.floor(region[0] / 400) + ',' + Math.floor(region[1] / 400) + ',' + Math.floor(region[2] / 400) + ',' + Math.floor(region[3] / 400);
     if (k === rkey) return;
     rkey = k;
     const c = [], w = [];
@@ -342,10 +834,7 @@ export function createTrains() {
     let q = 0; while (q < candW.length - 1 && candW[q] < r) q++;
     const ti = cand[q], t = T[ti];
     const sg = t.dir || (Math.random() < 0.5 ? 1 : -1);
-    // un punt de la via dins la zona; si la via comença dins la zona sense res abans (boca de túnel, vora), sovint just a
-    // l'inici: el tren en surt
-    const startEnd = sg > 0 ? 0 : 1, entry = !t.next[startEnd ^ 1].length && false;
-    void entry;
+    const startEnd = sg > 0 ? 0 : 1;
     let s = Math.random() * t.len;
     const noPrev = !T.some((u) => u.next[0].includes(ti * 2 + startEnd) || u.next[1].includes(ti * 2 + startEnd));
     if (noPrev && Math.random() < 0.5) s = sg > 0 ? 0.5 : t.len - 0.5;
@@ -358,10 +847,8 @@ export function createTrains() {
     for (const o of trains) {
       for (const [hti] of o.hist) if (hti === ti) { const d = Math.abs(o.s - s); if (o.ti !== ti || d < 400) return false; }
     }
-    // (sense res abans: el tren encara és dins el túnel; si no, sencer per darrere del cap)
     const tr = make(ti, sg, s, noPrev && (s < 1 || s > t.len - 1) ? s : sg > 0 ? -1e6 : 1e6);
     if (tr.hist[0][2] === -1e6 || tr.hist[0][2] === 1e6) {
-      // sencer: cal que hi càpiga per darrere en aquesta via
       const room = sg > 0 ? s : t.len - s;
       if (room < tr.len + 5) return false;
       tr.hist[0][2] = sg > 0 ? 0 : t.len;
@@ -376,42 +863,79 @@ export function createTrains() {
   const H = 0.1; // (10 passos per segon: n'hi ha prou per a un tren)
   let frac = 0;
   return {
-    load(buf) { T = parseRails(buf); },
+    load(buf) {
+      T = parseRails(buf);
+      if (LIVE_ENABLED) startLive();
+    },
     get ready() { return !!T; },
-    reset() { trains.length = 0; filled = false; rkey = ''; },
+    get live() { return liveMode; },
+    get closed() { return liveClosed; },
+    get decks() { return T ? T.decks : null; },
+    get occ() { return T ? T.occ : null; },
+    reset() {
+      trains.length = 0;
+      filled = false;
+      rkey = '';
+      if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+      lastUpdateTs = 0;
+      lastFetchTs = 0;
+    },
     update(dt, view, halfW, halfH) {
       if (!T) return;
-      setRegion(view, halfW, halfH);
+      if (LIVE_ENABLED) {
+        const now = Date.now();
+        const wasIdle = !lastUpdateTs || now - lastUpdateTs > 30000;
+        lastUpdateTs = now;
+        if (wasIdle && !polling && !liveTimer && now - lastFetchTs >= POLL_MS) pollLive();
+      }
+      if (!liveMode) setRegion(view, halfW, halfH);
       vis[0] = view.x - halfW; vis[1] = view.z - halfH; vis[2] = view.x + halfW; vis[3] = view.z + halfH;
       if (dt > 0) {
         accum += Math.min(dt, 0.5);
         let k = 0;
         while (accum >= H && k < 5) { step(H); accum -= H; k++; }
         if (accum >= H) accum = 0;
-        if (k) for (let i = 0; i < 4 && trains.length < target_; i++) spawn();
-      } else if (!filled) for (let i = 0; i < 20 && trains.length < target_; i++) spawn();
-      if (!filled && trains.length >= target_) filled = true;
+        if (!liveMode && k) for (let i = 0; i < 4 && trains.length < target_; i++) spawn();
+      } else if (!liveMode && !filled) {
+        for (let i = 0; i < 20 && trains.length < target_; i++) spawn();
+      }
+      if (!liveMode && !filled && trains.length >= target_) filled = true;
       frac = accum / H;
     },
-    // instàncies per al dibuix dels cotxes (mateix format que src/traffic.js); torna el nombre nou
-    fill(Pa, Ba, Ca, m, MAXI, Cl) {
+    // instàncies per al dibuix dels cotxes (mateix format que src/traffic.js); torna el nombre nou.
+    // pass: -1 tots, 1 a nivell de terra, 2 damunt d'un pont ferroviari; clipFn: ocultació sota fins a 2 ponts superiors
+    fill(Pa, Ba, Ca, m, MAXI, Cl, pass = -1, clipFn = null, onBridgeFn = null, Cl2 = null) {
       if (!T) return m;
       for (const tr of trains) for (let c = 0; c < tr.nc && m < MAXI; c++) {
         const o = c * CS;
         if (!tr.cars[o + 4]) continue;
+        const wx = tr.prev[o] + (tr.cars[o] - tr.prev[o]) * frac;
+        const wz = tr.prev[o + 1] + (tr.cars[o + 1] - tr.prev[o + 1]) * frac;
+        const tLayer = onBridgeFn ? onBridgeFn(wx, wz) : 0;
+        if (pass >= 0 && (tLayer > 0 ? 2 : 1) !== pass) continue;
         let ex = tr.prev[o + 2] + (tr.cars[o + 2] - tr.prev[o + 2]) * frac, ez = tr.prev[o + 3] + (tr.cars[o + 3] - tr.prev[o + 3]) * frac;
         const el = Math.hypot(ex, ez) || 1; ex /= el; ez /= el;
-        Pa[m * 4] = tr.prev[o] + (tr.cars[o] - tr.prev[o]) * frac; Pa[m * 4 + 1] = tr.prev[o + 1] + (tr.cars[o + 1] - tr.prev[o + 1]) * frac;
+        Pa[m * 4] = wx; Pa[m * 4 + 1] = wz;
         Pa[m * 4 + 2] = ex; Pa[m * 4 + 3] = ez;
         // tipus: 6 cabina davant, 7 cabina darrere, 5 cotxe (5,5 amb pantògraf)
         Ba[m * 4] = tr.Lc; Ba[m * 4 + 1] = 2.75; Ba[m * 4 + 2] = c === 0 ? 6 : c === tr.nc - 1 ? 7 : (tr.panto >> c) & 1 ? 5.5 : 5; Ba[m * 4 + 3] = tr.alpha;
         Ca[m * 3] = tr.col[0]; Ca[m * 3 + 1] = tr.col[1]; Ca[m * 3 + 2] = tr.col[2];
-        if (Cl) { Cl[m * 4] = tr.cars[o + 5]; Cl[m * 4 + 1] = tr.cars[o + 6]; Cl[m * 4 + 2] = tr.cars[o + 7]; Cl[m * 4 + 3] = tr.cars[o + 8]; }
+        if (Cl) {
+          const cx = tr.cars[o + 5], cz = tr.cars[o + 6], nx = tr.cars[o + 7], nz = tr.cars[o + 8];
+          const hasTunnel = nx !== 0 || nz !== 0;
+          if (hasTunnel) {
+            Cl[m * 4] = cx; Cl[m * 4 + 1] = cz; Cl[m * 4 + 2] = nx; Cl[m * 4 + 3] = nz;
+          } else {
+            Cl[m * 4] = Cl[m * 4 + 1] = Cl[m * 4 + 2] = Cl[m * 4 + 3] = 0;
+          }
+          if (Cl2) { Cl2[m * 4] = Cl2[m * 4 + 1] = Cl2[m * 4 + 2] = Cl2[m * 4 + 3] = 0; }
+          if (clipFn && Cl2) clipFn(wx, wz, ex, ez, tr.Lc, tLayer, Cl, Cl2, m * 4, false, hasTunnel, true);
+        }
         m++;
       }
       return m;
     },
     get count() { return trains.length; },
-    _state: () => ({ trains, T, get target() { return target_; } }),
+    _state: () => ({ trains, T, liveMode, liveClosed, get target() { return target_; } }),
   };
 }

@@ -10,7 +10,7 @@ import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVe
 const DATA = '/data/';
 // versió de les dades (canvia a cada compilació): el navegador no pot barrejar dades antigues amb codi nou
 const DATA_V = typeof __DATA_V__ !== 'undefined' ? __DATA_V__ : 'dev'; // (a les captures sense el client de Vite no hi és)
-const dataUrl = (n) => DATA + n + '?v=' + DATA_V;
+const dataUrl = (n) => DATA + n + '?v=' + DATA_V + (n.startsWith('rails.bin') ? '-5' : '');
 const canvas = document.getElementById('scene');
 // mida del llenç (o finestra), mai zero: una pestanya que es carrega amagada o una finestra minimitzada donen 0 × 0, i la
 // relació d'aspecte (0 / 0 = NaN) deixava la càmera i el zoom en NaN per sempre
@@ -1536,6 +1536,8 @@ function carsFrame(now, frozen = false, afterFull = false) {
     alpha: Math.min(1, Math.max(0, (CAR_MPP - cssMpp()) / (CAR_MPP * 0.3))),
     // les capçades dels arbres tapen els vehicles (si l'estil té arbres i n'hi ha l'alçada calculada)
     trees: shared.uTreeOn.value > 0.5 ? { tex: shared.uTreeH.value, rect: shared.uTHRect.value, uv: shared.uTHUV.value, scale: shared.uTreeScale.value } : null,
+    // retall al terme municipal (la mateixa màscara que post.js)
+    mask, size: SIZE,
   });
 }
 function setCars(on) {

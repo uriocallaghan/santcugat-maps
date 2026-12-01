@@ -1,0 +1,163 @@
+// Posició en temps real dels trens de l'FGC (S1 i S2) dins el terme municipal de Sant Cugat del Vallès.
+// Font pública: dadesobertes.fgc.cat (dataset posicionament-dels-trens).
+//
+// Anti-saturació:
+//  - memòria cau compartida a la CDN de Netlify (durable, 20 s): 1 sola petició a FGC cada 20 s per a tots els usuaris;
+//  - filtratge en origen (només línies S1/S2 dins la caixa de les 8 estacions de Sant Cugat);
+//  - silenci nocturn fora de l'horari de servei d'FGC (0 crides a FGC de matinada);
+//  - projecció WGS84 -> coordenades locals (x, z) feta aquí (zero dependències al navegador).
+
+const ALLOWED = /^(https:\/\/(santcugat\.uriocallaghan\.com|([a-z0-9-]+--)?sant-cugat-des-de-dalt\.netlify\.app)|http:\/\/localhost:\d+)$/;
+const cors = (req) => {
+  const o = req.headers.get('origin') || '';
+  return ALLOWED.test(o)
+    ? { 'access-control-allow-origin': o, 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-expose-headers': 'age', vary: 'origin' }
+    : {};
+};
+
+// Caixa de public/data/map.json (EPSG:25831)
+const MIN_E = 416500;
+const MAX_N = 4596500;
+
+// Caixa WGS84 ajustada a les 8 estacions del terme municipal de Sant Cugat:
+// LP (Les Planes), LF (La Floresta), VD (Valldoreix), SC (Sant Cugat Centre),
+// MS (Mira-sol), HG (Hospital General), VO (Volpelleres) i SJ (Sant Joan),
+// amb un marge de ~500 m als extrems per a una entrada/sortida suau.
+const FGC_URL =
+  'https://dadesobertes.fgc.cat/api/explore/v2.1/catalog/datasets/posicionament-dels-trens/records?' +
+  new URLSearchParams({
+    select: 'id,lin,geo_point_2d,dir,origen,desti,estacionat_a,en_hora,tipus_unitat',
+    where: "lin IN ('S1','S2') AND in_bbox(geo_point_2d, 41.422, 2.036, 41.496, 2.098)",
+    limit: '40',
+  }).toString();
+
+// Horari de servei S1/S2 al pas per Sant Cugat (hora local Europe/Madrid):
+//  - dl–dv matinada (nits de dg a dj): aturat de 01:00 a 04:55
+//  - ds–dg matinada (nits de dv i ds): aturat de 03:00 a 04:55
+const madridFmt = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/Madrid',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+export function isFgcServiceOpen(now = new Date()) {
+  const parts = Object.fromEntries(madridFmt.formatToParts(now).map((p) => [p.type, p.value]));
+  const mins = (Number(parts.hour) % 24) * 60 + Number(parts.minute);
+  const weekendMorning = parts.weekday === 'Sat' || parts.weekday === 'Sun';
+  const closeMins = weekendMorning ? 180 : 60; // 03:00 ds/dg, 01:00 dl-dv
+  return !(mins >= closeMins && mins < 295); // reobre a les 04:55
+}
+
+// Projecció WGS84 -> EPSG:25831 (UTM fus 31N, el·lipsoide GRS80; precisió < 1 mm)
+export function wgs84ToLocal(lat, lon) {
+  const a = 6378137.0;
+  const f = 1 / 298.257222101;
+  const k0 = 0.9996;
+  const e2 = f * (2 - f);
+  const ep2 = e2 / (1 - e2);
+  const phi = (lat * Math.PI) / 180;
+  const lam = ((lon - 3) * Math.PI) / 180;
+  const sinP = Math.sin(phi);
+  const cosP = Math.cos(phi);
+  const tanP = Math.tan(phi);
+  const N = a / Math.sqrt(1 - e2 * sinP * sinP);
+  const T = tanP * tanP;
+  const C = ep2 * cosP * cosP;
+  const A = cosP * lam;
+  const e4 = e2 * e2;
+  const e6 = e4 * e2;
+  const M =
+    a *
+    ((1 - e2 / 4 - (3 * e4) / 64 - (5 * e6) / 256) * phi -
+      ((3 * e2) / 8 + (3 * e4) / 32 + (45 * e6) / 1024) * Math.sin(2 * phi) +
+      ((15 * e4) / 256 + (45 * e6) / 1024) * Math.sin(4 * phi) -
+      ((35 * e6) / 3072) * Math.sin(6 * phi));
+  const E =
+    500000 +
+    k0 * N * (A + ((1 - T + C) * A ** 3) / 6 + ((5 - 18 * T + T * T + 72 * C - 58 * ep2) * A ** 5) / 120);
+  const No =
+    k0 *
+    (M +
+      N *
+        tanP *
+        ((A * A) / 2 +
+          ((5 - T + 9 * C + 4 * C * C) * A ** 4) / 24 +
+          ((61 - 58 * T + T * T + 600 * C - 330 * ep2) * A ** 6) / 720));
+  return [Math.round((E - MIN_E) * 10) / 10, Math.round((MAX_N - No) * 10) / 10];
+}
+
+export default async (req) => {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req) });
+  if (req.method !== 'GET') {
+    return new Response(JSON.stringify({ error: 'method' }), {
+      status: 405,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...cors(req) },
+    });
+  }
+
+  const ts = Date.now();
+  if (!isFgcServiceOpen(new Date(ts))) {
+    return new Response(JSON.stringify({ ts, closed: true, trains: [] }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'public, max-age=60',
+        'netlify-cdn-cache-control': 'public, durable, s-maxage=300',
+        ...cors(req),
+      },
+    });
+  }
+
+  try {
+    const r = await fetch(FGC_URL, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) throw new Error(`FGC HTTP ${r.status}`);
+    const data = await r.json();
+    const trains = [];
+    for (const rec of data.results || []) {
+      const p = rec.geo_point_2d;
+      if (!p || typeof p.lat !== 'number' || typeof p.lon !== 'number') continue;
+      const [x, z] = wgs84ToLocal(p.lat, p.lon);
+      if (!Number.isFinite(x) || !Number.isFinite(z)) continue;
+      const lin = String(rec.lin || '').trim();
+      if (lin !== 'S1' && lin !== 'S2') continue;
+      trains.push({
+        id: String(rec.id || '').trim(),
+        lin,
+        x,
+        z,
+        dir: rec.dir === 'D' ? 'D' : 'A',
+        st: String(rec.estacionat_a || '').trim() || null,
+        o: String(rec.origen || '').trim() || null,
+        d: String(rec.desti || '').trim() || null,
+        ok: rec.en_hora !== 'False',
+        u: String(rec.tipus_unitat || '').trim() || null,
+      });
+    }
+    return new Response(JSON.stringify({ ts, closed: false, trains }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'public, max-age=10',
+        'netlify-cdn-cache-control': 'public, durable, s-maxage=20, stale-while-revalidate=40',
+        ...cors(req),
+      },
+    });
+  } catch (err) {
+    return new Response(JSON.stringify({ ts, error: String(err?.message || err), trains: [] }), {
+      status: 502,
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        'netlify-cdn-cache-control': 'public, s-maxage=10',
+        ...cors(req),
+      },
+    });
+  }
+};
+
+export const config = { path: '/api/trens' };

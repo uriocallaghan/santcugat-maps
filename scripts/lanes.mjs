@@ -17,6 +17,8 @@ import zlib from 'node:zlib';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import ClipperLib from 'clipper-lib';
+import sharp from 'sharp';
+import { SIZE as MAP_SIZE } from './config.mjs';
 
 const CLS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'unclassified', 'residential', 'living_street', 'service',
   'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link', 'cycleway'];
@@ -481,7 +483,37 @@ function movesOf(v) {
   return m;
 }
 
+async function filterMuniSegs(segs, OUT) {
+  const maskPath = OUT + 'mask.webp';
+  if (!existsSync(maskPath)) return segs;
+  const { data, info } = await sharp(maskPath).raw().toBuffer({ resolveWithObject: true });
+  const W = info.width, H = info.height, C = info.channels, pad = 40;
+  const offs = [[0, 0], [pad, 0], [-pad, 0], [0, pad], [0, -pad]];
+  const inMask = (x, z) => {
+    for (const [dx, dz] of offs) {
+      const cx = Math.floor(((x + dx) / MAP_SIZE) * W), cz = Math.floor(((z + dz) / MAP_SIZE) * H);
+      if (cx >= 0 && cz >= 0 && cx < W && cz < H && data[(cz * W + cx) * C] > 100) return true;
+    }
+    return false;
+  };
+  const segIn = (s) => {
+    const pts = s.pts;
+    for (let i = 0; i < pts.length; i++) {
+      if (inMask(pts[i][0], pts[i][1])) return true;
+      if (i) {
+        const a = pts[i - 1], b = pts[i], d = Math.hypot(b[0] - a[0], b[1] - a[1]), k = Math.ceil(d / 30);
+        for (let j = 1; j < k; j++) if (inMask(a[0] + ((b[0] - a[0]) * j) / k, a[1] + ((b[1] - a[1]) * j) / k)) return true;
+      }
+    }
+    return false;
+  };
+  const keep = segs.filter(segIn);
+  console.log(`  trànsit: ${keep.length} de ${segs.length} trams dins del terme municipal (+${pad} m de marge; ${segs.length - keep.length} fora descartats)`);
+  return keep;
+}
+
 export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = null, tunnels = []) {
+  segs = await filterMuniSegs(segs, OUT);
   const ASP = rings && rings.length ? asphaltIndex(rings) : null;
   markRoundabouts(segs);
   const BAYS = await parkingBays();

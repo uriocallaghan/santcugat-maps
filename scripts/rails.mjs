@@ -171,6 +171,26 @@ export async function buildRails(input, OUT) {
     hasIn.add(j * 2 + e2);
     nTun++;
   }
+  // 4c) neteja de bifurcacions: descarta branques curtes sense sortida (p. ex. un canvi d'agulles en contra-sentit com
+  // el de Sant Cugat Centre) quan hi ha una continuació real, i propaga s1 a trams exclusius de la S1 (com l'entrada de Mira-sol)
+  const isDeadStub = (code) => {
+    const u = chains[code >> 1], outE = (code & 1) ? 0 : 1;
+    return u.len < 200 && u.next[outE].length === 0;
+  };
+  for (const c of chains) for (const end of [0, 1]) {
+    if (c.next[end].length > 1) {
+      const alive = c.next[end].filter((code) => !isDeadStub(code));
+      if (alive.length) c.next[end] = alive;
+    }
+  }
+  // propaga s1 a trams que només reben trens de la S1 (p. ex. el connector de baixada Mira-sol → Sant Cugat Centre)
+  for (let pass = 0; pass < 2; pass++) {
+    const preds = chains.map(() => []);
+    chains.forEach((c, i) => { if (c.len < 3) return; for (const list of c.next) for (const code of list) preds[code >> 1].push(i); });
+    chains.forEach((c, i) => {
+      if (!c.s1 && c.len > 3 && preds[i].length > 0 && preds[i].every((p) => chains[p].s1)) c.s1 = true;
+    });
+  }
   // 5) parades: centre de cada andana projectat sobre les vies a menys de 5 m de la vora
   const stops = [];
   for (const pl of input.platforms) {
@@ -200,17 +220,287 @@ export async function buildRails(input, OUT) {
     if (last && last[0] === s[0] && s[1] - last[1] < 60) { if (s[2] > last[2]) { last[2] = s[2]; } continue; }
     st.set(st.size, s); last = s;
   }
+  // 6) taulers de pont (vies de tren elevades, passos inferiors sota via i passeres que creuen carrers o vies)
+  // Fusionem només segments paral·lels costat a costat (mateix tram longitudinal, mai encadenats al llarg d'una corba)
+  const decks = [];
+  const mergeDecks = (segs, maxLat) => {
+    segs.sort((a, b) => Math.hypot(b.bx - b.ax, b.bz - b.az) - Math.hypot(a.bx - a.ax, a.bz - a.az));
+    const used = new Uint8Array(segs.length);
+    const out = [];
+    for (let i = 0; i < segs.length; i++) {
+      if (used[i]) continue;
+      used[i] = 1;
+      const s0 = segs[i];
+      const dx = s0.bx - s0.ax, dz = s0.bz - s0.az, L = Math.hypot(dx, dz);
+      if (L < 1) continue;
+      const ux = dx / L, uz = dz / L, nx = -uz, nz = ux;
+      let uMin = 0, uMax = L, vMin = -s0.hw, vMax = s0.hw;
+      // busca segments paral·lels superposats sobre el tram original [0, L] (via doble)
+      for (let j = i + 1; j < segs.length; j++) {
+        if (used[j]) continue;
+        const s1 = segs[j];
+        if (s1.layer !== s0.layer || s1.kind !== s0.kind) continue;
+        const dx1 = s1.bx - s1.ax, dz1 = s1.bz - s1.az, L1 = Math.hypot(dx1, dz1);
+        if (L1 < 1) continue;
+        if (Math.abs((dx1 * ux + dz1 * uz) / L1) < 0.95) continue;
+        const ua = (s1.ax - s0.ax) * ux + (s1.az - s0.az) * uz;
+        const ub = (s1.bx - s0.ax) * ux + (s1.bz - s0.az) * uz;
+        const va = (s1.ax - s0.ax) * nx + (s1.az - s0.az) * nz;
+        const vb = (s1.bx - s0.ax) * nx + (s1.bz - s0.az) * nz;
+        const loU = Math.min(ua, ub), hiU = Math.max(ua, ub);
+        const ov = Math.min(hiU, L) - Math.max(loU, 0);
+        if (ov < Math.min(L, L1) * 0.3) continue; // ha de ser costat a costat, no encadenat en corba
+        const midV = (va + vb) / 2;
+        if (Math.abs(midV - (vMin + vMax) / 2) > maxLat || Math.abs(va - vb) > 2.2) continue;
+        if (ov >= L1 * 0.65) used[j] = 1; // si els vèrtexs de les dues vies van esglaonats, no deixem la meitat òrfena
+        uMin = Math.min(uMin, Math.max(-2, loU)); uMax = Math.max(uMax, Math.min(L + 2, hiU));
+        vMin = Math.min(vMin, Math.min(va, vb) - s1.hw);
+        vMax = Math.max(vMax, Math.max(va, vb) + s1.hw);
+      }
+      const vMid = (vMin + vMax) / 2, hw = Math.min(8.5, (vMax - vMin) / 2);
+      const x0 = s0.ax + ux * uMin + nx * vMid, z0 = s0.az + uz * uMin + nz * vMid;
+      const x1 = s0.ax + ux * uMax + nx * vMid, z1 = s0.az + uz * uMax + nz * vMid;
+      out.push([Math.round(x0 * 10) / 10, Math.round(z0 * 10) / 10, Math.round(x1 * 10) / 10, Math.round(z1 * 10) / 10, Math.round(hw * 10) / 10, s0.layer, s0.kind]);
+    }
+    return out;
+  };
+  const addChords = (out, pts, hw, layer, kind, minChord = 4) => {
+    let k0 = 0;
+    for (let k = 1; k < pts.length; k++) {
+      const [ax, az] = pts[k0], [bx, bz] = pts[k];
+      const d = Math.hypot(bx - ax, bz - az);
+      if (d >= minChord || k === pts.length - 1) {
+        if (d >= 0.5) out.push({ ax, az, bx, bz, hw, layer, kind });
+        k0 = k;
+      }
+    }
+  };
+  const railBridgeSegs = [];
+  for (const l of input.lines) {
+    if (l.service || l.layer <= 0 || l.pts.length < 2) continue;
+    addChords(railBridgeSegs, l.pts, 3.45, l.layer, 0, 5);
+  }
+  decks.push(...mergeDecks(railBridgeSegs, 10.0));
+
+  // passos inferiors de carrer (layer < 0) sota vies de tren a nivell (layer = 0): ex. Valldoreix, Mira-sol.
+  // Es marquen amb layer = 1 perquè la via és físicament per sobre del carrer (també als trams d'accés layer = 0)
+  try {
+    const { RAW } = await import('./config.mjs');
+    const segInt = (ax, az, bx, bz, cx, cz, dx, dz) => {
+      const rx = bx - ax, rz = bz - az, sx = dx - cx, sz = dz - cz, den = rx * sz - rz * sx;
+      if (Math.abs(den) < 1e-9) return false;
+      const t = ((cx - ax) * sz - (cz - az) * sx) / den, u = ((cx - ax) * rz - (cz - az) * rx) / den;
+      return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+    };
+    const lin = existsSync(RAW + 'lanes_in.json') ? JSON.parse(await fs.readFile(RAW + 'lanes_in.json', 'utf8')) : null;
+    if (lin) {
+      const underSegs = lin.segs.filter((s) => s.layer < 0 && s.pts?.length > 1);
+      const overUnderSegs = [];
+      for (const l of input.lines) {
+        if (l.service || l.layer !== 0 || l.pts.length < 2) continue;
+        for (let i = 0; i + 1 < l.pts.length; i++) {
+          const [ax, az] = l.pts[i], [bx, bz] = l.pts[i + 1];
+          const x0 = Math.min(ax, bx) - 10, x1 = Math.max(ax, bx) + 10, z0 = Math.min(az, bz) - 10, z1 = Math.max(az, bz) + 10;
+          let hit = false;
+          for (const u of underSegs) {
+            for (let k = 0; k + 1 < u.pts.length; k++) {
+              const [cx, cz] = u.pts[k], [dx, dz] = u.pts[k + 1];
+              if (Math.max(cx, dx) < x0 || Math.min(cx, dx) > x1 || Math.max(cz, dz) < z0 || Math.min(cz, dz) > z1) continue;
+              if (segInt(ax, az, bx, bz, cx, cz, dx, dz)) { hit = true; break; }
+            }
+            if (hit) break;
+          }
+          if (hit) overUnderSegs.push({ ax, az, bx, bz, hw: 3.45, layer: 1, kind: 0 });
+        }
+      }
+      decks.push(...mergeDecks(overUnderSegs, 10.0));
+    }
+    // passeres de vianants / bicis: NOMÉS les que creuen efectivament un carrer o una via de tren per sota
+    // (evita falsos positius amb voreres elevades paral·leles o passeres de parc sobre rieres)
+    if (existsSync(RAW + 'osm_paths.json') && existsSync(OUT + 'map.json')) {
+      const proj4 = (await import('proj4')).default;
+      proj4.defs('EPSG:25831', '+proj=utm +zone=31 +ellps=GRS80 +units=m +no_defs');
+      const map = JSON.parse(await fs.readFile(OUT + 'map.json', 'utf8'));
+      const { minE, maxN } = map.bbox;
+      const toP = (g) => { const [e, n] = proj4('EPSG:4326', 'EPSG:25831', [g.lon, g.lat]); return [e - minE, maxN - n]; };
+      const osm = [
+        ...(existsSync(RAW + 'osm.json') ? JSON.parse(await fs.readFile(RAW + 'osm.json', 'utf8')).elements : []),
+        ...JSON.parse(await fs.readFile(RAW + 'osm_paths.json', 'utf8')).elements,
+      ];
+      const FB_W = { footway: 2.4, path: 2.0, cycleway: 2.6, steps: 2.2, pedestrian: 4.5 };
+      const seenFb = new Set();
+      const fbSegs = [];
+      const roadSegs = lin ? lin.segs.filter((s) => s.pts?.length > 1) : [];
+      for (const e of osm) {
+        if (e.type !== 'way' || seenFb.has(e.id) || !e.tags || !e.geometry || e.geometry.length < 2) continue;
+        seenFb.add(e.id);
+        const t = e.tags;
+        if (!FB_W[t.highway]) continue;
+        if (!((t.bridge && t.bridge !== 'no') || +t.layer > 0)) continue;
+        const pts = e.geometry.filter(Boolean).map(toP);
+        const ly = Math.max(1, +t.layer || 1);
+        const hw = Math.min(3.2, Math.max(1.2, (parseFloat(t.width) || FB_W[t.highway]) / 2 + 0.3));
+        const waySegs = [];
+        let wayCrosses = false;
+        for (let i = 0; i + 1 < pts.length; i++) {
+          const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+          const L = Math.hypot(bx - ax, bz - az);
+          if (L < 1) continue;
+          waySegs.push({ ax, az, bx, bz, hw, layer: ly, kind: 1 });
+          if (wayCrosses) continue;
+          const ux = (bx - ax) / L, uz = (bz - az) / L;
+          const x0 = Math.min(ax, bx), x1 = Math.max(ax, bx), z0 = Math.min(az, bz), z1 = Math.max(az, bz);
+          // comprova si aquesta passera creua (no paral·lel) una via de tren o un carrer inferior
+          for (const rl of input.lines) {
+            if (rl.layer >= ly) continue;
+            for (let k = 0; k + 1 < rl.pts.length; k++) {
+              const [cx, cz] = rl.pts[k], [dx, dz] = rl.pts[k + 1];
+              if (Math.max(cx, dx) < x0 || Math.min(cx, dx) > x1 || Math.max(cz, dz) < z0 || Math.min(cz, dz) > z1) continue;
+              const rlL = Math.hypot(dx - cx, dz - cz) || 1;
+              if (Math.abs((ux * (dx - cx) + uz * (dz - cz)) / rlL) > 0.85) continue;
+              if (segInt(ax, az, bx, bz, cx, cz, dx, dz)) { wayCrosses = true; break; }
+            }
+            if (wayCrosses) break;
+          }
+          if (!wayCrosses) for (const rs of roadSegs) {
+            if (rs.layer >= ly) continue;
+            for (let k = 0; k + 1 < rs.pts.length; k++) {
+              const [cx, cz] = rs.pts[k], [dx, dz] = rs.pts[k + 1];
+              if (Math.max(cx, dx) < x0 || Math.min(cx, dx) > x1 || Math.max(cz, dz) < z0 || Math.min(cz, dz) > z1) continue;
+              const rL = Math.hypot(dx - cx, dz - cz) || 1;
+              if (Math.abs((ux * (dx - cx) + uz * (dz - cz)) / rL) > 0.85) continue;
+              if (segInt(ax, az, bx, bz, cx, cz, dx, dz)) { wayCrosses = true; break; }
+            }
+            if (wayCrosses) break;
+          }
+        }
+        if (wayCrosses) fbSegs.push(...waySegs);
+      }
+      decks.push(...mergeDecks(fbSegs, 3.0));
+    }
+  } catch (e) { console.warn('  ponts opcionals a rails.mjs:', e?.message || e); }
+
+  // 7) qui tapa qui (src/occlusion.js): cada tram de via tal com es dibuixa, amb la seva capa d'OSM (no la de la cadena
+  // sencera), i cada calçada elevada (layer > 0) a prop de la via, amb l'amplada real. Al visor, cap vehicle es dibuixa
+  // damunt d'una via que no sigui estrictament per sota seu (a Sant Cugat no hi ha passos a nivell), i cap tren damunt
+  // d'una calçada que el creua per sobre.
+  // Format: [tipus (0 via, 1 calçada), capa, mitja amplada (dm), x0, z0, x1, z1, …] (coordenades en dm)
+  const occ = [];
+  {
+    const dp = (P, tol) => {
+      if (P.length < 3) return P;
+      const keep = new Uint8Array(P.length); keep[0] = keep[P.length - 1] = 1;
+      const st = [[0, P.length - 1]];
+      while (st.length) {
+        const [a, b] = st.pop();
+        let md = -1, mi = -1;
+        for (let i = a + 1; i < b; i++) { const d = ptSeg(P[i], P[a], P[b])[0]; if (d > md) { md = d; mi = i; } }
+        if (md > tol) { keep[mi] = 1; st.push([a, mi], [mi, b]); }
+      }
+      return P.filter((_, i) => keep[i]);
+    };
+    const enc = (kind, layer, hw, P) => {
+      // (simplificat a 25 cm i eixamplat el mateix: cap píxel de l'esplanada no en queda fora, i a les corbes un vehicle
+      // no té mai més trams a prop dels que el shader pot rebre)
+      const S = dp(P, 0.25);
+      if (S.length < 2) return;
+      occ.push([kind, layer, Math.round((hw + 0.25) * 10), ...S.flatMap((p) => [Math.round(p[0] * 10), Math.round(p[1] * 10)])]);
+    };
+    const { RAW } = await import('./config.mjs');
+    const segs = existsSync(RAW + 'lanes_in.json') ? JSON.parse(await fs.readFile(RAW + 'lanes_in.json', 'utf8')).segs : [];
+    // vies: l'esplanada es dibuixa de 6,2 m (build-map.mjs); se'n cobreix 6,6 perquè no en sobresurti cap píxel
+    const RHW = 3.3;
+    const railPts = [];
+    // extrem solt d'una via (sense cap altra via a tocar): la boca d'un túnel. Si hi acaba a sota d'un carrer que passa
+    // per damunt de la boca (la Floresta), la via s'escurça fins on surt de sota la calçada (i els girs de la cruïlla):
+    // allà el carrer és a dalt
+    const onRoad = (p, ly) => segs.some((s) => {
+      if (s.layer < ly || !s.pts || s.pts.length < 2) return false;
+      const lo = s.lo ?? -s.hw, hi = s.hi ?? s.hw, off = (lo + hi) / 2, half = (hi - lo) / 2 + 3; // (+3 m: els girs de la cruïlla)
+      for (let i = 0; i + 1 < s.pts.length; i++) {
+        const a = s.pts[i], b = s.pts[i + 1];
+        if (Math.abs(p[0] - a[0]) > 60 && Math.abs(p[0] - b[0]) > 60) continue;
+        if (Math.abs(p[1] - a[1]) > 60 && Math.abs(p[1] - b[1]) > 60) continue;
+        const dx = b[0] - a[0], dz = b[1] - a[1], L = Math.hypot(dx, dz) || 1, nx = -dz / L, nz = dx / L;
+        if (ptSeg(p, [a[0] + nx * off, a[1] + nz * off], [b[0] + nx * off, b[1] + nz * off])[0] < half) return true;
+      }
+      return false;
+    });
+    const loose = (l, end) => {
+      const p = end ? l.pts[l.pts.length - 1] : l.pts[0];
+      return !input.lines.some((o) => o !== l && o.pts.some((q, i) => i + 1 < o.pts.length && ptSeg(p, q, o.pts[i + 1])[0] < 1.0));
+    };
+    let nTrim = 0;
+    for (const l of input.lines) {
+      if (l.pts.length < 2) continue;
+      let P = l.pts;
+      for (const end of [0, 1]) {
+        if (!loose(l, end)) continue;
+        const Q = end ? P.slice().reverse() : P;
+        // tot el tall transversal de l'esplanada fora de qualsevol calçada que no sigui per sota de la via
+        const OFFS = []; for (let o = -RHW - 0.25; o <= RHW + 0.26; o += 0.5) OFFS.push(o);
+        const covered = (p, d) => OFFS.some((o) => onRoad([p[0] - d[1] * o - d[0] * 0.5, p[1] + d[0] * o - d[1] * 0.5], l.layer));
+        let s = 0, cut = null;
+        outer: for (let i = 0; i + 1 < Q.length; i++) {
+          const a = Q[i], b = Q[i + 1], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          if (L < 1e-6) continue;
+          const d = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+          for (let t = 0; t <= L; t += 0.5) {
+            const p = [a[0] + d[0] * t, a[1] + d[1] * t];
+            if (!covered(p, d)) { if (s + t > 0) cut = { i, p }; break outer; }
+          }
+          s += L;
+          if (s > 40) break;
+        }
+        if (cut) {
+          const R = [cut.p, ...Q.slice(cut.i + 1)];
+          // (0,5 m enrere: els rectangles del shader s'allarguen 40 cm pels extrems)
+          const d0 = [R[1][0] - R[0][0], R[1][1] - R[0][1]], dl = Math.hypot(d0[0], d0[1]) || 1;
+          R[0] = [R[0][0] + (d0[0] / dl) * 0.5, R[0][1] + (d0[1] / dl) * 0.5];
+          P = end ? R.reverse() : R;
+          nTrim++;
+        }
+      }
+      if (P.length >= 2 && lenOf(P) > 0.5) enc(0, l.layer, RHW, P);
+      for (const p of l.pts) railPts.push(p);
+    }
+    if (nTrim) console.log(`  ocultació: ${nTrim} boques de túnel sota un carrer`);
+    // calçades elevades a menys de 40 m d'una via (data-raw/lanes_in.json: hw/lo/hi, eix i vores)
+    try {
+      if (segs.length) {
+        const G = new Set();
+        for (const p of railPts) for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) G.add((Math.floor(p[0] / 40) + dx) + ',' + (Math.floor(p[1] / 40) + dz));
+        let nR = 0;
+        for (const s of segs) {
+          if (!(s.layer > 0) || !s.pts || s.pts.length < 2) continue;
+          if (!s.pts.some((p) => G.has(Math.floor(p[0] / 40) + ',' + Math.floor(p[1] / 40)))) continue;
+          const lo = s.lo ?? -s.hw, hi = s.hi ?? s.hw, off = (lo + hi) / 2;
+          // eix desplaçat (si la calçada no és simètrica respecte de la línia d'OSM)
+          const P = Math.abs(off) < 0.05 ? s.pts : s.pts.map((b, i) => {
+            const a = s.pts[Math.max(0, i - 1)], c = s.pts[Math.min(s.pts.length - 1, i + 1)];
+            const dx = c[0] - a[0], dz = c[1] - a[1], L = Math.hypot(dx, dz) || 1;
+            return [b[0] - (dz / L) * off, b[1] + (dx / L) * off];
+          });
+          enc(1, s.layer, (hi - lo) / 2 + 0.3, P);
+          nR++;
+        }
+        console.log(`  ocultació: ${occ.length - nR} trams de via i ${nR} calçades elevades sobre la via`);
+      }
+    } catch (e) { console.warn('  ocultació (calçades):', e?.message || e); }
+  }
   const out = {
-    v: 1,
+    v: 2,
+    occ,
     tracks: chains.map((c) => ({ p: c.pts.flatMap((q) => [Math.round(q[0] * 20), Math.round(q[1] * 20)]), d: c.dir, l: c.layer, n: c.next, s1: c.s1 ? 1 : 0, h: c.hidden ? 1 : 0 })),
     stops: [...st.values()],
+    decks,
   };
   const json = Buffer.from(JSON.stringify(out));
   await fs.writeFile(OUT + 'rails.bin', json);
   const gz = zlib.gzipSync(json, { level: 9 });
   await fs.writeFile(OUT + 'rails.bin.gz', gz);
   const km = chains.reduce((a, c) => a + c.len, 0) / 1000;
-  console.log(`  trens: ${chains.length} vies FGC (${km.toFixed(1)} km, ${nDouble} amb sentit de via doble), ${nSw} canvis d'agulles, ${nTun} túnels, ${st.size} parades; rails.bin ${(gz.length / 1e3).toFixed(0)} KB gzip`);
+  console.log(`  trens: ${chains.length} vies FGC (${km.toFixed(1)} km, ${nDouble} amb sentit de via doble), ${nSw} canvis d'agulles, ${nTun} túnels, ${st.size} parades, ${decks.length} taulers de pont; rails.bin ${(gz.length / 1e3).toFixed(0)} KB gzip`);
 }
 
 // ús directe: refà les vies a partir de data-raw/rails_in.json
