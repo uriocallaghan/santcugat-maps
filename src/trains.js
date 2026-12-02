@@ -129,9 +129,9 @@ export function createTrains() {
   let liveClosed = false;
   let liveFails = 0;
   let liveTimer = null;
-  let lastFetchTs = 0;
   let lastUpdateTs = 0;
   let polling = false;
+  let gen = 0; // s'incrementa a reset(): una resposta d'abans del reset no fa res
   let started = false;
 
   // ---------- un tren ----------
@@ -457,8 +457,8 @@ export function createTrains() {
   async function pollLive() {
     if (!LIVE_ENABLED || !T || polling) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    // si el trànsit està desactivat o el zoom és llunyà (> 30 s sense dibuixar), atura el polling fins que tornin a ser visibles
-    if (lastUpdateTs && Date.now() - lastUpdateTs > 30000) return;
+    // ningú no mira els trens (trànsit desactivat, zoom llunyà o encara no dibuixats): no preguntem; update() ho reprèn
+    if (!lastUpdateTs || Date.now() - lastUpdateTs > 30000) return;
     // silenci nocturn: cap crida a /api/trens fora de l'horari FGC; els últims trens s'esvaeixen suaument
     if (!isFgcServiceOpen()) {
       liveClosed = true;
@@ -468,13 +468,15 @@ export function createTrains() {
       return;
     }
     polling = true;
-    lastFetchTs = Date.now();
+    const myGen = gen;
     try {
       const r = await fetch('/api/trens', { headers: { accept: 'application/json' } });
+      if (myGen !== gen) return; // (reset() mentre esperàvem: ni s'aplica ni es reprograma)
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       // antiguitat de la resposta a la CDN (capçalera Age) + antiguitat de les posicions quan les vam rebre d'FGC
       const cdnAge = Math.max(0, Math.min(300, Number(r.headers?.get?.('age')) || 0));
       const data = await r.json();
+      if (myGen !== gen) return;
       const srcAge = Number.isFinite(data.now) && Number.isFinite(data.ts) ? Math.max(0, (data.now - data.ts) / 1000) : 0;
       liveFails = 0;
       lastAge = srcAge + cdnAge;
@@ -485,6 +487,7 @@ export function createTrains() {
       else if (Number.isFinite(data.next) && Number.isFinite(data.now)) wait = Math.max(8000, Math.min(60000, data.next - data.now - cdnAge * 1000 + 2000));
       schedulePoll(wait);
     } catch (err) {
+      if (myGen !== gen) return;
       liveFails++;
       // després de 2 errors seguits, cau silenciosament a la simulació fins que torni la xarxa
       if (liveFails >= 2 && liveMode) {
@@ -496,7 +499,7 @@ export function createTrains() {
       const backoff = Math.min(120000, POLL_MS * Math.pow(1.5, Math.min(liveFails, 5)));
       schedulePoll(backoff);
     } finally {
-      polling = false;
+      if (myGen === gen) polling = false;
     }
   }
 
@@ -737,7 +740,7 @@ export function createTrains() {
     if (g) {
       const err = signedTrackDist(tr, g.ti, g.s);
       if (!Number.isNaN(err)) {
-        if (g.dwell > 0 && err < 160) {
+        if (g.dwell > 0 && err < 160 && err > -15) {
           // el previst és aturat a l'andana: frena suaument fins al seu punt i s'hi queda retingut
           if (err <= 4) {
             if (tr.v < 0.25) {
@@ -894,15 +897,17 @@ export function createTrains() {
       rkey = '';
       if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
       lastUpdateTs = 0;
-      lastFetchTs = 0;
+      gen++;
+      polling = false;
     },
     update(dt, view, halfW, halfH) {
       if (!T) return;
       if (LIVE_ENABLED) {
         const now = Date.now();
-        const wasIdle = !lastUpdateTs || now - lastUpdateTs > 30000;
         lastUpdateTs = now;
-        if (wasIdle && !polling && !liveTimer && now - lastFetchTs >= POLL_MS) pollLive();
+        // mentre es dibuixen trens hi ha d'haver sempre una petició en curs o programada; si no n'hi ha cap (s'havia
+        // aturat perquè ningú no mirava, o és el primer fotograma), es reprèn ara mateix
+        if (!polling && !liveTimer) pollLive();
         for (const tr of trains) {
           const g = tr.ghost;
           if (!g) continue;

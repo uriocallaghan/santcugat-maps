@@ -119,18 +119,27 @@ export default async (req) => {
   }
 
   try {
-    const opts = { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(5000) };
-    const r = await fetch(FGC_URL, opts);
-    if (!r.ok) throw new Error(`FGC HTTP ${r.status}`);
-    const data = await r.json();
-    // (després de les posicions, mai abans: si FGC publica entremig, l'hora és la de la captura nova i el previst
-    // queda una mica enrere, que és millor que no pas 2 min avançat)
-    const meta = await fetch(FGC_META_URL, { headers: opts.headers, signal: AbortSignal.timeout(3000) })
-      .then((m) => (m.ok ? m.json() : null))
-      .catch(() => null);
+    const opts = () => ({ headers: { accept: 'application/json' }, signal: AbortSignal.timeout(5000) });
+    const getProcessed = () =>
+      fetch(FGC_META_URL, opts())
+        .then((m) => (m.ok ? m.json() : null))
+        .then((m) => Date.parse(m?.metas?.default?.data_processed || ''))
+        .catch(() => NaN);
+    const getRecords = async () => {
+      const r = await fetch(FGC_URL, opts());
+      if (!r.ok) throw new Error(`FGC HTTP ${r.status}`);
+      return r.json();
+    };
+    // l'hora de la captura es llegeix abans i després de les posicions: si FGC n'ha publicat una de nova entremig, no
+    // sabríem de quina són les posicions (i el previst aniria 2 min desfasat). En aquest cas, es tornen a demanar.
+    // (en sèrie, no en paral·lel: si no, les posicions podrien ser anteriors a la primera lectura de l'hora)
+    const before = await getProcessed();
+    let data = await getRecords();
+    let processed = await getProcessed();
+    if (Number.isFinite(before) && Number.isFinite(processed) && before !== processed) data = await getRecords();
+    else if (!Number.isFinite(before)) processed = NaN; // (sense la lectura d'abans no podem garantir-ho)
     const now = Date.now();
     // hora de la captura (si no hi ha metadades: desconeguda; suposem mig període)
-    const processed = Date.parse(meta?.metas?.default?.data_processed || '');
     const dataTs = Number.isFinite(processed) && processed <= now + 5000 ? processed - SAMPLE_LEAD_MS : now - PERIOD_MS / 2;
     // propera captura esperada: si ja hauria d'haver arribat (FGC va tard), tornem a mirar d'aquí a poc
     let next = (Number.isFinite(processed) ? processed : now) + PERIOD_MS + 3000;
