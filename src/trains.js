@@ -29,9 +29,11 @@ const STATIONS = {
   SJ: [6402, 2918, 25], // Sant Joan
 };
 
-// Horari de servei S1/S2 al pas per Sant Cugat (Europe/Madrid):
-//  - dl–dv matinada (nits de dg a dj): aturat de 01:00 a 04:55
-//  - ds–dg matinada (nits de dv i ds): aturat de 03:00 a 04:55
+// Horari de servei S1/S2 al pas per Sant Cugat (hora local Europe/Madrid), segons el GTFS d'FGC (desembre 2026):
+//  - feiners: darrer tren ~00:35 (01:04 la nit de dg a dl) i primer a les 04:32
+//  - dissabtes, diumenges i festius: darrer a les 02:46 i primer a les 05:19
+// Com que els festius cauen qualsevol dia, el silenci és només la franja en què no hi passa cap tren cap nit: de 03:10
+// a 04:20 (abans, de 01:00 a 04:55 els feiners: s'amagaven els primers trens del matí i els de les nits de festiu).
 const madridFmt = typeof Intl !== 'undefined'
   ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Madrid', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
   : null;
@@ -40,9 +42,7 @@ function isFgcServiceOpen(now = new Date()) {
   if (!madridFmt) return true;
   const parts = Object.fromEntries(madridFmt.formatToParts(now).map((p) => [p.type, p.value]));
   const mins = (Number(parts.hour) % 24) * 60 + Number(parts.minute);
-  const weekendMorning = parts.weekday === 'Sat' || parts.weekday === 'Sun';
-  const closeMins = weekendMorning ? 180 : 60;
-  return !(mins >= closeMins && mins < 295);
+  return !(mins >= 190 && mins < 260);
 }
 
 export function parseRails(buf) {
@@ -123,7 +123,7 @@ export function createTrains() {
   // ---------- estat de sincronització en temps real ----------
   const LIVE_ENABLED = !XO.simTrains && typeof fetch === 'function';
   const POLL_MS = 20000;
-  const MAX_PREDICT_S = 300; // més enllà, la posició d'FGC és massa vella per avançar-la
+  const MAX_PREDICT_S = 360; // més enllà (FGC s'ha saltat més d'una captura), la posició és massa vella per avançar-la
   let lastAge = 0;
   let liveMode = LIVE_ENABLED; // false només si cau a simulació per errors repetits
   let liveClosed = false;
@@ -346,9 +346,20 @@ export function createTrains() {
       const dw = (STATIONS[rec.st]?.[2] ?? 25) * 0.5;
       g.dwell = dw; g.stopAt = snap.stopCenter; g.stopDwell = dw;
     }
-    let left = Math.min(Math.max(0, ageS), MAX_PREDICT_S);
-    while (left > 1e-3) { const h = Math.min(0.25, left); advance(g, h, true); left -= h; }
+    const now = Date.now();
+    g.dataTs = now - ageS * 1000; // hora de la captura d'FGC
+    g.t = g.dataTs; // hora que representa el previst (avança amb el rellotge real: catchUp)
+    catchUp(g, now);
     return g;
+  }
+
+  // avança el previst fins a l'hora real now (també després d'estar en segon pla o allunyats, sense fotogrames)
+  function catchUp(g, now) {
+    let left = Math.min((now - g.t) / 1000, MAX_PREDICT_S);
+    // (pas de 0,5 s en els avançaments llargs: la mateixa precisió i la meitat de càlcul)
+    const H0 = left > 5 ? 0.5 : 0.25;
+    while (left > 1e-3) { const h = Math.min(H0, left); advance(g, h, true); left -= h; }
+    g.t = now;
   }
 
   // aplica una captura de /api/trens. ageS: antiguitat de les posicions (rellotge de l'FGC + memòria cau de la CDN)
@@ -361,7 +372,8 @@ export function createTrains() {
       trains.length = 0;
       liveMode = true;
     }
-    const list = Array.isArray(payload.trains) ? payload.trains : [];
+    // dades massa velles (FGC encallat): millor cap tren que no pas trens inventats
+    const list = Array.isArray(payload.trains) && ageS <= MAX_PREDICT_S ? payload.trains : [];
     const seen = new Set();
     const dataTs = now - ageS * 1000;
 
@@ -369,7 +381,7 @@ export function createTrains() {
       if (!rec || !rec.id) continue;
       const existing = trains.find((t) => t.liveId === rec.id);
       // la mateixa captura que ja tenim (l'FGC publica cada ~2 min i en preguntem més sovint): res a fer
-      if (existing && payload.ts && existing.snapTs === payload.ts) { existing.lastSeen = now; seen.add(rec.id); continue; }
+      if (existing && payload.ts && existing.snapTs === payload.ts && existing.ghost) { existing.lastSeen = now; seen.add(rec.id); continue; }
       const snap = snapLive(rec);
       if (!snap) continue;
       seen.add(rec.id);
@@ -387,6 +399,7 @@ export function createTrains() {
 
       if (existing) {
         existing.lastSeen = now;
+        existing.fadeOut = false; // (havia desaparegut un moment de l'API i hi torna)
         existing.snapTs = payload.ts;
         existing.lastSnap = { ti: snap.ti, sg: snap.sg, s: snap.s, st: rec.st || null, ts: dataTs };
         existing.speed = speed;
@@ -438,7 +451,7 @@ export function createTrains() {
   function schedulePoll(delayMs) {
     if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
     if (!LIVE_ENABLED) return;
-    liveTimer = setTimeout(pollLive, delayMs);
+    liveTimer = setTimeout(() => { liveTimer = null; pollLive(); }, delayMs);
   }
 
   async function pollLive() {
@@ -495,8 +508,8 @@ export function createTrains() {
         if (document.hidden) {
           if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
         } else {
-          const elapsed = Date.now() - lastFetchTs;
-          schedulePoll(elapsed >= POLL_MS ? 200 : POLL_MS - elapsed);
+          // en tornar (p. ex. desbloquejar el mòbil a l'andana): pregunta de seguida (la CDN ho fa barat)
+          schedulePoll(200);
         }
       });
     }
@@ -779,10 +792,7 @@ export function createTrains() {
   function step(dt) {
     const now = Date.now();
     holds();
-    for (const tr of trains) {
-      if (tr.ghost) advance(tr.ghost, dt, true);
-      advance(tr, dt);
-    }
+    for (const tr of trains) advance(tr, dt);
     // poses i desaparicions
     for (let k = trains.length - 1; k >= 0; k--) {
       const tr = trains[k], t = T[tr.ti];
@@ -893,6 +903,18 @@ export function createTrains() {
         const wasIdle = !lastUpdateTs || now - lastUpdateTs > 30000;
         lastUpdateTs = now;
         if (wasIdle && !polling && !liveTimer && now - lastFetchTs >= POLL_MS) pollLive();
+        for (const tr of trains) {
+          const g = tr.ghost;
+          if (!g) continue;
+          if (now - g.dataTs > MAX_PREDICT_S * 1000) { tr.ghost = null; tr.liveHeld = false; tr.fadeOut = true; continue; }
+          const lag = now - g.t;
+          catchUp(g, now);
+          // tornem d'un buit llarg (segon pla, zoom llunyà): si el visible ha quedat lluny del previst, el col·loquem
+          if (lag > 2000) {
+            const d = signedTrackDist(tr, g.ti, g.s);
+            if (Number.isNaN(d) || Math.abs(d) > 650) placeAtGhost(tr, g);
+          }
+        }
       }
       if (!liveMode) setRegion(view, halfW, halfH);
       vis[0] = view.x - halfW; vis[1] = view.z - halfH; vis[2] = view.x + halfW; vis[3] = view.z + halfH;

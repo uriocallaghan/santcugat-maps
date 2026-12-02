@@ -39,9 +39,11 @@ const FGC_META_URL = 'https://dadesobertes.fgc.cat/api/explore/v2.1/catalog/data
 const SAMPLE_LEAD_MS = 4000;
 const PERIOD_MS = 120000;
 
-// Horari de servei S1/S2 al pas per Sant Cugat (hora local Europe/Madrid):
-//  - dl–dv matinada (nits de dg a dj): aturat de 01:00 a 04:55
-//  - ds–dg matinada (nits de dv i ds): aturat de 03:00 a 04:55
+// Horari de servei S1/S2 al pas per Sant Cugat (hora local Europe/Madrid), segons el GTFS d'FGC (desembre 2026):
+//  - feiners: darrer tren ~00:35 (01:04 la nit de dg a dl) i primer a les 04:32
+//  - dissabtes, diumenges i festius: darrer a les 02:46 i primer a les 05:19
+// Com que els festius cauen qualsevol dia, el silenci és només la franja en què no hi passa cap tren cap nit: de 03:10
+// a 04:20 (abans, de 01:00 a 04:55 els feiners: s'amagaven els primers trens del matí i els de les nits de festiu).
 const madridFmt = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Europe/Madrid',
   weekday: 'short',
@@ -53,9 +55,7 @@ const madridFmt = new Intl.DateTimeFormat('en-GB', {
 export function isFgcServiceOpen(now = new Date()) {
   const parts = Object.fromEntries(madridFmt.formatToParts(now).map((p) => [p.type, p.value]));
   const mins = (Number(parts.hour) % 24) * 60 + Number(parts.minute);
-  const weekendMorning = parts.weekday === 'Sat' || parts.weekday === 'Sun';
-  const closeMins = weekendMorning ? 180 : 60; // 03:00 ds/dg, 01:00 dl-dv
-  return !(mins >= closeMins && mins < 295); // reobre a les 04:55
+  return !(mins >= 190 && mins < 260);
 }
 
 // Projecció WGS84 -> EPSG:25831 (UTM fus 31N, el·lipsoide GRS80; precisió < 1 mm)
