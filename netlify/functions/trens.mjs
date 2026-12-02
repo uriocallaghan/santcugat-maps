@@ -2,7 +2,8 @@
 // Font pública: dadesobertes.fgc.cat (dataset posicionament-dels-trens).
 //
 // Anti-saturació:
-//  - memòria cau compartida a la CDN de Netlify (durable, 20 s): 1 sola petició a FGC cada 20 s per a tots els usuaris;
+//  - memòria cau compartida a la CDN de Netlify (durable) fins a la propera captura d'FGC (~2 min): 1 sola petició a FGC
+//    per captura per a tots els usuaris (i cada 15 s com a molt si FGC va tard);
 //  - filtratge en origen (només línies S1/S2 dins la caixa de les 8 estacions de Sant Cugat);
 //  - silenci nocturn fora de l'horari de servei d'FGC (0 crides a FGC de matinada);
 //  - projecció WGS84 -> coordenades locals (x, z) feta aquí (zero dependències al navegador).
@@ -30,6 +31,13 @@ const FGC_URL =
     where: "lin IN ('S1','S2') AND in_bbox(geo_point_2d, 41.422, 2.036, 41.496, 2.098)",
     limit: '40',
   }).toString();
+
+// Metadades del mateix conjunt: data_processed és quan FGC hi va carregar la darrera captura. Les posicions són les
+// del feed GTFS-RT d'FGC amb marca de temps ~4 s anterior (comprovat el 2/12/2026), i es publiquen cada ~2 min
+// (de vegades se'n salta una). Sense aquesta hora, el mapa mostrava com a «ara» posicions de fins a 2-4 min enrere.
+const FGC_META_URL = 'https://dadesobertes.fgc.cat/api/explore/v2.1/catalog/datasets/posicionament-dels-trens';
+const SAMPLE_LEAD_MS = 4000;
+const PERIOD_MS = 120000;
 
 // Horari de servei S1/S2 al pas per Sant Cugat (hora local Europe/Madrid):
 //  - dl–dv matinada (nits de dg a dj): aturat de 01:00 a 04:55
@@ -111,12 +119,23 @@ export default async (req) => {
   }
 
   try {
-    const r = await fetch(FGC_URL, {
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(5000),
-    });
+    const opts = { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(5000) };
+    const r = await fetch(FGC_URL, opts);
     if (!r.ok) throw new Error(`FGC HTTP ${r.status}`);
     const data = await r.json();
+    // (després de les posicions, mai abans: si FGC publica entremig, l'hora és la de la captura nova i el previst
+    // queda una mica enrere, que és millor que no pas 2 min avançat)
+    const meta = await fetch(FGC_META_URL, { headers: opts.headers, signal: AbortSignal.timeout(3000) })
+      .then((m) => (m.ok ? m.json() : null))
+      .catch(() => null);
+    const now = Date.now();
+    // hora de la captura (si no hi ha metadades: desconeguda; suposem mig període)
+    const processed = Date.parse(meta?.metas?.default?.data_processed || '');
+    const dataTs = Number.isFinite(processed) && processed <= now + 5000 ? processed - SAMPLE_LEAD_MS : now - PERIOD_MS / 2;
+    // propera captura esperada: si ja hauria d'haver arribat (FGC va tard), tornem a mirar d'aquí a poc
+    let next = (Number.isFinite(processed) ? processed : now) + PERIOD_MS + 3000;
+    if (next < now + 10000) next = now + 15000;
+    const sMax = Math.max(5, Math.min(60, Math.round((next - now) / 1000)));
     const trains = [];
     for (const rec of data.results || []) {
       const p = rec.geo_point_2d;
@@ -138,12 +157,14 @@ export default async (req) => {
         u: String(rec.tipus_unitat || '').trim() || null,
       });
     }
-    return new Response(JSON.stringify({ ts, closed: false, trains }), {
+    // ts: hora de les posicions; now: hora del servidor (el navegador en treu l'antiguitat sense dependre del seu
+    // rellotge); next: quan n'esperem de noves. La CDN guarda la resposta fins aleshores (1 crida a FGC per captura).
+    return new Response(JSON.stringify({ ts: dataTs, now, next, closed: false, trains }), {
       status: 200,
       headers: {
         'content-type': 'application/json',
-        'cache-control': 'public, max-age=10',
-        'netlify-cdn-cache-control': 'public, durable, s-maxage=20, stale-while-revalidate=40',
+        'cache-control': 'no-cache',
+        'netlify-cdn-cache-control': `public, durable, s-maxage=${sMax}, stale-while-revalidate=5`,
         ...cors(req),
       },
     });
