@@ -11,7 +11,7 @@ npm run build        # web estàtica a dist/
 ## Dades
 
 ```bash
-npm run data:fetch   # relleu (ICGC) i capes d'OSM a data-raw/ (no es versiona)
+npm run data:fetch   # relleu i ortofotos de l’ICGC, límit municipal i capes d’OSM a data-raw/ (no es versiona)
 npm run data:build   # genera public/data/ (i el comprimeix: scripts/pack-data.mjs)
 ```
 

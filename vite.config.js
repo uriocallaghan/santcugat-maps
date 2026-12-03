@@ -7,25 +7,36 @@ const V = Date.now().toString(36);
 // - la resta del mateix domini (icones, manifest) i les fonts de Google: la desada al moment i s'actualitza al darrere
 // - mai /api/ ni peticions que no siguin GET
 const swSource = (precache) => `const V = ${JSON.stringify(V)};
-const SHELL = 'shell-' + V, DATA = 'data-' + V, RT = 'rt-v1';
+const PREFIX = 'santcugat-maps-';
+const SHELL = PREFIX + 'shell-' + V, DATA = PREFIX + 'data-' + V, RT = PREFIX + 'rt-v1';
 const PRECACHE = ${JSON.stringify(precache)};
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(PRECACHE)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL && k !== DATA && k !== RT).map((k) => caches.delete(k))))
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith(PREFIX) && k !== SHELL && k !== DATA && k !== RT).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
-const cacheFirst = async (req, name) => {
-  const hit = await caches.match(req, { ignoreVary: true });
+// Una quota plena no ha d'impedir que es mostri la resposta de la xarxa.
+const remember = async (cache, req, response) => {
+  try { await cache.put(req, response); } catch {}
+};
+const cacheFirst = async (event, name) => {
+  const req = event.request, cache = await caches.open(name);
+  const hit = await cache.match(req, { ignoreVary: true });
   if (hit) return hit;
   const r = await fetch(req);
-  if (r.ok) (await caches.open(name)).put(req, r.clone());
+  if (r.ok) event.waitUntil(remember(cache, req, r.clone()));
   return r;
 };
-const staleWhileRevalidate = async (req) => {
-  const c = await caches.open(RT), hit = await c.match(req, { ignoreVary: true });
-  const net = fetch(req).then((r) => { if (r.ok || r.type === 'opaque') c.put(req, r.clone()); return r; }).catch(() => hit);
+const staleWhileRevalidate = async (event) => {
+  const req = event.request, cache = await caches.open(RT);
+  const hit = await cache.match(req, { ignoreVary: true });
+  const net = fetch(req).then(async (r) => {
+    if (r.ok || r.type === 'opaque') await remember(cache, req, r.clone());
+    return r;
+  });
+  event.waitUntil(net.catch(() => {}));
   return hit || net;
 };
 self.addEventListener('fetch', (e) => {
@@ -34,14 +45,20 @@ self.addEventListener('fetch', (e) => {
   const u = new URL(req.url);
   if (u.origin === location.origin) {
     if (u.pathname.startsWith('/api/')) return;
-    if (req.mode === 'navigate') {
-      e.respondWith(fetch(req).then((r) => { if (r.ok) { const copy = r.clone(); caches.open(SHELL).then((c) => c.put('/', copy)); } return r; })
-        .catch(() => caches.match('/', { ignoreVary: true })));
-    } else if (u.pathname.startsWith('/assets/')) e.respondWith(cacheFirst(req, SHELL));
-    else if (u.pathname.startsWith('/data/')) e.respondWith(cacheFirst(req, DATA));
-    else e.respondWith(staleWhileRevalidate(req));
+    if (req.mode === 'navigate' && (u.pathname === '/' || u.pathname === '/index.html')) {
+      e.respondWith(fetch(req).then((r) => {
+        if (r.ok && r.headers.get('content-type')?.includes('text/html')) {
+          const copy = r.clone();
+          e.waitUntil(caches.open(SHELL).then((c) => remember(c, '/', copy)));
+        }
+        return r;
+      }).catch(() => caches.open(SHELL).then((c) => c.match('/', { ignoreVary: true }))));
+    } else if (u.pathname.startsWith('/assets/')) e.respondWith(cacheFirst(e, SHELL));
+    else if (u.pathname.startsWith('/data/')) e.respondWith(cacheFirst(e, DATA));
+    else if (PRECACHE.includes(u.pathname)) e.respondWith(cacheFirst(e, SHELL));
+    else e.respondWith(staleWhileRevalidate(e));
   } else if (u.hostname === 'fonts.googleapis.com' || u.hostname === 'fonts.gstatic.com') {
-    e.respondWith(staleWhileRevalidate(req));
+    e.respondWith(staleWhileRevalidate(e));
   }
 });
 `;
@@ -64,20 +81,20 @@ export default defineConfig({
         let cachedAt = 0;
         server.middlewares.use('/api/trens', async (req, res) => {
           const now = Date.now();
-          if (cached && now - cachedAt < 20000) {
+          if (req.method === 'GET' && cached && cached.origin === req.headers.origin && now - cachedAt < 20000) {
             res.statusCode = cached.status;
-            res.setHeader('content-type', 'application/json');
+            for (const [name, value] of cached.headers) res.setHeader(name, value);
             res.setHeader('age', String(Math.floor((now - cachedAt) / 1000)));
             res.end(cached.body);
             return;
           }
           try {
             const { default: handler } = await import('./netlify/functions/trens.mjs');
-            const r = await handler(new Request(`http://localhost/api/trens`, { method: req.method || 'GET' }));
+            const r = await handler(new Request(`http://localhost/api/trens`, { method: req.method || 'GET', headers: req.headers }));
             const body = await r.text();
-            if (r.ok) { cached = { status: r.status, body }; cachedAt = now; }
+            if (req.method === 'GET' && r.ok) { cached = { status: r.status, body, origin: req.headers.origin, headers: [...r.headers] }; cachedAt = now; }
             res.statusCode = r.status;
-            res.setHeader('content-type', 'application/json');
+            r.headers.forEach((value, name) => res.setHeader(name, value));
             res.end(body);
           } catch (e) {
             res.statusCode = 502;

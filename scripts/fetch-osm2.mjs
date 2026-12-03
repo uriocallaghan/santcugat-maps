@@ -2,11 +2,9 @@
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import proj4 from 'proj4';
-import { BBOX, RAW } from './config.mjs';
+import { RAW, osmBounds } from './config.mjs';
 proj4.defs('EPSG:25831', '+proj=utm +zone=31 +ellps=GRS80 +units=m +no_defs');
-const [w0, s0] = proj4('EPSG:25831', 'EPSG:4326', [BBOX.minE, BBOX.minN]);
-const [e1, n1] = proj4('EPSG:25831', 'EPSG:4326', [BBOX.maxE, BBOX.maxN]);
-const bb = `${s0.toFixed(5)},${w0.toFixed(5)},${n1.toFixed(5)},${e1.toFixed(5)}`;
+const bb = osmBounds((p) => proj4('EPSG:25831', 'EPSG:4326', p));
 
 const PARTS = {
   landuse: `nwr["landuse"](${bb});`,
@@ -27,26 +25,38 @@ const PARTS = {
 };
 const HOSTS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
 
-for (const [name, body] of Object.entries(PARTS)) {
+await fs.mkdir(RAW, { recursive: true });
+
+async function downloadLayer(name, query) {
   const file = RAW + `osm_${name}.json`;
-  if (existsSync(file)) { console.log('ja hi és', name); continue; }
-  const q = `[out:json][timeout:120];(${body});out geom(${bb});`;
-  let ok = false;
-  for (let i = 0; i < 12 && !ok; i++) {
+  if (existsSync(file)) { console.log('ja hi és', name); return; }
+  for (let i = 0; i < 12; i++) {
     const host = HOSTS[i % HOSTS.length];
     try {
       const r = await fetch(host, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'sant-cugat-map/0.2' },
-        body: 'data=' + encodeURIComponent(q),
-        signal: AbortSignal.timeout(150000),
+        body: 'data=' + encodeURIComponent(query),
+        signal: AbortSignal.timeout(200000),
       });
-      if (r.ok) { await fs.writeFile(file, Buffer.from(await r.arrayBuffer())); ok = true; console.log('ok', name, host); break; }
-      console.log(name, host, r.status);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      if (data.remark || !Array.isArray(data.elements)) throw new Error(data.remark || 'Resposta incompleta');
+      if (name === 'muni' && !data.elements[0]?.members?.some((m) => m.role === 'outer' && m.geometry?.length)) throw new Error('Falta el contorn municipal');
+      await fs.writeFile(file + '.tmp', JSON.stringify(data));
+      await fs.rename(file + '.tmp', file);
+      console.log('ok', name, host);
+      return;
     } catch (e) { console.log(name, host, e.message); }
-    await new Promise((s) => setTimeout(s, 4000 * (i + 1)));
+    if (i < 11) await new Promise((s) => setTimeout(s, 4000 * (i + 1)));
   }
-  if (!ok) throw new Error('Overpass no respon per a ' + name);
+  throw new Error('Overpass no respon per a ' + name);
+}
+
+// El generador necessita el contorn sencer, també on surt de la caixa de dibuix.
+await downloadLayer('muni', '[out:json][timeout:120];rel["boundary"="administrative"]["admin_level"="8"]["name"="Sant Cugat del Vallès"];out geom;');
+for (const [name, body] of Object.entries(PARTS)) {
+  await downloadLayer(name, `[out:json][timeout:120];(${body});out geom(${bb});`);
 }
 
 // Els polígons grans que surten de l'àrea arriben retallats; els baixem sencers perquè no quedin talls rectes
@@ -60,9 +70,6 @@ if (!existsSync(fullFile)) {
     }
   }
   const q = `[out:json][timeout:180];(${rels.size ? `relation(id:${[...rels]});` : ''}${ways.size ? `way(id:${[...ways]});` : ''});out geom;`;
-  for (let i = 0; i < 10; i++) {
-    const r = await fetch(HOSTS[0], { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'sant-cugat-map/0.2' }, body: 'data=' + encodeURIComponent(q) }).catch(() => null);
-    if (r?.ok) { await fs.writeFile(fullFile, Buffer.from(await r.arrayBuffer())); console.log('ok polígons sencers', rels.size + ways.size); break; }
-    await new Promise((s) => setTimeout(s, 8000 * (i + 1)));
-  }
+  if (rels.size || ways.size) await downloadLayer('full', q);
+  else await fs.writeFile(fullFile, JSON.stringify({ elements: [] }));
 }
