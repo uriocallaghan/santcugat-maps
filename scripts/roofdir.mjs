@@ -7,6 +7,7 @@ const STRIDE = 12;
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
   const fs = await import('node:fs');
   const { MeshoptEncoder, MeshoptDecoder } = await import('meshoptimizer');
+  const { gzipSync } = await import('node:zlib');
   const { OUT } = await import('./config.mjs');
   await MeshoptEncoder.ready; await MeshoptDecoder.ready;
   const pad = (b) => Buffer.concat([Buffer.from(b), Buffer.alloc((4 - (b.length % 4)) % 4)]);
@@ -28,6 +29,7 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()
     const ie = MeshoptEncoder.encodeIndexBuffer(new Uint8Array(r.idx.buffer), r.idx.length, 4);
     const res = Buffer.concat([Buffer.from(new Uint32Array([unique, r.idx.length, stride, ve.length, ie.length]).buffer), pad(ve), pad(ie)]);
     fs.writeFileSync(OUT + f, res);
+    fs.writeFileSync(OUT + f + '.gz', gzipSync(res, { level: 9 }));
     nf += r.faces; nt += r.tris; na += unique - nv; b0 += buf.length; b1 += res.length;
   }
   const meta = JSON.parse(fs.readFileSync(OUT + 'map.json', 'utf8'));

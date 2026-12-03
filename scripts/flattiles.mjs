@@ -53,6 +53,7 @@ if (process.argv[1]?.endsWith('flattiles.mjs')) {
   const { MeshoptDecoder, MeshoptEncoder } = await import('meshoptimizer');
   const { OUT } = await import('./config.mjs');
   await MeshoptDecoder.ready; await MeshoptEncoder.ready;
+  const { gzipSync } = await import('node:zlib');
   const src = fs.readFileSync(process.argv[2]), meta = JSON.parse(fs.readFileSync(OUT + 'map.json'));
   const ab = src.buffer.slice(src.byteOffset, src.byteOffset + src.length);
   const [nv, ni, stride, vbn] = new Uint32Array(ab, 0, 5);
@@ -61,7 +62,10 @@ if (process.argv[1]?.endsWith('flattiles.mjs')) {
   const i8 = new Uint8Array(ni * 4); MeshoptDecoder.decodeIndexBuffer(i8, ni, 4, new Uint8Array(ab, iOff, new Uint32Array(ab, 16, 1)[0]));
   const tiles = flatTiles({ v, idx: new Uint32Array(i8.buffer), roleOf: (c) => meta.roles[meta.palette[c][0]], SIZE: meta.size, MeshoptEncoder });
   for (const f of fs.readdirSync(OUT).filter((f) => /^[fd]_\d+_\d+\.bin/.test(f))) fs.unlinkSync(OUT + f);
-  for (const t of tiles) fs.writeFileSync(OUT + t.f, t.buf);
+  for (const t of tiles) {
+    fs.writeFileSync(OUT + t.f, t.buf);
+    fs.writeFileSync(OUT + t.f + '.gz', gzipSync(t.buf, { level: 9 }));
+  }
   meta.flatTiles = tiles.map(({ buf, ...m }) => m);
   fs.writeFileSync(OUT + 'map.json', JSON.stringify(meta));
   const sum = (d) => tiles.filter((t) => t.d === d).reduce((a, t) => a + t.buf.length, 0);

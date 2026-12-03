@@ -17,6 +17,11 @@ const canvas = document.getElementById('scene');
 const VW = () => Math.max(1, canvas.clientWidth || innerWidth), VH = () => Math.max(1, canvas.clientHeight || innerHeight);
 const isMobile = matchMedia('(pointer: coarse)').matches || VW() < 700;
 
+// si la càrrega inicial falla del tot, es diu (abans la barra es quedava aturada per sempre)
+const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader .lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
+addEventListener('unhandledrejection', loadFailed);
+addEventListener('error', loadFailed);
+
 // ---------- Renderer i càmera zenital ----------
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
 // resolució per pressupost de píxels: nítid en pantalles petites, lleuger en les grans
@@ -75,10 +80,6 @@ async function retry(fn, tries = 4) {
   }
 }
 const fetchOk = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(r.status + ' ' + url); return r; };
-// si la càrrega inicial falla del tot, es diu (abans la barra es quedava aturada per sempre)
-const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader .lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
-addEventListener('unhandledrejection', loadFailed);
-addEventListener('error', loadFailed);
 const meta = await retry(async () => (await fetchOk(dataUrl('map.json'))).json());
 const SIZE = meta.size;
 
@@ -261,7 +262,6 @@ async function loadTexture(url, exact = false) {
   if (exact) { t.minFilter = t.magFilter = THREE.NearestFilter; t.generateMipmaps = false; }
   else t.anisotropy = renderer.capabilities.getMaxAnisotropy();
   t.needsUpdate = true;
-  bump(0.25);
   return t;
 }
 // textura d'un sol canal (els shaders només en llegeixen .r): 1 byte per píxel a la GPU en lloc de 4 (la coberta del
@@ -281,7 +281,6 @@ async function loadTextureR(url, exact = false) {
   if (exact) t.minFilter = t.magFilter = THREE.NearestFilter;
   else { t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); }
   t.needsUpdate = true;
-  bump(0.25);
   return t;
 }
 // un cop a la GPU, la còpia a la memòria de JavaScript ja no serveix (si es perd el context es torna a carregar la
@@ -382,15 +381,35 @@ async function loadFx() {
   return rt.texture;
 }
 // peces de la capa plana (scripts/flattiles.mjs): les de la vista inicial es baixen alhora que les textures
+const view = { x: SIZE * 0.59, z: SIZE * 0.42, h: 5200 };
+// vista inicial des de l'adreça (?x=&z=&h=), útil per a captures
+{
+  const q = new URLSearchParams(location.search);
+  for (const k of ['x', 'z', 'h']) {
+    const raw = q.get(k)?.trim();
+    if (raw && Number.isFinite(Number(raw))) view[k] = Number(raw);
+  }
+}
+const H_MIN = 140;
+const MB = meta.muni; // extensió del terme municipal [minX, minZ, maxX, maxZ]
+const maxH = () => (Math.min((MB[2] - MB[0]) / camera.aspect, MB[3] - MB[1]) / (2 * Math.tan(THREE.MathUtils.degToRad(FOV / 2)))) * 0.98;
+function clampView(v) {
+  v.h = THREE.MathUtils.clamp(v.h, H_MIN, maxH());
+  const hw = halfH * v.h * camera.aspect, hh = halfH * v.h;
+  v.x = MB[2] - MB[0] > 2 * hw ? THREE.MathUtils.clamp(v.x, MB[0] + hw, MB[2] - hw) : (MB[0] + MB[2]) / 2;
+  v.z = MB[3] - MB[1] > 2 * hh ? THREE.MathUtils.clamp(v.z, MB[1] + hh, MB[3] - hh) : (MB[1] + MB[3]) / 2;
+}
+const halfH = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+clampView(view);
+const goal = { ...view };
 const FLAT = meta.flatTiles || [];
 const flatStart = (() => {
-  const q = new URLSearchParams(location.search), a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
-  const x = q.has('x') ? +q.get('x') : SIZE * 0.59, z = q.has('z') ? +q.get('z') : SIZE * 0.42, h = q.has('h') ? +q.get('h') : 5200;
-  const R = Math.hypot(th * h * a, th * h) + 150, d = (t) => Math.hypot(t.x - x, t.z - z);
+  const { x, z, h } = view;
+  const R = Math.hypot(halfH * h * camera.aspect, halfH * h) + 150, d = (t) => Math.hypot(t.x - x, t.z - z);
   const base = FLAT.filter((t) => !t.d).sort((p, q2) => d(p) - d(q2));
   return { first: base.filter((t) => d(t) < R + t.r), rest: base.filter((t) => d(t) >= R + t.r) };
 })();
-const flatBufs = flatStart.first.map((t) => retry(() => fetchBin(t.f)));
+const flatBufs = flatStart.first.map((t) => fetchBin(t.f));
 // Marques viàries, vorades i passos de vianants (peces de detall): les de la vista inicial es baixen alhora que la capa
 // base i ja hi són en treure la pantalla de càrrega. Abans no se'n demanava cap fins que no s'havia baixat la capa base
 // de tot el municipi (uns 6 MB), i després de dues en dues: trigaven uns segons a aparèixer.
@@ -401,10 +420,9 @@ const getDetailBuf = (t) => {
   return p;
 };
 const detailStart = (() => {
-  const q = new URLSearchParams(location.search), a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
-  const x = q.has('x') ? +q.get('x') : SIZE * 0.59, z = q.has('z') ? +q.get('z') : SIZE * 0.42, h = q.has('h') ? +q.get('h') : 5200;
+  const { x, z, h } = view;
   if (h > 4500) return [];
-  const R = Math.hypot(th * h * a, th * h) + 150;
+  const R = Math.hypot(halfH * h * camera.aspect, halfH * h) + 150;
   return FLAT.filter((t) => t.d && Math.hypot(t.x - x, t.z - z) < R + t.r);
 })();
 for (const t of detailStart) getDetailBuf(t);
@@ -412,7 +430,7 @@ const [cover, fx, mask] = await Promise.all([
   loadTextureR(dataUrl('cover.webp'), true),
   loadFx(),
   loadTextureR(dataUrl('mask.webp')),
-]);
+].map((p) => p.then((t) => { bump(0.5 / 3); return t; })));
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
 const plane = new THREE.PlaneGeometry(SIZE * 1.3, SIZE * 1.3);
@@ -427,7 +445,14 @@ function needsHeight(st) { return st.contour[0] > 0 || /elevAt|reliefShadow|heig
 function ensureHeight() {
   if (heightLoading) return;
   heightLoading = true;
-  loadTexture(dataUrl('height.webp'), true).then((t) => { heightTex.value = t; shared.uHeightPx.value = t.image.width; for (const m of groundMats) m.uniforms.uHeight = heightTex; post.bakeRelief(needsRelief(STYLES[current])); touch(); });
+  loadTexture(dataUrl('height.webp'), true).then((t) => {
+    heightTex.value.dispose();
+    heightTex.value = t;
+    shared.uHeightPx.value = t.image.width;
+    for (const m of groundMats) m.uniforms.uHeight = heightTex;
+    post.bakeRelief(needsRelief(STYLES[current]));
+    touch();
+  }).catch(() => { heightLoading = false; });
 }
 const groundUniforms = { ...shared, uCover: { value: cover }, uFx: { value: fx }, uHeight: heightTex, uMask: { value: mask } };
 treeHMat.uniforms = groundUniforms; // la passada prèvia necessita la densitat d'arbres (uFx), com el shader dels arbres
@@ -495,18 +520,32 @@ function drainUploads(busy) {
 }
 // La capa plana arriba com a ordres de dibuix (src/flatgen.js) i uns quants treballadors les executen: tornen els
 // mateixos vèrtexs i índexs que abans venien ja fets, en peces molt més petites.
-const flatWorkers = [], flatWait = new Map();
+const flatWorkers = [];
 let flatSeq = 0;
 function flatDecode(buf, kind = 'flat') {
-  if (!flatWorkers.length) {
-    for (let k = 0; k < (isMobile ? 2 : 3); k++) {
-      const w = new Worker(new URL('./flat-worker.js', import.meta.url), { type: 'module' });
-      w.onmessage = (e) => { const p = flatWait.get(e.data.id); flatWait.delete(e.data.id); if (e.data.err) p.rej(new Error(e.data.err)); else p.res(e.data); };
-      flatWorkers.push(w);
-    }
+  const id = ++flatSeq, slot = id % (isMobile ? 2 : 3);
+  let worker = flatWorkers[slot];
+  if (!worker) {
+    worker = new Worker(new URL('./flat-worker.js', import.meta.url), { type: 'module' });
+    const pending = new Map();
+    worker.onmessage = ({ data }) => {
+      const job = pending.get(data.id);
+      pending.delete(data.id);
+      if (data.err) job.reject(new Error(data.err)); else job.resolve(data);
+    };
+    worker.onerror = worker.onmessageerror = (event) => {
+      worker.terminate();
+      flatWorkers[slot] = null;
+      for (const job of pending.values()) job.reject(new Error(event.message || 'Error llegint la peça'));
+      pending.clear();
+    };
+    worker.pending = pending;
+    flatWorkers[slot] = worker;
   }
-  const id = ++flatSeq;
-  return new Promise((res, rej) => { flatWait.set(id, { res, rej }); flatWorkers[id % flatWorkers.length].postMessage({ id, buf, kind, qmax: Math.ceil(SIZE / 500) * 65536 - 1 }); }); // (còpia: les de detall es guarden per si cal tornar-les a fer)
+  return new Promise((resolve, reject) => {
+    worker.pending.set(id, { resolve, reject });
+    worker.postMessage({ id, buf, kind, qmax: Math.ceil(SIZE / 500) * 65536 - 1 });
+  });
 }
 async function addFlatTile(t, buf) {
   const { v, idx } = isCmdTile(buf) ? await flatDecode(buf) : await unpackMesh(buf);
@@ -534,7 +573,7 @@ async function addFlatTile(t, buf) {
     touch();
   }, t.x, t.z, t.r, t.d ? 'detail' : '');
 }
-const loadFlatTile = async (t) => addFlatTile(t, await (t.d ? getDetailBuf(t) : retry(() => fetchBin(t.f))));
+const loadFlatTile = async (t) => addFlatTile(t, await (t.d ? getDetailBuf(t) : fetchBin(t.f)));
 {
   let n = 0;
   await Promise.all([
@@ -635,20 +674,52 @@ const inFirstView = (ch) => {
   const hw = halfH * view.h * camera.aspect + 250, hh = halfH * view.h + 250, R = 1000;
   return Math.abs(ch.x - view.x) < hw + R && Math.abs(ch.z - view.z) < hh + R;
 };
+// Una peça que falla no atura les altres. Tornem la llista pendent per poder-la reprendre.
+async function loadBatch(tiles, load) {
+  const failed = [];
+  let i = 0;
+  async function worker() {
+    while (i < tiles.length) {
+      const tile = tiles[i++];
+      try { await load(tile); } catch (error) {
+        console.warn('peça no carregada:', tile.f, error);
+        failed.push(tile);
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker()]);
+  return failed;
+}
+async function resumeTiles(pending, load) {
+  let delay = 8000;
+  while (pending.length) {
+    await new Promise((resolve) => {
+      const resume = () => {
+        clearTimeout(timer);
+        removeEventListener('online', resume);
+        resolve();
+      };
+      const timer = setTimeout(resume, delay);
+      addEventListener('online', resume, { once: true });
+    });
+    pending = await loadBatch(pending, load);
+    delay = Math.min(60000, delay * 2);
+  }
+}
 async function loadFirstBuildings() {
   const first = meta.chunks.filter(inFirstView);
-  let i = 0;
-  const worker = async () => { while (i < first.length) { const ch = first[i++]; try { await loadChunk(ch); } catch (e) { console.warn('peça no carregada:', ch.f, e); } ch.done = true; bump(0.2 / first.length); } };
-  await Promise.all([worker(), worker(), worker()]);
+  await loadBatch(first, async (ch) => {
+    await loadChunk(ch);
+    ch.done = true;
+    bump(0.2 / first.length);
+  });
 }
 async function loadBuildings() {
-  const near = (a, b) => Math.hypot(a.x - view.x, a.z - view.z) - Math.hypot(b.x - view.x, b.z - view.z);
-  const order = meta.chunks.filter((ch) => !ch.done).sort(near);
-  let i = 0;
-  // una peça que no arriba (després dels reintents) es deixa enrere: la resta del mapa es carrega igualment
-  const worker = async () => { while (i < order.length) { const ch = order[i++]; try { await loadChunk(ch); } catch (e) { console.warn('peça no carregada:', ch.f, e); } } };
-  await Promise.all([worker(), worker(), worker()]);
+  const distance = (ch) => Math.hypot(ch.x - view.x, ch.z - view.z);
+  const order = meta.chunks.filter((ch) => !ch.done).sort((a, b) => distance(a) - distance(b));
+  const pending = await loadBatch(order, loadChunk);
   buildingsDone = true;
+  await resumeTiles(pending, loadChunk);
 }
 // el detall de cobertes es baixa només quan cal: amb la càmera a prop i per a les peces que toquen la vista
 let buildingsDone = false, roofBusy = 0;
@@ -684,7 +755,7 @@ function wantRoofs(now) {
 
 // detall de la capa plana: es baixa per sota de 4.500 m, es dibuixa per sota de 3.700 m (més amunt ja no es veu).
 // Al mòbil se'n guarden com a molt 16 peces: les més llunyanes es descarten (memòria).
-let baseDone = false, detailBusy = 0, lastDetail = 0;
+let detailBusy = 0, lastDetail = 0;
 function wantDetail(now) {
   const show = view.h < DETAIL_SHOW;
   if (show !== detailShown) { ev('detailLod'); detailShown = show; for (const d of detailMeshes) d.m.visible = d.im.visible = show; panGen++; }
@@ -709,23 +780,6 @@ function wantDetail(now) {
 }
 
 // ---------- Controls: només desplaçar i fer zoom ----------
-const view = { x: SIZE * 0.59, z: SIZE * 0.42, h: 5200 };
-// vista inicial des de l'adreça (?x=&z=&h=), útil per a captures
-{
-  const q = new URLSearchParams(location.search);
-  for (const k of ['x', 'z', 'h']) if (q.has(k)) view[k] = +q.get(k);
-}
-const goal = { ...view };
-const H_MIN = 140;
-const MB = meta.muni; // extensió del terme municipal [minX, minZ, maxX, maxZ]
-const maxH = () => (Math.min((MB[2] - MB[0]) / camera.aspect, MB[3] - MB[1]) / (2 * Math.tan(THREE.MathUtils.degToRad(FOV / 2)))) * 0.98;
-function clampView(v) {
-  v.h = THREE.MathUtils.clamp(v.h, H_MIN, maxH());
-  const hw = halfH * v.h * camera.aspect, hh = halfH * v.h;
-  v.x = MB[2] - MB[0] > 2 * hw ? THREE.MathUtils.clamp(v.x, MB[0] + hw, MB[2] - hw) : (MB[0] + MB[2]) / 2;
-  v.z = MB[3] - MB[1] > 2 * hh ? THREE.MathUtils.clamp(v.z, MB[1] + hh, MB[3] - hh) : (MB[1] + MB[3]) / 2;
-}
-const halfH = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
 function screenToGround(sx, sy, v) {
   const nx = (sx / VW()) * 2 - 1, ny = -(sy / VH()) * 2 + 1;
   return { x: v.x + nx * halfH * v.h * camera.aspect, z: v.z - ny * halfH * v.h };
@@ -1641,28 +1695,63 @@ const styleItems = document.getElementById('style-items');
 const favBtn = document.getElementById('fav'), outBtn = document.getElementById('out');
 // Preferits i descartats: el servidor en guarda la llista (la mateixa a qualsevol adreça i dispositiu); el
 // localStorage només és la còpia per pintar-los a l'instant i per no perdre un canvi fet sense connexió.
-let marks = {};
-try { marks = JSON.parse(localStorage.getItem('valoracio') || '{}'); } catch {}
 const MARKS_URL = import.meta.env.DEV ? 'https://sant-cugat-des-de-dalt.netlify.app/api/valoracio' : '/api/valoracio';
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-let marksTimer = 0;
-function pushMarks(keepalive = false) {
-  clearTimeout(marksTimer); marksTimer = 0;
-  return fetch(MARKS_URL, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(marks), keepalive })
-    .then((r) => { if (r.ok) lsSet('valoracio-pend', '0'); }).catch(() => {});
+function readMarks(key) {
+  try {
+    const obj = JSON.parse(lsGet(key));
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+  } catch {}
+  return {};
 }
-function saveMarks() {
+let marks = readMarks('valoracio');
+const changes = readMarks('valoracio-canvis');
+let legacy = lsGet('valoracio-pend') === '1';
+let marksTimer = 0, sending = false, marksRevision = 0;
+function persistMarks() {
   lsSet('valoracio', JSON.stringify(marks));
-  lsSet('valoracio-pend', '1'); // es treu quan el servidor ho confirma
+  lsSet('valoracio-canvis', JSON.stringify(changes));
+  lsSet('valoracio-pend', legacy ? '1' : '0');
+}
+async function pushMarks(keepalive = false) {
+  clearTimeout(marksTimer); marksTimer = 0;
+  if (sending || (!legacy && !Object.keys(changes).length)) return;
+  sending = true;
+  const batch = { ...changes };
+  let saved = false;
+  try {
+    const r = await fetch(MARKS_URL, { method: legacy ? 'PUT' : 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(legacy ? marks : batch), keepalive });
+    if (!r.ok) return;
+    const remote = await r.json();
+    legacy = false;
+    for (const [id, value] of Object.entries(batch)) if (changes[id] === value) delete changes[id];
+    marks = { ...remote };
+    for (const [id, value] of Object.entries(changes)) {
+      if (value === null) delete marks[id]; else marks[id] = value;
+    }
+    persistMarks();
+    refreshMarks();
+    saved = true;
+  } catch {} finally {
+    sending = false;
+    if (legacy || Object.keys(changes).length) marksTimer = setTimeout(pushMarks, saved ? 0 : 15000);
+  }
+}
+function saveMarks(id) {
+  marksRevision++;
+  changes[id] = marks[id] ?? null;
+  persistMarks();
   clearTimeout(marksTimer);
   marksTimer = setTimeout(pushMarks, 400);
 }
-addEventListener('pagehide', () => { if (marksTimer) pushMarks(true); });
-fetch(MARKS_URL, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : Promise.reject())).then((srv) => {
-  if (lsGet('valoracio-pend') === '1') { pushMarks(); return; } // hi ha un canvi local que no hi va arribar
-  marks = srv && typeof srv === 'object' ? srv : {};
-  lsSet('valoracio', JSON.stringify(marks));
+addEventListener('pagehide', () => { pushMarks(true); });
+addEventListener('online', () => { pushMarks(); });
+if (legacy || Object.keys(changes).length) pushMarks();
+else fetch(MARKS_URL, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : Promise.reject())).then((srv) => {
+  if (marksRevision || !srv || typeof srv !== 'object' || Array.isArray(srv)) return;
+  marks = srv;
+  persistMarks();
   refreshMarks();
 }).catch(() => {});
 let filter = 'all';
@@ -1727,7 +1816,7 @@ function mark(j, kind) {
   const id = STYLES[j].id;
   marks[id] = marks[id] === kind ? undefined : kind;
   if (!marks[id]) delete marks[id];
-  saveMarks();
+  saveMarks(id);
   // en descartar l'estil actual, es passa al següent que no estigui descartat
   if (kind === 'out' && marks[id] === 'out' && j === current) step(1);
   refreshMarks();
@@ -1876,8 +1965,7 @@ if (needsHeight(STYLES[current])) ensureHeight();
 const restFlat = (async () => {
   const dist = (t) => Math.hypot(t.x - view.x, t.z - view.z);
   const q = flatStart.rest.slice().sort((a, b) => dist(a) - dist(b));
-  await Promise.all([0, 1, 2].map(async () => { while (q.length) await loadFlatTile(q.shift()).catch(() => {}); }));
-  baseDone = true;
+  await resumeTiles(await loadBatch(q, loadFlatTile), loadFlatTile);
 })();
 // peces de detall baixades per avançat, però només al voltant de la vista i quan s'és prou a prop perquè calguin aviat
 // (per sota de 5.000 m: en començar a acostar-se des de la vista inicial, a 5.200 m; es dibuixen per sota de 3.700 m).

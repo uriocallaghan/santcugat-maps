@@ -7,7 +7,8 @@
     "preview": "vite preview",
     "data:fetch": "node scripts/fetch.mjs && node scripts/fetch-osm2.mjs",
     "data:build": "node scripts/build-map.mjs && node scripts/pack-data.mjs",
-    "data:pack": "node scripts/pack-data.mjs"
+    "data:pack": "node scripts/pack-data.mjs",
+    "test": "node --test"
   },
   "type": "module",
   "dependencies": {

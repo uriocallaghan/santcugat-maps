@@ -2,7 +2,7 @@
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import proj4 from 'proj4';
-import { BBOX, RAW } from './config.mjs';
+import { BBOX, RAW, osmBounds } from './config.mjs';
 
 proj4.defs('EPSG:25831', '+proj=utm +zone=31 +ellps=GRS80 +units=m +no_defs');
 await fs.mkdir(RAW, { recursive: true });
@@ -10,16 +10,27 @@ await fs.mkdir(RAW, { recursive: true });
 async function get(url, file, opts) {
   if (existsSync(file)) return console.log('  ja hi és', file.split('/').pop());
   for (let i = 0; i < 4; i++) {
-    const r = await fetch(url, opts);
-    const ct = r.headers.get('content-type') || '';
-    if (r.ok && !ct.includes('xml')) {
-      await fs.writeFile(file, Buffer.from(await r.arrayBuffer()));
+    try {
+      const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(210000) });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = Buffer.from(await r.arrayBuffer());
+      if (file.endsWith('.json')) {
+        const osm = JSON.parse(data);
+        if (osm.remark || !Array.isArray(osm.elements)) throw new Error(osm.remark || 'Dades OSM incompletes');
+      } else if (file.endsWith('.asc') && !/^\s*ncols\s+\d+/i.test(data.toString('ascii', 0, 100))) {
+        throw new Error('Relleu ARCGRID no vàlid');
+      } else if (file.endsWith('.jpg') && data.readUInt16BE(0) !== 0xffd8) {
+        throw new Error('Ortofoto JPEG no vàlida');
+      }
+      await fs.writeFile(file + '.tmp', data);
+      await fs.rename(file + '.tmp', file);
       return console.log('  ok', file.split('/').pop());
+    } catch (error) {
+      if (i === 3) throw new Error("No s'ha pogut descarregar " + file, { cause: error });
+      console.log('  error', error.message, 'reintentant…');
+      await new Promise((s) => setTimeout(s, 3000 * (i + 1)));
     }
-    console.log('  error', r.status, 'reintentant…');
-    await new Promise((s) => setTimeout(s, 3000 * (i + 1)));
   }
-  throw new Error('No s\'ha pogut descarregar ' + url);
 }
 
 // 1) Relleu: MET 5 m de l'ICGC via WCS (ARC/INFO ASCII grid)
@@ -35,9 +46,7 @@ await get(
 
 // 2) OpenStreetMap: edificis, vies, arbres i llocs
 console.log('OpenStreetMap (Overpass)…');
-const [w0, s0] = proj4('EPSG:25831', 'EPSG:4326', [BBOX.minE, BBOX.minN]);
-const [e1, n1] = proj4('EPSG:25831', 'EPSG:4326', [BBOX.maxE, BBOX.maxN]);
-const bb = `${s0},${w0},${n1},${e1}`;
+const bb = osmBounds((p) => proj4('EPSG:25831', 'EPSG:4326', p));
 const q = `[out:json][timeout:180];
 (
   way["building"](${bb});
@@ -51,4 +60,15 @@ await get('https://overpass-api.de/api/interpreter', RAW + 'osm.json', {
   headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'sant-cugat-3d-map/0.1' },
   body: 'data=' + encodeURIComponent(q),
 });
+// L'anàlisi de vegetació i parcel·les llegeix quatre quadrants de 4096 píxels, numerats des del nord-oest.
+const half = (BBOX.maxE - BBOX.minE) / 2;
+for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+  const west = BBOX.minE + x * half, north = BBOX.maxN - y * half;
+  const query = new URLSearchParams({
+    SERVICE: 'WMS', VERSION: '1.3.0', REQUEST: 'GetMap', LAYERS: 'ortofoto_color_vigent',
+    STYLES: '', CRS: 'EPSG:25831', BBOX: [west, north - half, west + half, north].join(','),
+    WIDTH: '4096', HEIGHT: '4096', FORMAT: 'image/jpeg',
+  });
+  await get('https://geoserveis.icgc.cat/servei/catalunya/orto-territorial/wms?' + query, RAW + `ortho_${x}_${y}.jpg`);
+}
 console.log('Fet.');

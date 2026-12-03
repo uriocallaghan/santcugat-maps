@@ -1041,7 +1041,7 @@ const densBuf = Buffer.alloc(PX * PX);
     densBuf[i] = Math.max(g, o);
     tot += genBuf[i] > 0; lost += genBuf[i] > 0 && noGen[i];
   }
-  console.log(`  ${((lost / tot) * 100).toFixed(1)} % de la superfície amb arbres treta per calçades i edificis`);
+  console.log(`  ${(tot ? lost * 100 / tot : 0).toFixed(1)} % de la superfície amb arbres treta per calçades i edificis`);
 }
 const aoSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${PX}" height="${PX}" viewBox="0 0 ${PX} ${PX}"><rect width="100%" height="100%" fill="#000"/>${aoPaths}</svg>`;
 const aoBuf = await sharp(Buffer.from(aoSvg), sv).removeAlpha().extractChannel(0).blur(2.4).raw().toBuffer();
@@ -2451,13 +2451,6 @@ for (const b of BLD) {
     const tris = [];
     for (let k = 0; k < tl.length; k += 3) tris.push([dq(tl[k]), dq(tl[k + 1]), dq(tl[k + 2])]);
     RD.quadRoof(b, [0, 1, 2, 3].map((k) => dq(T(k))), dq(R0), dq(R1), tris, col, key, a);
-  } else if (false) {
-    const rh = Math.min(Math.sqrt(a) * 0.24, 4);
-    const apex = bp.length / 3;
-    bp.push(qv(c[0]), qy((h + rh)), qv(c[1]));
-    bc.push(...col, 255);
-    const m = outer.length;
-    for (let k = 0; k < m; k++) bi.push(off + k * 2 + 1, apex, off + ((k + 1) % m) * 2 + 1);
   } else {
     // teula: la superfície de la teulada va a aquesta mateixa peça de b_* (es veu de lluny i de prop) i la llosa
     // plana queda 30 cm per sota, tapada; els volums d'una casa fusionada els cobreix la teulada del cap de colla

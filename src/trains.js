@@ -461,6 +461,10 @@ export function createTrains() {
     if (!lastUpdateTs || Date.now() - lastUpdateTs > 30000) return;
     // silenci nocturn: cap crida a /api/trens fora de l'horari FGC; els últims trens s'esvaeixen suaument
     if (!isFgcServiceOpen()) {
+      if (!liveMode) {
+        trains.length = 0;
+        liveMode = true;
+      }
       liveClosed = true;
       liveFails = 0;
       if (liveMode) for (const tr of trains) { tr.ghost = null; tr.liveHeld = false; tr.fadeOut = true; }
@@ -470,7 +474,7 @@ export function createTrains() {
     polling = true;
     const myGen = gen;
     try {
-      const r = await fetch('/api/trens', { headers: { accept: 'application/json' } });
+      const r = await fetch('/api/trens', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(25000) });
       if (myGen !== gen) return; // (reset() mentre esperàvem: ni s'aplica ni es reprograma)
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       // antiguitat de la resposta a la CDN (capçalera Age) + antiguitat de les posicions quan les vam rebre d'FGC
