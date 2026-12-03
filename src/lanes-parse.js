@@ -26,6 +26,20 @@ export function parseLanes(buf) {
   // predecessor de cada connector (el carril d'on ve)
   D.pred = new Int32Array(N).fill(-1);
   for (let l = 0; l < N; l++) for (let k = 0; k < D.sCount[l]; k++) { const t = D.succ[D.sStart[l] + k]; if (D.flags[t] & 1) D.pred[t] = l; }
+  // El graf de la versió 6 conté conflictes buscats en planta. Dos moviments
+  // a nivells disjunts no es tallen. A les rampes compta tot l'interval de capes.
+  let written = 0;
+  for (let l = nSeg; l < N; l++) {
+    const from = D.layer[D.pred[l]], to = D.layer[l];
+    const low = Math.min(from, to), high = Math.max(from, to), start = D.cStart[l];
+    D.cStart[l] = written;
+    for (let k = 0; k < D.cCount[l]; k++) {
+      const other = D.conf[start + k], a = D.layer[D.pred[other]], b = D.layer[other];
+      if (Math.max(a, b) >= low && Math.min(a, b) <= high) D.conf[written++] = other;
+    }
+    D.cCount[l] = written - D.cStart[l];
+  }
+  D.conf = D.conf.subarray(0, written);
   // punts: els carrils de tram del fitxer; els connectors, la mateixa corba de Bézier que scripts/lanes.mjs
   let tot = 0;
   for (let l = 0; l < nSeg; l++) tot += D.ptCount[l];
