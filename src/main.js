@@ -7,10 +7,19 @@ import { createTraffic } from './traffic.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
 import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
 
-const DATA = '/data/';
+const mapId = new URLSearchParams(location.search).get('map');
+async function dataDirectory(id) {
+  if (id === null) return '/data/';
+  if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id)) throw new Error('Identificador de mapa invàlid');
+  const root = (import.meta.env.VITE_ATLAS_URL || '/atlas').replace(/\/$/, '');
+  const base = root + '/' + id + '/';
+  const { version } = await retry(async () => (await fetchOk(base + 'current.json', { cache: 'no-cache' })).json());
+  if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('Versió de mapa invàlida');
+  return base + version + '/';
+}
 // versió de les dades (canvia a cada compilació): el navegador no pot barrejar dades antigues amb codi nou
 const DATA_V = typeof __DATA_V__ !== 'undefined' ? __DATA_V__ : 'dev'; // (a les captures sense el client de Vite no hi és)
-const dataUrl = (n) => DATA + n + '?v=' + DATA_V + (n.startsWith('rails.bin') ? '-5' : '');
+const dataUrl = (n) => DATA + n + (mapId === null ? '?v=' + DATA_V + (n.startsWith('rails.bin') ? '-5' : '') : '');
 const canvas = document.getElementById('scene');
 // mida del llenç (o finestra), mai zero: una pestanya que es carrega amagada o una finestra minimitzada donen 0 × 0, i la
 // relació d'aspecte (0 / 0 = NaN) deixava la càmera i el zoom en NaN per sempre
@@ -74,13 +83,33 @@ async function retry(fn, tries = 4) {
     try { return await fn(); } catch (e) { if (k >= tries - 1) throw e; await new Promise((r) => setTimeout(r, 350 * 2 ** k)); }
   }
 }
-const fetchOk = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(r.status + ' ' + url); return r; };
+const fetchOk = async (url, options) => { const r = await fetch(url, options); if (!r.ok) throw new Error(r.status + ' ' + url); return r; };
 // si la càrrega inicial falla del tot, es diu (abans la barra es quedava aturada per sempre)
 const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader .lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
 addEventListener('unhandledrejection', loadFailed);
 addEventListener('error', loadFailed);
+const DATA = await dataDirectory(mapId);
 const meta = await retry(async () => (await fetchOk(dataUrl('map.json'))).json());
+if (mapId !== null) {
+  if (meta.atlas?.schema !== 1 || meta.atlas.id !== mapId) throw new Error('Paquet incompatible');
+  document.title = meta.atlas.name + ' des de dalt';
+  document.querySelector('meta[name="description"]').content = document.title;
+  document.querySelector('meta[name="apple-mobile-web-app-title"]').content = meta.atlas.name;
+  document.querySelector('#loader .lt-msg').textContent = meta.atlas.name;
+  const credits = document.querySelector('.credits');
+  const sources = document.createElement('a');
+  const attribution = [document.title, ...meta.atlas.credits, dataUrl('map.json')].join('\n\n');
+  sources.href = URL.createObjectURL(new Blob([attribution], { type: 'text/plain;charset=utf-8' }));
+  sources.target = '_blank';
+  sources.rel = 'noopener';
+  sources.textContent = 'Fonts i crèdits';
+  sources.title = meta.atlas.credits.join(' · ');
+  credits.replaceChildren('© ', credits.querySelector('a'), ' · ', sources);
+}
 const SIZE = meta.size;
+const initialView = { ...(meta.atlas?.view ?? { x: SIZE * 0.59, z: SIZE * 0.42, h: 5200 }) };
+const viewParams = new URLSearchParams(location.search);
+for (const k of ['x', 'z', 'h']) if (viewParams.has(k)) initialView[k] = +viewParams.get(k);
 
 // ---------- Mapa d'ombres ----------
 const SM = isMobile ? 2048 : 4096;
@@ -345,8 +374,11 @@ fetch(dataUrl('lamps.webp')).then((r) => (r.ok ? r.blob() : Promise.reject()))
     const t = new THREE.Texture(img);
     t.flipY = false; t.colorSpace = THREE.NoColorSpace; t.magFilter = THREE.NearestFilter; t.needsUpdate = true;
     shared.uLampTex.value = t; shared.uLampPx.value = img.width;
-    shared.uLampList.value = lampList(img);
-    shared.uLampListOn.value = shared.uLampList.value && OPT.lamplist !== false ? 1 : 0;
+    // En termes grans el shader consulta els veïns directament i estalvia una segona textura.
+    if (img.width <= 2048 && OPT.lamplist !== false) {
+      shared.uLampList.value = lampList(img);
+      shared.uLampListOn.value = 1;
+    }
     touch();
   }).catch(() => {});
 // binaris comprimits amb gzip (public/data/*.bin.gz, fets per scripts/pack-data.mjs): el navegador els descomprimeix
@@ -384,8 +416,7 @@ async function loadFx() {
 // peces de la capa plana (scripts/flattiles.mjs): les de la vista inicial es baixen alhora que les textures
 const FLAT = meta.flatTiles || [];
 const flatStart = (() => {
-  const q = new URLSearchParams(location.search), a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
-  const x = q.has('x') ? +q.get('x') : SIZE * 0.59, z = q.has('z') ? +q.get('z') : SIZE * 0.42, h = q.has('h') ? +q.get('h') : 5200;
+  const { x, z, h } = initialView, a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
   const R = Math.hypot(th * h * a, th * h) + 150, d = (t) => Math.hypot(t.x - x, t.z - z);
   const base = FLAT.filter((t) => !t.d).sort((p, q2) => d(p) - d(q2));
   return { first: base.filter((t) => d(t) < R + t.r), rest: base.filter((t) => d(t) >= R + t.r) };
@@ -401,8 +432,7 @@ const getDetailBuf = (t) => {
   return p;
 };
 const detailStart = (() => {
-  const q = new URLSearchParams(location.search), a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
-  const x = q.has('x') ? +q.get('x') : SIZE * 0.59, z = q.has('z') ? +q.get('z') : SIZE * 0.42, h = q.has('h') ? +q.get('h') : 5200;
+  const { x, z, h } = initialView, a = VW() / VH(), th = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
   if (h > 4500) return [];
   const R = Math.hypot(th * h * a, th * h) + 150;
   return FLAT.filter((t) => t.d && Math.hypot(t.x - x, t.z - z) < R + t.r);
@@ -709,12 +739,7 @@ function wantDetail(now) {
 }
 
 // ---------- Controls: només desplaçar i fer zoom ----------
-const view = { x: SIZE * 0.59, z: SIZE * 0.42, h: 5200 };
-// vista inicial des de l'adreça (?x=&z=&h=), útil per a captures
-{
-  const q = new URLSearchParams(location.search);
-  for (const k of ['x', 'z', 'h']) if (q.has(k)) view[k] = +q.get(k);
-}
+const view = { ...initialView };
 const goal = { ...view };
 const H_MIN = 140;
 const MB = meta.muni; // extensió del terme municipal [minX, minZ, maxX, maxZ]
@@ -1561,7 +1586,7 @@ canvas.addEventListener('webglcontextrestored', () => location.reload());
 
 // ---------- Estils ----------
 const post = createPost(renderer, shared);
-const traffic = createTraffic({ renderer, fetchBin });
+const traffic = createTraffic({ renderer, fetchBin, fgc: !meta.atlas });
 const carsBtn = document.getElementById('cars');
 post.uniforms.tFx.value = fx;
 post.uniforms.tMask.value = mask;
@@ -1778,6 +1803,7 @@ function orthoUrl(meters, px) {
 }
 function closeCompare() { cmp.open = false; cmp.el?.remove(); cmp.el = null; }
 function openCompare() {
+  if (meta.atlas && meta.atlas.crs !== 'EPSG:25831') return;
   if (cmp.open) return closeCompare();
   cmp.open = true;
   const shot = captureSquare(), st = STYLES[current];
@@ -1786,10 +1812,11 @@ function openCompare() {
   el.id = 'compare';
   const km = shot.meters >= 1000 ? (shot.meters / 1000).toFixed(shot.meters >= 10000 ? 0 : 1).replace('.', ',') + ' km' : Math.round(shot.meters) + ' m';
   el.innerHTML = `<div class="cmp-row">
-      <figure><img class="a" alt="El mapa"><figcaption><b>Sant Cugat des de dalt</b><span>${num(current)} · ${st.name}</span></figcaption></figure>
+      <figure><img class="a" alt="El mapa"><figcaption><b></b><span>${num(current)} · ${st.name}</span></figcaption></figure>
       <figure><div class="ph"><img class="b" alt="Ortofoto"><i>Carregant la foto aèria…</i></div><figcaption><b>Foto aèria</b><span>Ortofoto de l'ICGC</span></figcaption></figure>
     </div>
     <div class="cmp-bar"><span>Mateix quadrat de ${km} de costat</span><button class="save">Desa la imatge</button><button class="close" aria-label="Tanca">Tanca · Esc</button></div>`;
+  el.querySelector('figcaption b').textContent = document.title;
   el.querySelector('.a').src = shot.url;
   const img = el.querySelector('.b');
   img.crossOrigin = 'anonymous';
@@ -1806,9 +1833,9 @@ function openCompare() {
     g.fillStyle = '#111316'; g.fillRect(0, 0, c.width, c.height);
     g.drawImage(a, G, G, S, S); g.drawImage(img, S + G * 2, G, S, S);
     g.fillStyle = '#f3efe6'; g.font = `500 ${F}px Inter, system-ui, sans-serif`;
-    g.fillText(`Sant Cugat des de dalt · ${st.name}`, G, S + G + F * 1.3);
+    g.fillText(`${document.title} · ${st.name}`, G, S + G + F * 1.3);
     g.fillText('Foto aèria · Ortofoto © ICGC', S + G * 2, S + G + F * 1.3);
-    c.toBlob((b) => { const u = URL.createObjectURL(b), l = document.createElement('a'); l.href = u; l.download = `sant-cugat-${st.id}-vs-foto.png`; l.click(); setTimeout(() => URL.revokeObjectURL(u), 4000); }, 'image/png');
+    c.toBlob((b) => { const u = URL.createObjectURL(b), l = document.createElement('a'); l.href = u; l.download = `${mapId ?? 'sant-cugat'}-${st.id}-vs-foto.png`; l.click(); setTimeout(() => URL.revokeObjectURL(u), 4000); }, 'image/png');
   });
   document.body.appendChild(el);
 }

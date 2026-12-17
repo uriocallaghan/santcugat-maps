@@ -34,6 +34,8 @@ self.addEventListener('fetch', (e) => {
   const u = new URL(req.url);
   if (u.origin === location.origin) {
     if (u.pathname.startsWith('/api/')) return;
+    // El punter també es revalida si VITE_ATLAS_URL tria una altra ruta del mateix domini.
+    if (u.pathname.startsWith('/atlas/') || u.pathname.endsWith('/current.json')) return;
     if (req.mode === 'navigate') {
       e.respondWith(fetch(req).then((r) => { if (r.ok) { const copy = r.clone(); caches.open(SHELL).then((c) => c.put('/', copy)); } return r; })
         .catch(() => caches.match('/', { ignoreVary: true })));

@@ -596,7 +596,7 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
   const qv = qvx;
   const sq = (v) => qv(v) / Q; // coordenada tal com quedarà guardada
   const qy = (y) => Math.min(65535, Math.max(0, Math.round(y * QY)));
-  const TB = 12, TS = SIZE / TB;
+  const TB = Math.ceil(SIZE / 1000), TS = SIZE / TB;
   const chunks = new Map();
   const stats = { hip: 0, hipFail: 0, quad: 0, ridge: 0, chimney: 0, window: 0, ac: 0, tank: 0, vent: 0, sky: 0, dish: 0, hvac: 0, fan: 0, strip: 0, nave: 0, tHip: 0, tCap: 0, tTileF: 0, tFlat: 0 };
 

@@ -8,7 +8,53 @@ npm run dev          # http://localhost:5173
 npm run build        # web estàtica a dist/
 ```
 
-## Dades
+## Atles municipal
+
+El mateix generador produeix un paquet estàtic per territori. El visor obre el mapa original a `/` i resol cada paquet amb `/?map=<id>`, per exemple `/?map=170947#maqueta`. Els estils, els shaders, les cobertes, la geometria de carrers i la simulació viària són compartits.
+
+Amb Node 22, Python 3.10 o posterior i SQLite amb R-tree, des de l'arrel del projecte:
+
+```bash
+npm ci
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r scripts/atlas/requirements.txt
+npm run atlas -- catalog                   # data-raw/atlas/catalog.json
+npm run atlas -- index                     # un PBF i un índex SQLite per regió
+npm run atlas -- check --all --jobs 2      # límits, correspondència, presència de vies i cobertura del relleu
+npm run atlas -- build 170947 082055       # Llívia i Sant Cugat
+npm run atlas -- verify 170947 082055
+npm run dev
+```
+
+`build` prepara el catàleg i l'índex si cal. `npm run atlas -- build --all` processa els 947 municipis. Per repartir la feina, passa subconjunts de codis del catàleg als diferents processos. `--jobs` limita el nombre de municipis simultanis a cada procés (1 per defecte). Cada procés Node pot ocupar diversos GiB, sobretot en teixit urbà dens. Les descàrregues, les dades intermèdies i els paquets requereixen espai addicional. L'extracte regional observat ocupa 263 MiB i l'índex 1,6 GiB.
+
+Com a referència per dimensionar els lots, Barcelona va generar 278.425 volums i un paquet de 105 MiB en 21 min 15 s amb un pic de 10,9 GiB de RAM i l'índex ja preparat. En aquesta prova, el càlcul de cobertes de CGAL en WebAssembly va arribar al límit de 2 GiB. Quan falla l'esquelet d'una teulada, el motor prova geometries més senzilles i pot acabar amb una coberta plana. El registre inclou els recomptes de cada mètode.
+
+### De les fonts a l'estil
+
+1. `scripts/atlas/catalog.py` llegeix els límits 1:5.000 i caps de municipi del [WFS de l'ICGC](https://geoserveis.icgc.cat/servei/catalunya/divisions-administratives/wfs?service=WFS&request=GetCapabilities) en EPSG:25831. Comprova la superfície, els codis i la posició del nucli. Manté illes i forats. Centra la vista al nucli i enquadra el terme en un quadrat mètric amb marge.
+2. L'índex regional de [Geofabrik](https://download.geofabrik.de/europe/spain/cataluna.html) permet consultar vies, vegetació, mobiliari, edificis i usos del sòl per intersecció amb el terme més 100 m de marge. Conserva els nodes de les vies i els anells dels multipolígons. La línia de costa orientada delimita el mar. © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
+3. Els catàlegs ATOM d'[INSPIRE Buildings](https://www.catastro.hacienda.gob.es/INSPIRE/buildings/ES.SDGC.bu.atom.xml) aporten l'enllaç de cada ZIP. El codi de l'ICGC i el del Cadastre poden diferir. El generador creua província, posició del nucli i similitud del nom, i rebutja coincidències ambigües o duplicades. `check` comprova la correspondència i `build` descarrega i valida els GML. Els volums i piscines cadastrals tenen prioritat. OSM completa els buits. `--osm-only` prescindeix del Cadastre de manera explícita.
+4. [Copernicus WorldDEM-30](https://registry.opendata.aws/copernicus-dem/) aporta un model de superfície global d'uns 30 m. Es reprojecta a la graella local i es comprova la cobertura dins del polígon. Per a més detall, passa `--dem relleu.tif --dem-credit "Atribució"` amb un GeoTIFF georeferenciat, cotes en metres i cobertura de tots els termes seleccionats. Es mostreja cada 5 m.
+5. El compilador treballa en metres des de la cantonada nord-oest. Manté la precisió vectorial de 7,6 mm, adapta el nombre de peces i limita els ràsters de sòl a 4.096 píxels per costat. Quan falten inventaris locals, aproxima voreres i fanals a partir de les vies i deriva l'arbrat d'OSM i dels usos del sòl. La base municipal 1:500, els jardins classificats amb ortofoto i els trens FGC pertanyen a la generació original de Sant Cugat.
+
+### Regeneració i publicació
+
+Cada `--cache` representa una instantània de fonts. Per actualitzar-les, indica una carpeta nova a totes les ordres. Pots fixar un extracte local amb `--pbf`. El paquet inclou crèdits, CRS, enquadrament, recomptes i empremtes SHA-256 de les entrades i del compilador. Una segona execució comprova els fitxers de cada versió abans de reutilitzar-la. Un error queda identificat pel codi del municipi, el lot continua i l'ordre acaba amb estat d'error. Els registres del compilador són a `<cache>/logs/`. Torna a executar el mateix lot per reprendre'l.
+
+La sortida és `public/atlas/<id>/<sha256>/` amb les peces, ràsters, `map.json` i un manifest. El generador actualitza `current.json` atòmicament després de validar el paquet. `npm run atlas -- verify --all` revisa els directoris de la sortida. Per publicar els paquets independentment de Vite, fes servir `--output` fora de `public/` i defineix `VITE_ATLAS_URL` en compilar el visor. Serveix els directoris versionats amb memòria cau immutable i els punters amb revalidació. En un altre domini cal habilitar CORS. Publica els punters al final i conserva les versions anteriors mentre hi hagi lectors.
+
+### Una altra regió
+
+El contracte d'entrada és una FeatureCollection GeoJSON WGS84 amb Polygon o MultiPolygon, propietats `id` (text de fins a 80 caràcters, minúscules ASCII, dígits, guió i guió baix, primer caràcter alfanumèric) i `name`. El centre opcional `center: [longitud, latitud]` ha de ser interior. S'escull la zona UTM del centre. Aquests paquets fan servir edificis OSM. El format admet termes dins de la cobertura UTM, sense creuar l'antimeridià, que càpiguen en un quadrat de 64 km amb marge. Cal subdividir àrees més grans abans d'importar-les.
+
+```bash
+npm run atlas -- build --all --boundaries termes.geojson --boundary-credit "Atribució dels límits" --pbf regio.osm.pbf
+python3 tests/test_atlas.py  # prova local amb un polígon amb forat i una illa a l'hemisferi sud
+```
+
+## Dades del mapa original de Sant Cugat
 
 ```bash
 npm run data:fetch   # relleu (ICGC) i capes d'OSM a data-raw/ (no es versiona)

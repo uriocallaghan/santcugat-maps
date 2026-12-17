@@ -303,7 +303,7 @@ void main() {
   gl_FragColor = vec4(outC + glow * (1. - body), (body + shad * (1. - body) + length(glow) * .6 * (1. - body)) * alpha * uAlpha);
 }`;
 
-export function createTraffic({ renderer, fetchBin }) {
+export function createTraffic({ renderer, fetchBin, fgc = true }) {
   let D = null, loading = false, failed = false;
   // estat dels cotxes (estructura de vectors). s = posició de l'eix del davant sobre el carril
   const lane = new Int32Array(MAX), prv = new Int32Array(MAX), nxt = new Int32Array(MAX), seg = new Uint16Array(MAX);
@@ -539,7 +539,7 @@ export function createTraffic({ renderer, fetchBin }) {
   const trains = createTrains();
   let tLoading = false;
   const ensure = () => {
-    if (!trains.ready && !tLoading && !XO.noTrains) {
+    if (fgc && !trains.ready && !tLoading && !XO.noTrains) {
       tLoading = true;
       fetchBin('rails.bin').then((b) => { trains.load(b); occ.load(trains.occ); rebuildOverpasses(); }).catch((e) => console.warn('trens:', e)).finally(() => { tLoading = false; });
     }

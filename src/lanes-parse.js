@@ -98,7 +98,10 @@ export function parseLanes(buf) {
     if (D.flags[l] & 1 && n > 2) { D.vpt[a] = D.vpt[a + 1]; D.vpt[a + n - 1] = D.vpt[a + n - 2]; }
   }
   // graella de 100 m: carrils de tram (no connectors) per a la bombolla
-  const G = 100, gn = Math.ceil(12000 / G);
+  const G = 100;
+  let extent = 0;
+  for (let i = 0; i < D.px.length; i++) extent = Math.max(extent, D.px[i], D.pz[i]);
+  const gn = Math.floor(extent / G) + 1;
   const cells = new Map();
   for (let l = 0; l < N; l++) {
     if (D.flags[l] & 1) continue;
@@ -113,4 +116,3 @@ export function parseLanes(buf) {
   D.cells = cells; D.G = G; D.gn = gn;
   return D;
 }
-
