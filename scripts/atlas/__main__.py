@@ -24,7 +24,7 @@ def main():
     parser.add_argument("--boundary-credit", help="Atribució dels límits propis")
     parser.add_argument("--dem", type=Path, help="GeoTIFF local en metres, amb CRS")
     parser.add_argument("--dem-credit", help="Atribució del GeoTIFF")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     args.cache = args.cache.resolve()
     args.output = args.output.resolve()
     if args.jobs < 1 or any(not ID.fullmatch(code) for code in args.ids):

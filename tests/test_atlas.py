@@ -45,6 +45,18 @@ def fixture(folder):
 
 
 class AtlasTest(unittest.TestCase):
+    def test_rounded_road_marking(self):
+        # L'aresta inicial desapareix en passar a mil·límetres. Abans Clipper no retornava.
+        script = """
+            import assert from 'node:assert/strict';
+            import { asphaltClipper } from './scripts/streets.mjs';
+            const clip = asphaltClipper([{ outer: [[0, 0], [10, 0], [10, 10], [0, 10]], holes: [] }]);
+            const line = [[1, 2], [1.0002, 2], [2, 1], [3, 4]];
+            assert.deepEqual(clip(line), [[[1, 2], [2, 1], [3, 4]]]);
+            assert.deepEqual(clip(line.slice(0, 2)), []);
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True, timeout=10)
+
     def test_coast(self):
         area = box(0, 0, 1, 1)
         coast = LineString([(-1, .5), (2, .5)])
@@ -63,7 +75,7 @@ class AtlasTest(unittest.TestCase):
             build = cli + ["build", "sud", *paths, "--boundaries", "area.json",
                            "--pbf", "region.pbf", "--dem", "dem.tif",
                            "--boundary-credit", "test", "--dem-credit", "test"]
-            verify = cli + ["verify", "sud", *paths]
+            verify = cli + ["verify", *paths, "sud"]
             subprocess.run(build, cwd=folder, check=True)
             dest = folder / "out/sud"
             pointer = dest / "current.json"

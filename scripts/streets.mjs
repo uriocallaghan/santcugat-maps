@@ -236,8 +236,11 @@ export function asphaltClipper(pieces, strips = [], cell = 100) {
     return a;
   };
   return (line) => {
-    if (line.length < 2) return [];
-    const P = toP(line), bb = bboxOf([P]), clip = [];
+    // En arrodonir a mil·límetres, dos punts poden coincidir. Una aresta inicial
+    // de longitud zero pot deixar Clipper en un bucle en afegir un camí obert.
+    const P = toP(line).filter((p, i, pts) => !i || p.X !== pts[i - 1].X || p.Y !== pts[i - 1].Y);
+    if (P.length < 2) return [];
+    const bb = bboxOf([P]), clip = [];
     for (let j = Math.floor(bb[1] / cell); j <= Math.floor(bb[3] / cell); j++) for (let i = Math.floor(bb[0] / cell); i <= Math.floor(bb[2] / cell); i++) clip.push(...cellArea(i, j));
     if (!clip.length) return [];
     const c = new Clipper();
