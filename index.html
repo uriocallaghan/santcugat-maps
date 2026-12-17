@@ -81,7 +81,25 @@
   <body>
     <canvas id="scene"></canvas>
 
-    <nav id="dock" class="dock" aria-label="Làmines"></nav>
+    <nav id="dock" class="dock" aria-label="Municipis i làmines">
+      <button id="search-toggle" class="plate" aria-label="Cerca un municipi" title="Cerca un municipi" aria-haspopup="dialog" aria-controls="map-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M10 1a9 9 0 1 0 5.2 16.35l5.65 5.65L23 20.85l-5.65-5.65A9 9 0 0 0 10 1m0 3a6 6 0 1 1 0 12 6 6 0 1 1 0-12"/></svg>
+      </button>
+      <span class="dock-divider" aria-hidden="true"></span>
+    </nav>
+
+    <dialog id="map-search" aria-label="Cerca un municipi">
+      <div class="search-field">
+        <input id="municipality" type="search" placeholder="Cerca un municipi" aria-label="Cerca un municipi"
+          role="combobox" aria-autocomplete="list" aria-controls="municipalities" aria-expanded="false"
+          autocomplete="off" spellcheck="false" enterkeyhint="go" autofocus />
+        <button id="search-close" aria-label="Tanca la cerca">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+        </button>
+      </div>
+      <div id="municipalities" role="listbox" aria-label="Municipis"></div>
+      <p role="status"></p>
+    </dialog>
 
     <nav class="styles" aria-label="Estils del mapa">
       <button id="prev" class="arrow" aria-label="Estil anterior">&#8249;</button>

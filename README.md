@@ -12,6 +12,8 @@ npm run build        # web estàtica a dist/
 
 El mateix generador produeix un paquet estàtic per territori. El visor obre el mapa original a `/` i resol cada paquet amb `/?map=<id>`, per exemple `/?map=170947#maqueta`. Els estils, els shaders, les cobertes, la geometria de carrers i la simulació viària són compartits.
 
+Obre la lupa de la barra de làmines i escriu el nom del municipi. Pots ometre accents, guionets i apòstrofs. Tria un resultat amb el ratolí, el dit o les fletxes i Retorn. El visor conserva la làmina activa i centra la vista al nou nucli. L'entrada «Sant Cugat del Vallès · Original» torna a la versió de `/`.
+
 Amb Node 22, Python 3.10 o posterior i SQLite amb R-tree, des de l'arrel del projecte:
 
 ```bash
@@ -22,8 +24,8 @@ python3 -m pip install -r scripts/atlas/requirements.txt
 npm run atlas -- catalog                   # data-raw/atlas/catalog.json
 npm run atlas -- index                     # un PBF i un índex SQLite per regió
 npm run atlas -- check --all --jobs 2      # límits, correspondència, presència de vies i cobertura del relleu
-npm run atlas -- build 170947 082055       # Llívia i Sant Cugat
-npm run atlas -- verify 170947 082055
+npm run atlas -- build --all               # genera la regió i l'índex de cerca
+npm run atlas -- verify --all
 npm run dev
 ```
 
@@ -40,6 +42,10 @@ Com a referència per dimensionar els lots, Barcelona va generar 278.425 volums 
 5. El compilador treballa en metres des de la cantonada nord-oest. Manté la precisió vectorial de 7,6 mm, adapta el nombre de peces i limita els ràsters de sòl a 4.096 píxels per costat. Quan falten inventaris locals, aproxima voreres i fanals a partir de les vies i deriva l'arbrat d'OSM i dels usos del sòl. La base municipal 1:500, els jardins classificats amb ortofoto i els trens FGC pertanyen a la generació original de Sant Cugat.
 
 ### Regeneració i publicació
+
+Cada `build` publica `search.json` a l'arrel de la sortida amb els identificadors i noms dels paquets disponibles, inclosos els de lots previs. El cercador llegeix aquest índex quan s'obre. Publica'l després dels punters, amb revalidació. Per reconstruir-lo a partir dels paquets ja generats, executa `npm run atlas -- search-index` amb el mateix `--output`. La generació fa servir un bloqueig POSIX per coordinar les escriptures simultànies de l'índex (Linux o macOS).
+
+Per generar només una part del catàleg, passa els codis, per exemple `npm run atlas -- build 170947 082055`. Cada fase de Node té un límit de 3.600 segons, configurable amb `--timeout`. El motor conserva la coberta plana si dos patis comparteixen un vèrtex i omet els segments de marques viàries que desapareixen en arrodonir-los.
 
 Cada `--cache` representa una instantània de fonts. Per actualitzar-les, indica una carpeta nova a totes les ordres. Pots fixar un extracte local amb `--pbf`. El paquet inclou crèdits, CRS, enquadrament, recomptes i empremtes SHA-256 de les entrades i del compilador. Una segona execució comprova els fitxers de cada versió abans de reutilitzar-la. Un error queda identificat pel codi del municipi, el lot continua i l'ordre acaba amb estat d'error. Els registres del compilador són a `<cache>/logs/`. Torna a executar el mateix lot per reprendre'l.
 

@@ -14,6 +14,11 @@
     Cache-Control = "public, max-age=604800, immutable"
 
 [[headers]]
+  for = "/atlas/search.json"
+  [headers.values]
+    Cache-Control = "public, no-cache"
+
+[[headers]]
   for = "/atlas/:id/current.json"
   [headers.values]
     Cache-Control = "public, no-cache"

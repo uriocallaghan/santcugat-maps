@@ -463,13 +463,27 @@ function hipRoof(ring, party, gTop) {
   return { frags, G, owner, ridges, PL, ed };
 }
 
+// Dos patis que comparteixen un vèrtex poden deixar l'esquelet de CGAL en un bucle.
+// Comprovem els anells oberts, abans d'afegir-hi el vèrtex de tancament.
+function repeatedVertex(rings) {
+  const seen = new Set();
+  for (const ring of rings) {
+    for (const [x, z] of ring) {
+      const key = `${x},${z}`;
+      if (seen.has(key)) return true;
+      seen.add(key);
+    }
+  }
+  return false;
+}
+
 // Coberta a partir de l'esquelet recte de CGAL. Cada cara de l'esquelet baixa fins al seu costat; l'alçada és el
 // temps de l'esquelet (distància al costat). Costats mitgers: els vèrtexs interiors de la seva cara es porten
 // sobre la paret (frontó) i la cara no es dibuixa. Per sobre de gTop, cim pla. Retorna el mateix que hipRoof
 // (peces convexes, G, owner, careners, plans) o null si CGAL no pot.
 function cgalRoof(ring, party, gTop, holes = []) {
   const rings = [ring, ...holes];
-  if (!Math.sign(signedArea(ring))) return null;
+  if (!Math.sign(signedArea(ring)) || repeatedVertex(rings)) return null;
   // costats de tots els anells (exterior i patis), amb la normal cap a la coberta
   const ed = [], base = [];
   for (const [r, rg] of rings.entries()) {

@@ -4,15 +4,16 @@ import { isCmdTile } from './flatgen.js';
 import { isBldTile } from './bldgen.js';
 import { createPost, OPT } from './post.js';
 import { createTraffic } from './traffic.js';
+import { setupMapSearch } from './map-search.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
 import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
 
 const mapId = new URLSearchParams(location.search).get('map');
+const atlasRoot = (import.meta.env.VITE_ATLAS_URL || '/atlas').replace(/\/$/, '');
 async function dataDirectory(id) {
   if (id === null) return '/data/';
   if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id)) throw new Error('Identificador de mapa invàlid');
-  const root = (import.meta.env.VITE_ATLAS_URL || '/atlas').replace(/\/$/, '');
-  const base = root + '/' + id + '/';
+  const base = atlasRoot + '/' + id + '/';
   const { version } = await retry(async () => (await fetchOk(base + 'current.json', { cache: 'no-cache' })).json());
   if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('Versió de mapa invàlida');
   return base + version + '/';
@@ -1723,6 +1724,7 @@ const ICONS = {
   'posta-de-foc': '<path d="M3 11a9 9 0 0 1 18 0z"/><path d="M3 13.2a9 9 0 0 0 18 0z"/>',
 };
 const dock = document.getElementById('dock');
+setupMapSearch(atlasRoot, mapId);
 const plates = PLATES.map((id) => STYLES.findIndex((st) => st.id === id)).filter((j) => j >= 0).map((j, k) => {
   const st = STYLES[j], el = document.createElement('button');
   el.className = 'plate';
@@ -1847,6 +1849,7 @@ function toast(msg) {
   clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove('on'), 2200);
 }
 addEventListener('keydown', (e) => {
+  if (e.target.closest?.('#map-search') || (e.target.id === 'search-toggle' && e.code === 'Space')) return;
   if (e.key === '.' || e.code === 'Period' || e.code === 'NumpadDecimal') { e.preventDefault(); openCompare(); return; }
   if (cmp.open && e.key === 'Escape') { closeCompare(); return; }
   if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); document.body.classList.remove('list-open'); document.body.classList.toggle('picker-on'); return; }

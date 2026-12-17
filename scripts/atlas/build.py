@@ -14,6 +14,7 @@ from pyproj import Transformer
 
 import osm
 import sources
+from catalog import ID
 from storage import sha256, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,11 +62,43 @@ def validate(folder, code):
     return atlas["counts"]
 
 
-def verify(directory, fingerprint=None):
+def current_version(directory):
     pointer = json.loads((directory / "current.json").read_bytes())
     version = pointer["version"]
     if not re.fullmatch("[0-9a-f]{64}", version):
         raise ValueError("Versió incorrecta")
+    return version
+
+
+def search_index(output):
+    # Els lots independents poden acabar alhora. Serialitzem només la lectura
+    # dels punters i la publicació de l'índex, que inclou també els lots anteriors.
+    import fcntl
+
+    output.mkdir(parents=True, exist_ok=True)
+    lock = os.open(output, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = []
+        for pointer in sorted(output.glob("*/current.json")):
+            directory = pointer.parent
+            if not ID.fullmatch(directory.name):
+                continue
+            try:
+                version = current_version(directory)
+                atlas = json.loads((directory / version / "map.json").read_bytes())["atlas"]
+                if atlas["id"] == directory.name and atlas["schema"] == 1:
+                    entries.append(dict(id=directory.name, name=atlas["name"]))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"{directory.name}: paquet omès del cercador ({exc})")
+        write_json(output / "search.json", entries)
+        return len(entries)
+    finally:
+        os.close(lock)
+
+
+def verify(directory, fingerprint=None):
+    version = current_version(directory)
     folder = directory / version
     manifest = folder / "manifest.json"
     if sha256(manifest) != version:
@@ -164,7 +197,8 @@ def compile_map(place, args, index, compiler):
         with log.open("w") as f:
             for script in ("build-map", "pack-data"):
                 result = subprocess.run(["node", "--max-old-space-size=12288", f"scripts/{script}.mjs"],
-                                        cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT)
+                                        cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT,
+                                        timeout=args.timeout)
                 if result.returncode:
                     raise RuntimeError(f"{script} ({result.returncode}), vegeu {log}")
         counts = validate(output, place.id)

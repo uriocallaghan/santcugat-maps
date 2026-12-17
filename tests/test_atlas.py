@@ -45,6 +45,26 @@ def fixture(folder):
 
 
 class AtlasTest(unittest.TestCase):
+    def test_touching_courtyards(self):
+        # CGAL es pot bloquejar amb dos patis que comparteixen un vèrtex.
+        script = """
+            import assert from 'node:assert/strict';
+            import { createRequire } from 'node:module';
+            import { createRoofDetail } from './scripts/roofs.mjs';
+            const { SkeletonBuilder } = createRequire(import.meta.url)('straight-skeleton');
+            let calls = 0;
+            SkeletonBuilder.buildFromPolygon = () => { calls++; return null; };
+            const engine = createRoofDetail({ SIZE: 5000, QY: 16, BLD: [], centroid: r => r[0] });
+            const square = (x, d) => [[x, x], [x, x+d], [x+d, x+d], [x+d, x]];
+            const outer = square(10, 24);
+            for (const x of [18, 20]) {
+                const holes = [square(14, 4), square(x, 4)];
+                assert.equal(engine.tileRoof({ outer, holes }, outer, 6, [1, 2, 3], 42, holes), false);
+                assert.equal(calls, x === 18 ? 0 : 1);
+            }
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True, timeout=10)
+
     def test_rounded_road_marking(self):
         # L'aresta inicial desapareix en passar a mil·límetres. Abans Clipper no retornava.
         script = """
@@ -77,6 +97,8 @@ class AtlasTest(unittest.TestCase):
                            "--boundary-credit", "test", "--dem-credit", "test"]
             verify = cli + ["verify", *paths, "sud"]
             subprocess.run(build, cwd=folder, check=True)
+            search = folder / "out/search.json"
+            self.assertEqual(json.loads(search.read_bytes()), [dict(id="sud", name="Sud")])
             dest = folder / "out/sud"
             pointer = dest / "current.json"
             version = json.loads(pointer.read_text())["version"]
@@ -92,6 +114,17 @@ class AtlasTest(unittest.TestCase):
             subprocess.run(build, cwd=folder, check=True)
             self.assertEqual(json.loads(pointer.read_text())["version"], version)
             subprocess.run(verify, cwd=folder, check=True)
+
+            # Un altre lot al mateix directori s'afegeix al cercador.
+            area = json.loads((folder / "area.json").read_bytes())
+            area["features"][0]["properties"] = dict(id="nou", name="Nou")
+            (folder / "nou.json").write_text(json.dumps(area))
+            second = build.copy()
+            second[second.index("sud")] = "--all"
+            second[second.index("area.json")] = "nou.json"
+            subprocess.run(second, cwd=folder, check=True)
+            self.assertEqual(json.loads(search.read_bytes()),
+                             [dict(id="nou", name="Nou"), dict(id="sud", name="Sud")])
 
             # Una font sense cobertura deixa publicat el paquet vàlid anterior.
             with rasterio.open(folder / "dem.tif", "r+") as dem:
