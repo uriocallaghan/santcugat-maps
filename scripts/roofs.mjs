@@ -10,22 +10,36 @@ import { encodeRd, decodeRd, packRdTile, PROPS, PROP_IDS, quantArgs, drawProp } 
 // Tot és determinista a partir de l'identificador de l'edifici. Mateix format de vèrtex que b_*:
 // posició uint16×3 + color uint8×4 (r tipus de coberta, g variació, b ús, a oclusió 0 base → 1 dalt).
 import earcut from 'earcut';
-import { createRequire } from 'node:module';
+import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 
-// Esquelet recte de CGAL (paquet straight-skeleton, compilat a Wasm per al navegador): a Node cal fer veure que
-// som en un worker mentre es carrega i s'inicialitza.
-const SkeletonBuilder = await (async () => {
-  const g = globalThis, had = { self: 'self' in g, importScripts: 'importScripts' in g };
-  g.self ??= g; g.importScripts ??= () => {};
-  try {
-    const { SkeletonBuilder: SB } = createRequire(import.meta.url)('straight-skeleton');
-    await SB.init();
-    return SB;
-  } finally {
-    if (!had.importScripts) delete g.importScripts;
-    if (!had.self) delete g.self;
+// CGAL es pot encallar fins i tot en plantes vàlides. Aïllem el Wasm en un
+// sol fil reutilitzable i mantenim l'ordre síncron de les peces del generador.
+let skeleton;
+export function buildSkeleton(rings) {
+  if (!skeleton) {
+    const { port1, port2 } = new MessageChannel();
+    const ready = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(new URL('./skeleton-worker.mjs', import.meta.url), {
+      workerData: { port: port2, ready }, transferList: [port2], execArgv: [],
+    });
+    worker.unref();
+    skeleton = { worker, port: port1, ready };
   }
-})();
+  const { worker, port, ready } = skeleton;
+  port.postMessage(rings);
+  const state = Atomics.wait(ready, 0, 0, 3000);
+  const reply = receiveMessageOnPort(port)?.message;
+  if (reply?.initError) throw new Error(reply.initError);
+  if (state === 'timed-out' || !reply || reply.error) {
+    console.warn('CGAL: es reinicia el fil de cobertes.', reply?.error ?? 'Temps exhaurit');
+    port.close();
+    worker.terminate();
+    skeleton = null;
+    return null;
+  }
+  Atomics.store(ready, 0, 0);
+  return reply.roof;
+}
 
 // ---------- geometria 2D ----------
 export function signedArea(r) {
@@ -503,8 +517,7 @@ function cgalRoof(ring, party, gTop, holes = []) {
   const KV = [];
   order.forEach((o, r) => o.forEach((i, pos) => KV.push({ r, pos, i })));
   const NC = KV.length;
-  let res = null;
-  try { res = SkeletonBuilder.buildFromPolygon(order.map((o, r) => [...o.map((i) => rings[r][i]), rings[r][o[0]]])); } catch { res = null; }
+  const res = buildSkeleton(order.map((o, r) => [...o.map((i) => rings[r][i]), rings[r][o[0]]]));
   if (!res || !res.polygons.length) return null;
   const V = res.vertices.map((v) => [v[0], v[1], v[2]]);
   // cara → costat original (els dos vèrtexs del contorn de la cara, consecutius al mateix anell)

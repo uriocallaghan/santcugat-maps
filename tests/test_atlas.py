@@ -49,21 +49,34 @@ class AtlasTest(unittest.TestCase):
         # CGAL es pot bloquejar amb dos patis que comparteixen un vèrtex.
         script = """
             import assert from 'node:assert/strict';
-            import { createRequire } from 'node:module';
             import { createRoofDetail } from './scripts/roofs.mjs';
-            const { SkeletonBuilder } = createRequire(import.meta.url)('straight-skeleton');
-            let calls = 0;
-            SkeletonBuilder.buildFromPolygon = () => { calls++; return null; };
             const engine = createRoofDetail({ SIZE: 5000, QY: 16, BLD: [], centroid: r => r[0] });
             const square = (x, d) => [[x, x], [x, x+d], [x+d, x+d], [x+d, x]];
             const outer = square(10, 24);
-            for (const x of [18, 20]) {
-                const holes = [square(14, 4), square(x, 4)];
-                assert.equal(engine.tileRoof({ outer, holes }, outer, 6, [1, 2, 3], 42, holes), false);
-                assert.equal(calls, x === 18 ? 0 : 1);
-            }
+            const holes = [square(14, 4), square(18, 4)];
+            assert.equal(engine.tileRoof({ outer, holes }, outer, 6, [1, 2, 3], 42, holes), false);
         """
-        subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True, timeout=10)
+        subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True, timeout=3)
+
+    def test_skeleton_recovery(self):
+        # Planta vàlida amb arestes alineades que bloqueja straight-skeleton 3.0.
+        script = """
+            import assert from 'node:assert/strict';
+            import { buildSkeleton } from './scripts/roofs.mjs';
+            const ring = [
+                [3717.41,3461.29], [3705.81,3461.29], [3705.81,3451.19],
+                [3714.108027,3451.19], [3713.528027,3433.95], [3722.652393,3433.95],
+                [3722.052393,3451.19], [3726.68,3451.19], [3726.68,3454.489428],
+                [3728.318227,3460.04], [3724.909184,3460.04], [3724.879184,3472.89],
+                [3717.41,3472.89], [3717.41,3461.29],
+            ];
+            const rectangle = [[[0,0], [8,0], [8,4], [0,4], [0,0]]];
+            const before = buildSkeleton(rectangle);
+            assert.equal(before.polygons.length, 4);
+            assert.equal(buildSkeleton([ring]), null);
+            assert.deepEqual(buildSkeleton(rectangle), before);
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True, timeout=15)
 
     def test_rounded_road_marking(self):
         # L'aresta inicial desapareix en passar a mil·límetres. Abans Clipper no retornava.
