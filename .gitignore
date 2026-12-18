@@ -4,3 +4,6 @@ data-raw
 shots/
 .netlify
 .DS_Store
+public/atlas/
+__pycache__/
+.venv/

@@ -13,6 +13,21 @@
     # cada publicació demana les dades amb una versió nova a la URL (?v=…): es poden desar una setmana sense revalidar
     Cache-Control = "public, max-age=604800, immutable"
 
+[[headers]]
+  for = "/atlas/search.json"
+  [headers.values]
+    Cache-Control = "public, no-cache"
+
+[[headers]]
+  for = "/atlas/:id/current.json"
+  [headers.values]
+    Cache-Control = "public, no-cache"
+
+[[headers]]
+  for = "/atlas/:id/:version/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
 # l'adreça antiga porta a la principal (amb el mateix camí i paràmetres)
 [[redirects]]
   from = "https://santcugat.oriol.studio/*"

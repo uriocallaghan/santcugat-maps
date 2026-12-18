@@ -97,7 +97,7 @@ export function parseRails(buf) {
   return T;
 }
 
-export function createTrains() {
+export function createTrains(signal) {
   let T = null;
   const trains = [];
   const P = new Float64Array(4);
@@ -121,7 +121,7 @@ export function createTrains() {
   let filled = false;
 
   // ---------- estat de sincronització en temps real ----------
-  const LIVE_ENABLED = !XO.simTrains && typeof fetch === 'function';
+  const LIVE_ENABLED = import.meta.env?.MODE !== 'pages' && !XO.simTrains && typeof fetch === 'function';
   const POLL_MS = 20000;
   const MAX_PREDICT_S = 360; // més enllà (FGC s'ha saltat més d'una captura), la posició és massa vella per avançar-la
   let lastAge = 0;
@@ -470,7 +470,7 @@ export function createTrains() {
     polling = true;
     const myGen = gen;
     try {
-      const r = await fetch('/api/trens', { headers: { accept: 'application/json' } });
+      const r = await fetch('/api/trens', { signal, headers: { accept: 'application/json' } });
       if (myGen !== gen) return; // (reset() mentre esperàvem: ni s'aplica ni es reprograma)
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       // antiguitat de la resposta a la CDN (capçalera Age) + antiguitat de les posicions quan les vam rebre d'FGC
@@ -514,12 +514,12 @@ export function createTrains() {
           // en tornar (p. ex. desbloquejar el mòbil a l'andana): pregunta de seguida (la CDN ho fa barat)
           schedulePoll(200);
         }
-      });
+      }, { signal });
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
         if (typeof document === 'undefined' || !document.hidden) schedulePoll(300);
-      });
+      }, { signal });
     }
     pollLive();
   }

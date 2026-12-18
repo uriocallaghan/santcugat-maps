@@ -8,7 +8,98 @@ npm run dev          # http://localhost:5173
 npm run build        # web estàtica a dist/
 ```
 
-## Dades
+## Atles municipal
+
+**[Continuar la feina amb Astra o ChatGPT](CONTINUAR.md)** · [Descarregar els 947 mapes, les fonts i les proves](https://github.com/uriocallaghan/santcugat-maps/releases/tag/atles-v3-rc1)
+
+El mateix generador produeix un paquet estàtic per territori. El visor obre el mapa original a `/` i resol cada paquet amb `/?map=<id>`, per exemple `/?map=170947#maqueta`. Els estils, els shaders, les cobertes, la geometria de carrers i la simulació viària són compartits.
+
+Obre la lupa de la barra de làmines i escriu el nom del municipi. Pots ometre accents, guionets i apòstrofs. Tria un resultat amb el ratolí, el dit o les fletxes i Retorn. El visor conserva la làmina activa i centra la vista al nou nucli. L'entrada «Sant Cugat del Vallès · Original» torna a la versió de `/`.
+
+Amb Node 22, Python 3.10 o posterior i SQLite amb R-tree, des de l'arrel del projecte:
+
+```bash
+npm ci
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r scripts/atlas/requirements.txt
+npm run atlas -- catalog                   # data-raw/atlas/catalog.json
+npm run atlas -- index                     # un PBF i un índex SQLite per regió
+npm run atlas -- check --all --jobs 2      # límits, correspondència, presència de vies i cobertura del relleu
+npm run atlas -- build --all               # genera la regió i l'índex de cerca
+npm run atlas -- verify --all
+npm run dev
+```
+
+`build` prepara el catàleg i l'índex si cal. `npm run atlas -- build --all` processa els 947 municipis. Per repartir la feina, passa subconjunts de codis del catàleg als diferents processos. `--jobs` limita el nombre de municipis simultanis a cada procés (1 per defecte). Cada procés Node pot ocupar diversos GiB, sobretot en teixit urbà dens. Les descàrregues, les dades intermèdies i els paquets requereixen espai addicional. L'extracte regional observat ocupa 263 MiB i l'índex 1,6 GiB.
+
+Com a referència per dimensionar els lots, Barcelona va generar 278.425 volums i un paquet de 105 MiB en 21 min 15 s amb un pic de 10,9 GiB de RAM i l'índex ja preparat. En aquesta prova, el càlcul de cobertes de CGAL en WebAssembly va arribar al límit de 2 GiB. Quan falla l'esquelet d'una teulada, el motor prova geometries més senzilles i pot acabar amb una coberta plana. El registre inclou els recomptes de cada mètode.
+
+### De les fonts a l'estil
+
+1. `scripts/atlas/catalog.py` llegeix els límits 1:5.000 i caps de municipi del [WFS de l'ICGC](https://geoserveis.icgc.cat/servei/catalunya/divisions-administratives/wfs?service=WFS&request=GetCapabilities) en EPSG:25831. Comprova la superfície, els codis i la posició del nucli. Manté illes i forats. Centra la vista al nucli i enquadra el terme en un quadrat mètric amb marge.
+2. L'índex regional de [Geofabrik](https://download.geofabrik.de/europe/spain/cataluna.html) permet consultar vies, vegetació, mobiliari, edificis i usos del sòl per intersecció amb el terme més 100 m de marge. Conserva els nodes de les vies i els anells dels multipolígons. La línia de costa orientada delimita el mar. © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
+3. Els catàlegs ATOM d'[INSPIRE Buildings](https://www.catastro.hacienda.gob.es/INSPIRE/buildings/ES.SDGC.bu.atom.xml) aporten l'enllaç de cada ZIP. El codi de l'ICGC i el del Cadastre poden diferir. El generador creua província, posició del nucli i similitud del nom, i rebutja coincidències ambigües o duplicades. `check` comprova la correspondència i `build` descarrega i valida els GML. Els volums i piscines cadastrals tenen prioritat. OSM completa els buits. `--osm-only` prescindeix del Cadastre de manera explícita.
+4. [Copernicus WorldDEM-30](https://registry.opendata.aws/copernicus-dem/) aporta un model de superfície global d'uns 30 m. Es reprojecta a la graella local i es comprova la cobertura dins del polígon. Per a més detall, passa `--dem relleu.tif --dem-credit "Atribució"` amb un GeoTIFF georeferenciat, cotes en metres i cobertura de tots els termes seleccionats. Es mostreja cada 5 m.
+5. El compilador treballa en metres des de la cantonada nord-oest. Manté la precisió vectorial de 7,6 mm, adapta el nombre de peces i limita els ràsters de sòl a 4.096 píxels per costat. Quan falten inventaris locals, aproxima voreres i fanals a partir de les vies i deriva l'arbrat d'OSM i dels usos del sòl. La base municipal 1:500, els jardins classificats amb ortofoto i els trens FGC pertanyen a la generació original de Sant Cugat.
+
+### Regeneració i publicació
+
+Cada `build` publica `search.json` a l'arrel de la sortida amb els identificadors i noms dels paquets disponibles, inclosos els de lots previs. El cercador llegeix aquest índex quan s'obre. Publica'l després dels punters, amb revalidació. Per reconstruir-lo a partir dels paquets ja generats, executa `npm run atlas -- search-index` amb el mateix `--output`. La generació fa servir un bloqueig POSIX per coordinar les escriptures simultànies de l'índex (Linux o macOS).
+
+Per generar només una part del catàleg, passa els codis, per exemple `npm run atlas -- build 170947 082055`. Cada fase de Node té un límit de 3.600 segons, configurable amb `--timeout`. El motor conserva la coberta plana si dos patis comparteixen un vèrtex i omet els segments de marques viàries que desapareixen en arrodonir-los. CGAL s'executa en un fil aïllat. Si triga més de tres segons en una planta o falla el mòdul WebAssembly, el generador descarta aquest càlcul, prova les alternatives de coberta i obre un fil nou per al següent càlcul.
+
+L'índex regional conserva els extractes comprimits per àrea i versió de l'extractor. Si canvia el PBF, es recalcula l'extracte i es reutilitza el paquet quan coincideixen el contingut local i la resta d'entrades. El paquet reutilitzat conserva la procedència original.
+
+Cada `--cache` representa una instantània de fonts. Per actualitzar-les, indica una carpeta nova a totes les ordres. Pots fixar un extracte local amb `--pbf`. El paquet inclou crèdits, CRS, enquadrament, recomptes i empremtes SHA-256 de les entrades i del compilador. Una segona execució comprova els fitxers de cada versió abans de reutilitzar-la. Un error queda identificat pel codi del municipi, el lot continua i l'ordre acaba amb estat d'error. Els registres del compilador són a `<cache>/logs/`. Torna a executar el mateix lot per reprendre'l.
+
+La sortida és `public/atlas/<id>/<sha256>/` amb les peces, ràsters, `map.json` i un manifest. El generador actualitza `current.json` atòmicament després de validar el paquet. `npm run atlas -- verify --all` revisa els directoris de la sortida. Per publicar els paquets independentment de Vite, fes servir `--output` fora de `public/` i defineix `VITE_ATLAS_URL` en compilar el visor. Serveix els directoris versionats amb memòria cau immutable i els punters amb revalidació. En un altre domini cal habilitar CORS. Publica els punters al final i conserva les versions anteriors mentre hi hagi lectors.
+
+### Pilot LiDAR opcional
+
+```bash
+python3 -m pip install -r scripts/atlas/requirements-lidar.txt
+npm run atlas -- build --all --lidar fulls --lidar-credit "Font i llicència" --output data-raw/packages
+```
+
+El directori admet fulls LAS/LAZ classificats amb el mateix EPSG mètric que els límits, de fins a cinc milions de cel·les d'1 m² per full. El compilador indexa els fulls per extensió i reutilitza els ràsters per hash. La classe 2 ajusta les cotes, la 5 aporta densitat de capçada i la 6 permet estimar l'alçada del ràfec i el desnivell de la coberta. La geometria de les carenes continua sent procedimental. Es conserven les estimacions de base per a plantes tallades entre fulls, mostres insuficients i discrepàncies grans amb l'alçada prevista. El camp `atlas.measuredRoofs` registra el nombre de volums que passen els filtres.
+
+### Distribució compacta
+
+Per desplegar el visor i les dades junts, genera els paquets de treball fora de `public/` i exporta la distribució a una carpeta neta. Vite copia tot el contingut de `public/` durant la compilació.
+
+```bash
+npm run atlas -- build --all --output data-raw/packages
+npm run atlas -- compact --all --source data-raw/packages --output public/atlas --jobs 4
+npm run atlas -- verify --all --output public/atlas
+npm run build
+```
+
+Si ja tens els originals a `public/atlas`, executa `npm run atlas -- compact --all --output data-raw/web/atlas` i publica aquesta sortida per separat. L'exportació verifica els originals, conserva els binaris gzip i les textures que utilitza el visor, calcula els límits de cada peça i genera els manifests, els punters i l'índex de cerca. Amb `--all` s'exporten tots els paquets presents a l'origen.
+
+El visor prioritza la zona visible i les ombres, anticipa el desplaçament i demana les marques viàries i les cobertes detallades segons el zoom. Quan canvia el mapa, reutilitza el context WebGL i els recursos immutables de la memòria cau HTTP. Els paquets antics fan servir el radi de cada peça.
+
+Per a un servei estàtic amb límit de fitxers, agrupa les peces de la distribució compacta. El compilador subdivideix les peces denses mantenint cada ordre d'edifici sencera. El visor extreu només les peces sol·licitades de cada grup. Amb `--originals`, el compilador crea una finestra de relleu i oclusió si estalvia almenys el 35 % i l'error quadràtic dels dos canals respecte a la font és igual o inferior al de la textura completa. En sortir-ne, el visor carrega la textura completa. Les cotes només es distribueixen en graella si la reconstrucció coincideix píxel per píxel amb la textura i pesa menys. La primera vista de referència és de 16:9 amb la llum d'Hora daurada. La càmera real i l'estil actiu determinen què es carrega.
+
+```bash
+npm run atlas -- bundle --all --source public/atlas --originals data-raw/packages --output data-raw/pages/atlas --jobs 4
+npm run atlas -- verify --all --output data-raw/pages/atlas
+npm run build -- --mode pages --outDir data-raw/pages-ui
+cp -R data-raw/pages-ui/* public/data public/*.png public/*.ico public/*.webmanifest scripts/atlas/_headers data-raw/pages/
+```
+
+Per servir-ho amb Cloudflare Pages, comença amb una carpeta de destinació buida i comprova que el directori final tingui com a màxim 20.000 fitxers de fins a 25 MiB cadascun. El mode `pages` desa els preferits al navegador i simula els trens del mapa original. La compilació habitual utilitza les funcions de Netlify per sincronitzar els preferits i els trens en directe.
+
+### Una altra regió
+
+El contracte d'entrada és una FeatureCollection GeoJSON WGS84 amb Polygon o MultiPolygon, propietats `id` (text de fins a 80 caràcters, minúscules ASCII, dígits, guió i guió baix, primer caràcter alfanumèric) i `name`. El centre opcional `center: [longitud, latitud]` ha de ser interior. S'escull la zona UTM del centre. Aquests paquets fan servir edificis OSM. El format admet termes dins de la cobertura UTM, sense creuar l'antimeridià, que càpiguen en un quadrat de 64 km amb marge. Cal subdividir àrees més grans abans d'importar-les.
+
+```bash
+npm run atlas -- build --all --boundaries termes.geojson --boundary-credit "Atribució dels límits" --pbf regio.osm.pbf
+python3 tests/test_atlas.py  # prova local amb un polígon amb forat i una illa a l'hemisferi sud
+```
+
+## Dades del mapa original de Sant Cugat
 
 ```bash
 npm run data:fetch   # relleu (ICGC) i capes d'OSM a data-raw/ (no es versiona)

@@ -462,7 +462,7 @@ void main() {
   function bakeRelief(needed) {
     const px = uniforms.uHeightPx.value;
     if (!needed || px < 2 || !uniforms.tHeight.value) { uniforms.uRelief.value = 0; return; }
-    const sw = uniforms.uShadowW.value, key = px + ':' + sw.x.toFixed(5) + ':' + sw.y.toFixed(5);
+    const sw = uniforms.uShadowW.value, key = uniforms.tHeight.value.id + ':' + px + ':' + sw.x.toFixed(5) + ':' + sw.y.toFixed(5);
     if (key === reliefKey) { uniforms.uRelief.value = 1; return; }
     const n = Math.min(4096, px);
     if (!reliefRT || reliefRT.width !== n) {

@@ -14,8 +14,26 @@
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="description" content="Sant Cugat del Vallès i Collserola vistos des de dalt, reconstruïts a partir de dades obertes." />
-    <link rel="preload" href="/data/fx_r.webp?v=__DATA_V__" as="fetch" crossorigin />
-    <link rel="preload" href="/data/fx_gb.webp?v=__DATA_V__" as="fetch" crossorigin />
+    <script>
+      const mapId = new URLSearchParams(location.search).get('map');
+      if (mapId !== null) {
+        if (/^[a-z0-9][a-z0-9_-]{0,79}$/.test(mapId)) {
+          const link = document.createElement('link');
+          Object.assign(link, { rel: 'preload', as: 'fetch', crossOrigin: 'anonymous', href: '/atlas/' + mapId + '/current.json' });
+          document.head.append(link);
+        }
+        document.title = 'Atles municipal';
+        document.querySelector('meta[name="description"]').content = document.title;
+        document.querySelector('meta[name="apple-mobile-web-app-title"]').content = document.title;
+        document.querySelector('link[rel="manifest"]').remove();
+      } else {
+        for (const name of ['fx_r', 'fx_gb']) {
+          const link = document.createElement('link');
+          Object.assign(link, { rel: 'preload', as: 'fetch', crossOrigin: 'anonymous', href: '/data/' + name + '.webp?v=__DATA_V__' });
+          document.head.append(link);
+        }
+      }
+    </script>
     
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -69,7 +87,25 @@
   <body>
     <canvas id="scene"></canvas>
 
-    <nav id="dock" class="dock" aria-label="Làmines"></nav>
+    <nav id="dock" class="dock" aria-label="Municipis i làmines">
+      <button id="search-toggle" class="plate" aria-label="Cerca un municipi" title="Cerca un municipi" aria-haspopup="dialog" aria-controls="map-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M10 1a9 9 0 1 0 5.2 16.35l5.65 5.65L23 20.85l-5.65-5.65A9 9 0 0 0 10 1m0 3a6 6 0 1 1 0 12 6 6 0 1 1 0-12"/></svg>
+      </button>
+      <span class="dock-divider" aria-hidden="true"></span>
+    </nav>
+
+    <dialog id="map-search" aria-label="Cerca un municipi">
+      <div class="search-field">
+        <input id="municipality" type="search" placeholder="Cerca un municipi" aria-label="Cerca un municipi"
+          role="combobox" aria-autocomplete="list" aria-controls="municipalities" aria-expanded="false"
+          autocomplete="off" spellcheck="false" enterkeyhint="go" autofocus />
+        <button id="search-close" aria-label="Tanca la cerca">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+        </button>
+      </div>
+      <div id="municipalities" role="listbox" aria-label="Municipis"></div>
+      <p role="status"></p>
+    </dialog>
 
     <nav class="styles" aria-label="Estils del mapa">
       <button id="prev" class="arrow" aria-label="Estil anterior">&#8249;</button>
@@ -125,6 +161,12 @@
       // 9 = 441 m), '.' és fora del terme. Es parteix en peces de 2 km, que s'encenen a mesura que avança la càrrega.
       (() => {
         const L = document.getElementById('loader'), map = L.querySelector('.lt-map'), cur = L.querySelector('.lt-cur');
+        if (new URLSearchParams(location.search).has('map')) {
+          map.remove();
+          L.querySelector('.lt-meta').setAttribute('aria-label', 'Carregant el mapa');
+          window.__loader = { set(p) { L.querySelector('.lt-pct').textContent = Math.round(p * 100) + ' %'; } };
+          return;
+        }
         const R = '......................................./.................455.................../................4445.................../................3455.................../.................4455................../.................444555................/.................444444................/................4334444................/................3333334................/...............33333333................/...............232233333.............../...............222233232.............../...............2222222222............../.............2222222222222............./.............22222222222222............/............1221122222222211.........../............12111222222221111........../...........1111112222222111111........./...........11111222222222111111......../..........1111111222222111111112......./.....000.01111111112222111111112......./....001211111111222222211221111112...../....0011111112222222222222222221222..../00011121211111112223222222222222323..../..1....3322111122233222233322223323..../.......44322122233333232233332334234.../.......64322222222333333333433334334.../.......54322222222223333433444443334.../........4333333333333333343454454434.../.........4344444.44333443444554545445../..........4........34444445445564554468/...................33335556456665665568/..................232234566555675775578/..................322.3455665567677567./...................33..33467.767877678./...................434...455.87798878../....................44............98.../.....................4................./.....................65................/.....................76................/......................8................/.......................................'.split('/');
         const W = 39, H = 42, T = 2000 / 280, f = (v) => +v.toFixed(2);
         const dot = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');

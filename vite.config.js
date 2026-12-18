@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 const V = Date.now().toString(36);
 
 // service worker (PWA): es genera a cada build amb la versió de les dades i la llista de fitxers de l'app.
@@ -34,6 +34,8 @@ self.addEventListener('fetch', (e) => {
   const u = new URL(req.url);
   if (u.origin === location.origin) {
     if (u.pathname.startsWith('/api/')) return;
+    // El punter també es revalida si VITE_ATLAS_URL tria una altra ruta del mateix domini.
+    if (u.pathname.startsWith('/atlas/') || u.pathname.endsWith('/current.json') || u.pathname.endsWith('/search.json')) return;
     if (req.mode === 'navigate') {
       e.respondWith(fetch(req).then((r) => { if (r.ok) { const copy = r.clone(); caches.open(SHELL).then((c) => c.put('/', copy)); } return r; })
         .catch(() => caches.match('/', { ignoreVary: true })));
@@ -46,14 +48,20 @@ self.addEventListener('fetch', (e) => {
 });
 `;
 
-export default defineConfig({
-  build: { target: 'es2022', assetsInlineLimit: 0 },
+export default defineConfig(({ mode }) => ({
+  server: { watch: { ignored: ['**/data-raw/**', '**/public/atlas/**'] } },
+  // Pages es munta amb els paquets agrupats. Evita copiar les versions de treball.
+  build: { target: 'es2022', assetsInlineLimit: 0, copyPublicDir: mode !== 'pages' },
   // versió de les dades: va a la URL de cada fitxer de /data/, així una publicació nova mai no llegeix dades velles de la memòria cau
   define: { __DATA_V__: JSON.stringify(V) },
   plugins: [
     // les precàrregues de l'index.html porten la mateixa versió que les peticions del visor: sense, el navegador baixava
     // flat.bin.gz (13 MB) i les textures fx dues vegades (una per la precàrrega, sense versió, i una pel visor)
-    { name: 'data-version', transformIndexHtml: (html) => html.replaceAll('__DATA_V__', V) },
+    { name: 'data-version', transformIndexHtml: (html) => {
+      const root = loadEnv(mode, process.cwd()).VITE_ATLAS_URL;
+      if (root) html = html.replace("'/atlas/' + mapId", JSON.stringify(root.replace(/\/$/, '') + '/') + " + mapId");
+      return html.replaceAll('__DATA_V__', V);
+    } },
     // en desenvolupament local (`npm run dev`), serveix /api/trens directament des de netlify/functions/trens.mjs
     // amb memòria cau de 20 s en memòria (equivalent a la CDN de Netlify en producció)
     {
@@ -101,4 +109,4 @@ export default defineConfig({
       },
     },
   ],
-});
+}));

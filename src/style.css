@@ -221,30 +221,69 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
 
 /* ---------- dock de làmines: el «Classic dock» (10A) en fosc. Rajoles negres arrodonides dins una safata de vidre;
    no creixen sota el punter ---------- */
+.dock, #map-search {
+  padding: 7px; border-radius: 21px;
+  background: rgba(16, 16, 18, .68); backdrop-filter: blur(26px) saturate(140%); -webkit-backdrop-filter: blur(26px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, .12); box-shadow: 0 18px 40px rgba(0, 0, 0, .4);
+}
 .dock {
   --spring: cubic-bezier(.3, 1.25, .45, 1); --ease: cubic-bezier(.2, .7, .2, 1);
   position: fixed; left: 50%; bottom: max(30px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 5;
-  display: flex; align-items: flex-end; gap: 7px; padding: 7px; border-radius: 21px;
-  background: rgba(16, 16, 18, .68); backdrop-filter: blur(26px) saturate(140%); -webkit-backdrop-filter: blur(26px) saturate(140%);
-  border: 1px solid rgba(255, 255, 255, .12); box-shadow: 0 18px 40px rgba(0, 0, 0, .4);
+  display: flex; align-items: flex-end; gap: 7px;
   opacity: 0; transition: opacity .8s ease .4s;
 }
+.dock-divider { width: 1px; height: 29px; align-self: center; background: rgba(255,255,255,.22); }
 .ready .dock { opacity: 1; }
+body:not(.ready).search-enabled .dock { z-index: 51; opacity: 1; transition: none; }
+body:not(.ready).search-enabled .dock > :not(#search-toggle) { display: none; }
 .picker-on .dock { display: none; }
-.dock .plate {
+.dock .plate, .search-field {
   position: relative; flex: none; display: grid; place-items: center; width: 47px; height: 47px; border-radius: 14px;
-  appearance: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent;
   background: #000; color: #fff; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .06), 0 2px 6px rgba(0, 0, 0, .3);
 }
+.dock .plate { appearance: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .dock .plate svg { width: 21px; height: 21px; fill: currentColor; display: block; transition: opacity .25s ease; }
 @media (hover: hover) { .dock .plate:hover svg { opacity: .3; } }
 /* la làmina oberta: un punt a sota, com l'app oberta al Dock */
 .dock .plate.on::after { content: ''; position: absolute; bottom: -5px; left: 50%; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: #fff; }
 .dock .plate:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 @media (max-width: 640px) {
-  .dock { gap: 7px; padding: 7px; border-radius: 20px; bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(16, 16, 18, .84); }
+  .dock, #map-search { border-radius: 20px; backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(16, 16, 18, .92); }
+  .dock { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 30px); background: rgba(16, 16, 18, .84); }
   .dock .plate { width: 46px; height: 46px; border-radius: 14px; }
   body:not(.picker-on) .scalebar { bottom: calc(max(8px, env(safe-area-inset-bottom)) + 98px); }
+}
+
+/* Cerca de municipis: mateixa safata i rajola que les làmines. */
+#map-search {
+  width: min(380px, calc(100vw - 32px)); max-width: none; color: #fff;
+  margin: max(16vh, env(safe-area-inset-top)) auto 0; overflow: hidden;
+}
+#map-search::backdrop { background: rgba(0, 0, 0, .25); }
+.search-field { display: flex; width: 100%; }
+.search-field input {
+  flex: 1; min-width: 0; height: 100%; border: 0; outline: none; padding: 0 0 0 15px;
+  background: none; color: inherit; font: 500 16px/1 'Inter', system-ui, sans-serif;
+}
+.search-field input::placeholder { color: rgba(255,255,255,.6); }
+.search-field input::-webkit-search-cancel-button { display: none; }
+.search-field button {
+  display: grid; place-items: center; width: 46px; height: 46px; border-radius: 14px;
+  color: inherit; background: transparent; border: 0; cursor: pointer;
+}
+#municipalities { max-height: min(308px, 56dvh); overflow-y: auto; overscroll-behavior: contain; }
+#municipalities:not(:empty) { margin-top: 7px; }
+#municipalities [role=option], #map-search p {
+  padding: 12px 15px; font-size: 14px; line-height: 20px; font-weight: 500; margin: 0;
+}
+#municipalities [role=option] { cursor: pointer; border-radius: 14px; overflow-wrap: anywhere; }
+#municipalities [aria-selected=true] { background: #000; }
+#municipalities small { margin-left: 8px; color: var(--ink-soft); }
+#map-search p { color: var(--ink-soft); }
+#map-search p:empty { display: none; }
+@media (max-width: 640px), (pointer: coarse) {
+  #map-search { margin-top: max(16px, env(safe-area-inset-top)); }
+  #municipalities { max-height: min(220px, 34dvh); }
 }
 
 /* marc negre arrodonit a tota la vora de la finestra (per sobre del mapa, per sota dels controls) */

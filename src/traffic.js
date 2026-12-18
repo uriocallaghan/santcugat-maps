@@ -303,7 +303,7 @@ void main() {
   gl_FragColor = vec4(outC + glow * (1. - body), (body + shad * (1. - body) + length(glow) * .6 * (1. - body)) * alpha * uAlpha);
 }`;
 
-export function createTraffic({ renderer, fetchBin }) {
+export function createTraffic({ renderer, fetchBin, fgc = true, signal }) {
   let D = null, loading = false, failed = false;
   // estat dels cotxes (estructura de vectors). s = posició de l'eix del davant sobre el carril
   const lane = new Int32Array(MAX), prv = new Int32Array(MAX), nxt = new Int32Array(MAX), seg = new Uint16Array(MAX);
@@ -536,18 +536,24 @@ export function createTraffic({ renderer, fetchBin }) {
     }
   };
 
-  const trains = createTrains();
+  const trains = createTrains(signal);
+  signal?.addEventListener('abort', () => {
+    trains.reset();
+    geo.dispose();
+    mat.dispose();
+  }, { once: true });
   let tLoading = false;
   const ensure = () => {
-    if (!trains.ready && !tLoading && !XO.noTrains) {
+    if (fgc && !trains.ready && !tLoading && !XO.noTrains) {
       tLoading = true;
-      fetchBin('rails.bin').then((b) => { trains.load(b); occ.load(trains.occ); rebuildOverpasses(); }).catch((e) => console.warn('trens:', e)).finally(() => { tLoading = false; });
+      fetchBin('rails.bin').then((b) => { if (signal?.aborted) return; trains.load(b); occ.load(trains.occ); rebuildOverpasses(); }).catch((e) => console.warn('trens:', e)).finally(() => { tLoading = false; });
     }
     if (D || loading || failed) return;
     loading = true;
     fetchBin('lanes.bin')
       .then((buf) => parseOff(buf))
       .then((d) => {
+        if (signal?.aborted) return;
         D = d;
         rebuildOverpasses();
         laneFirst = new Int32Array(D.N).fill(-1); slowN = new Uint16Array(D.N); laneLast = new Int32Array(D.N).fill(-1); reserved = new Uint8Array(D.N); tailStamp = new Uint32Array(D.N); tailMin = new Float32Array(D.N);

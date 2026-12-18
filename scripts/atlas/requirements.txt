@@ -1,0 +1,5 @@
+osmium==4.1.1
+pyproj==3.7.1
+rasterio==1.4.3
+shapely==2.1.2
+numpy>=1.24,<3

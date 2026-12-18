@@ -56,12 +56,19 @@ const mixHex = (a, b, t) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(a.sli
 // Cada estil viu en un fitxer propi a ./estils (NN-id.js). L'ordre és el del prefix numèric, agrupat per
 // categories (./categories.js): el número que es veu és la posició.
 // Si l'estil porta "mode" (un objecte { color, info, glsl }), es registra com a passada final pròpia.
-// Es carreguen per separat: si un fitxer té un error, només cau aquell estil.
-const files = import.meta.glob('./estils/*.js', { import: 'default' });
-const keys = Object.keys(files).sort();
-const loaded = await Promise.allSettled(keys.map((k) => files[k]()));
-const S = [];
-loaded.forEach((r, i) => (r.status === 'fulfilled' && r.value?.id ? S.push(r.value) : console.error('Estil amb error:', keys[i], r.reason)));
+// A producció s'agrupen en una sola petició. En desenvolupament un estil trencat queda aïllat.
+async function localStyles() {
+  const files = import.meta.glob('./estils/*.js', { import: 'default' });
+  const keys = Object.keys(files).sort();
+  const loaded = await Promise.allSettled(keys.map(k => files[k]()));
+  const styles = [];
+  loaded.forEach((r, i) => {
+    if (r.status === 'fulfilled' && r.value?.id) styles.push(r.value);
+    else console.error('Estil amb error:', keys[i], r.reason);
+  });
+  return styles;
+}
+const S = import.meta.env.DEV ? await localStyles() : (await import('./style-catalog.js')).default;
 export const OWN_MODES = {};
 for (const st of S) if (st.mode && typeof st.mode === 'object') OWN_MODES[st.id] = st.mode;
 

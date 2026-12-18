@@ -1,3 +1,5 @@
+import { measureRoofs } from './lidar.mjs';
+import { packMesh } from './pack-mesh.mjs';
 // Reconstrucció zenital estilitzada a partir de dades (sense fotografia):
 //   public/data/cover.webp   color base del sòl (usos del sòl d'OSM), 4 m/px
 //   public/data/fx.png       R = densitat d'arbres, G = ombrejat del relleu, B = aigua
@@ -12,7 +14,7 @@ import proj4 from 'proj4';
 import earcut from 'earcut';
 import { MeshoptEncoder } from 'meshoptimizer';
 await MeshoptEncoder.ready;
-import { BBOX, SIZE, RAW, OUT, QX, QMAX, qvx } from './config.mjs';
+import { BBOX, SIZE, RAW, OUT, QX, QMAX, qvx, JOB, CRS } from './config.mjs';
 import { parseCatastro, parseParcels } from './catastro.mjs';
 import { analyseParcels, parcelFences } from './parcels.mjs';
 import { streetSurfaces, realSurfaces, offsetRing, cleanRing as cleanRingC, asphaltClipper, cleanPoly } from './streets.mjs';
@@ -23,13 +25,13 @@ import { createRoofDetail, insetRing, unionPolys, insideRing } from './roofs.mjs
 import { roofDirections } from './roofdir.mjs';
 
 proj4.defs('EPSG:25831', '+proj=utm +zone=31 +ellps=GRS80 +units=m +no_defs');
-const toUTM = proj4('EPSG:4326', 'EPSG:25831').forward;
+const toUTM = proj4('EPSG:4326', CRS).forward;
 await fs.mkdir(OUT, { recursive: true });
 
-const RES = 4; // m per píxel dels ràsters
-const PX = SIZE / RES; // 3000
+const PX = Math.min(4096, SIZE / 4);
+const RES = SIZE / PX; // el detall vectorial és independent de la resolució del sòl
 const load = async (n) => (existsSync(RAW + n) ? JSON.parse(await fs.readFile(RAW + n, 'utf8')).elements : []);
-const els = [
+const els = JOB ? await load('osm.json') : [
   ...(await load('osm_full.json')), // polígons grans sencers (sense retallar): han d'anar primer
   ...(await load('osm.json')),
   ...(await load('osm_landuse.json')),
@@ -184,21 +186,6 @@ function hash(s) {
   for (const ch of String(s)) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
   return ((h >>> 0) % 10000) / 10000;
 }
-// Empaqueta una malla comprimida amb meshoptimizer: capçalera + vèrtexs + índexs
-function packMesh(vbytes, stride, idx, reorder) {
-  let nv = vbytes.length / stride, indices = Uint32Array.from(idx);
-  if (reorder) {
-    // reordena per a millor compressió (només on l'ordre de dibuix no importa)
-    const [remap, unique] = MeshoptEncoder.reorderMesh(indices, true, true);
-    const out = new Uint8Array(unique * stride);
-    for (let i = 0; i < nv; i++) if (remap[i] !== 0xffffffff) out.set(vbytes.subarray(i * stride, (i + 1) * stride), remap[i] * stride);
-    vbytes = out; nv = unique;
-  }
-  const ve = MeshoptEncoder.encodeVertexBuffer(vbytes, nv, stride);
-  const ie = MeshoptEncoder.encodeIndexBuffer(new Uint8Array(indices.buffer), indices.length, 4);
-  const pad = (b) => Buffer.concat([Buffer.from(b), Buffer.alloc((4 - (b.length % 4)) % 4)]);
-  return Buffer.concat([Buffer.from(new Uint32Array([nv, indices.length, stride, ve.length, ie.length]).buffer), pad(ve), pad(ie)]);
-}
 function osmHeight(t, a, id) {
   const r = hash(id);
   if (t.height) { const v = parseFloat(t.height); if (v > 0) return v; }
@@ -266,10 +253,17 @@ const bbOf = (r) => r.reduce((a, p) => [Math.min(a[0], p[0]), Math.min(a[1], p[1
 const hex = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 
 // ---------- 0) edificis: cadastre (volums amb plantes reals) + OSM on el cadastre no arriba ----------
-// ---------- terme municipal de Sant Cugat: només es mostra el que hi ha dins ----------
+// L'atles conserva tots els anells (illes i forats) amb la regla parell-senar.
 console.log('Terme municipal…');
-const muniEl = JSON.parse(await fs.readFile(RAW + 'osm_muni.json', 'utf8')).elements[0];
-const MUNI = stitch(muniEl.members.filter((m) => m.role === 'outer' && m.geometry?.length > 1).map((m) => m.geometry.map(P))).map(closeRing);
+async function boundary() {
+  if (JOB) {
+    const rings = JSON.parse(await fs.readFile(RAW + 'boundary.json', 'utf8'));
+    return rings.map((ring) => ring.map(([e, n]) => [e - BBOX.minE, BBOX.maxN - n]));
+  }
+  const muniEl = JSON.parse(await fs.readFile(RAW + 'osm_muni.json', 'utf8')).elements[0];
+  return stitch(muniEl.members.filter((m) => m.role === 'outer' && m.geometry?.length > 1).map((m) => m.geometry.map(P))).map(closeRing);
+}
+const MUNI = await boundary();
 const muniBuf = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${PX}" height="${PX}"><rect width="100%" height="100%" fill="#000"/><path fill="#fff" fill-rule="evenodd" d="${MUNI.map((r) => 'M' + r.map((p) => (p[0] / RES).toFixed(1) + ' ' + (p[1] / RES).toFixed(1)).join('L') + 'Z').join('')}"/></svg>`), { limitInputPixels: false })
   .removeAlpha().extractChannel(0).raw().toBuffer();
 const inMuni = (x, z, pad = 0) => {
@@ -298,19 +292,19 @@ const occ = new Set();
 const cellOf = (x, z) => Math.floor(x / CELL) + ',' + Math.floor(z / CELL);
 const centroid = (r) => r.reduce((a, p) => [a[0] + p[0] / r.length, a[1] + p[1] / r.length], [0, 0]);
 const openRing = (r) => (r.length > 1 && key(r[0]) === key(r[r.length - 1]) ? r.slice(0, -1) : r);
-const BLD = []; // { outer, holes, h, use, floors, id }
+let BLD = []; // { outer, holes, h, use, floors, id }
 for (const [use, floors, poly, cond, ref] of cat.parts) {
   const outer = openRing(poly[0]);
   if (outer.length < 3) continue;
   for (const p of outer) occ.add(cellOf(p[0], p[1]));
   const c = centroid(outer);
   occ.add(cellOf(c[0], c[1]));
-  // 50 o 100 plantes en una caseta rústica són errors del cadastre (n'hi ha dues al terme: feien un volum de 91 m amb
-  // una ombra de cent metres sobre el bosc); l'edifici real més alt del quadrat en té 35
-  const f = floors >= 40 ? 1 : Math.min(floors, 30);
+  // Descartem errors de 50 o 100 plantes en casetes petites sense retallar les torres urbanes.
+  const invalidTower = floors >= 40 && (!JOB || Math.abs(area(outer)) < 80);
+  const f = invalidTower ? 1 : Math.min(floors, JOB ? 130 : 30);
   BLD.push({ outer, holes: poly.slice(1).map(openRing).filter((h) => h.length > 2), floors: f, h: use === 3 && f === 1 ? 7 : f * 3 + 0.5, use, cond: cond || 0, ref, id: Math.floor(c[0] / 14) + '_' + Math.floor(c[1] / 14) });
 }
-{ const keep = BLD.filter((b) => { const c = centroid(b.outer); return inMuni(c[0], c[1]); }); BLD.length = 0; BLD.push(...keep); }
+BLD = BLD.filter((b) => inMuni(...centroid(b.outer)));
 const nCat = BLD.length;
 const writeMask = async () => {
   // màscara suau per al visor (8 m/px). Els edificis que es conserven (centre dins del terme) hi entren sencers, amb
@@ -327,7 +321,7 @@ const writeMask = async () => {
       if ([[0, 0], [8, 0], [-8, 0], [0, 8], [0, -8], [6, 6], [-6, 6], [6, -6], [-6, -6]].some(([dx, dz]) => inside([x + dx, z + dz], b.outer))) mk[r * PX + c] = 255;
     }
   }
-  await sharp(mk, { raw: { width: PX, height: PX, channels: 1 } }).resize(1500, 1500).blur(1.2).webp({ quality: 92 }).toFile(OUT + 'mask.webp');
+  await sharp(mk, { raw: { width: PX, height: PX, channels: 1 } }).resize(PX / 2, PX / 2).blur(1.2).webp({ quality: 92 }).toFile(OUT + 'mask.webp');
   console.log(`  màscara del terme: ${nEdge} edificis a la vora hi entren sencers`);
 };
 const catG = new Map();
@@ -356,7 +350,11 @@ for (const el of elements) {
     BLD.push({ outer, holes: poly.inners.map(openRing).filter((h2) => h2.length > 2), floors: Math.max(1, Math.round(h / 3)), h, use, id: 'o' + el.id });
   }
 }
-{ const keep = BLD.filter((b) => { const c = centroid(b.outer); return inMuni(c[0], c[1]); }); BLD.length = 0; BLD.push(...keep); }
+BLD = BLD.filter((b) => inMuni(...centroid(b.outer)));
+if (JOB?.sources.lidar) {
+  JOB.measuredRoofs = await measureRoofs(RAW, BLD, bbOf);
+  console.log(`  ${JOB.measuredRoofs} volums amb mesures LiDAR`);
+}
 console.log(`  ${nCat} volums del cadastre + ${BLD.length - nCat} edificis d'OSM`);
 await writeMask();
 // piscines: cadastre + les d'OSM que no hi siguin
@@ -377,7 +375,8 @@ const POOLS = cat.pools.map(openRing).filter((r) => r.length > 2 && inMuni(...ce
 console.log(`  ${POOLS.length} piscines`);
 // parcel·les del cadastre: jardins (confirmats amb l'ortofoto) i, més avall, tanques
 console.log('Parcel·les…');
-const PARCELS = await analyseParcels({ parcels: await parseParcels(), BLD, POOLS, inMuni, RAW, SIZE });
+const hasOrtho = ['0_0', '0_1', '1_0', '1_1'].every((n) => existsSync(RAW + `ortho_${n}.jpg`));
+const PARCELS = hasOrtho ? await analyseParcels({ parcels: await parseParcels(), BLD, POOLS, inMuni, RAW, SIZE }) : [];
 const GARDENS = PARCELS.filter((q) => q.garden);
 
 // ---------- vies: amplades de calçada (compartides per carrers, fanals, marques i arbres) ----------
@@ -712,16 +711,17 @@ console.log('Fanals…');
     for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) for (const q of g.get((r + j) * 4096 + c + i) || []) if (Math.hypot(q[0] - p[0], q[1] - p[1]) < d) return true;
     return false;
   };
-  const LP = 1500, lampBuf = Buffer.alloc(LP * LP * 4);
+  const LP = Math.min(4096, SIZE / 8), lampCell = SIZE / LP;
+  const lampBuf = Buffer.alloc(LP * LP * 4);
   for (let i = 3; i < lampBuf.length; i += 4) lampBuf[i] = 255;
   let nOsm = 0, nPut = 0;
   const putLamp = (p, bright) => {
-    const cx = Math.floor(p[0] / 8), cz = Math.floor(p[1] / 8);
+    const cx = Math.floor(p[0] / lampCell), cz = Math.floor(p[1] / lampCell);
     if (cx < 0 || cz < 0 || cx >= LP || cz >= LP) return;
     const k = (cz * LP + cx) * 4;
     if (lampBuf[k + 2] >= bright) return; // una per cel·la: la més forta
-    lampBuf[k] = Math.min(255, Math.round(((p[0] - cx * 8) / 8) * 255));
-    lampBuf[k + 1] = Math.min(255, Math.round(((p[1] - cz * 8) / 8) * 255));
+    lampBuf[k] = Math.min(255, Math.round(((p[0] - cx * lampCell) / lampCell) * 255));
+    lampBuf[k + 1] = Math.min(255, Math.round(((p[1] - cz * lampCell) / lampCell) * 255));
     lampBuf[k + 2] = bright;
   };
   const CLASS_B = { primary: 255, secondary: 255, trunk: 255, motorway: 250, tertiary: 245, residential: 235, unclassified: 230, living_street: 225, service: 195, pedestrian: 210 };
@@ -841,7 +841,7 @@ console.log('Fanals…');
   await sharp(lampBuf, { raw: { width: LP, height: LP, channels: 4 } }).webp({ lossless: true, effort: 6 }).toFile(OUT + 'lamps.webp');
   let nCells = 0; for (let i = 2; i < lampBuf.length; i += 4) if (lampBuf[i]) nCells++;
   // els mateixos fanals, com a punts, per posar-hi la columna en 3D (mobiliari, capa de prop)
-  for (let k = 0; k < LP * LP; k++) if (lampBuf[k * 4 + 2]) LAMP_PTS.push([((k % LP) + lampBuf[k * 4] / 255) * 8, (Math.floor(k / LP) + lampBuf[k * 4 + 1] / 255) * 8, lampBuf[k * 4 + 2]]);
+  for (let k = 0; k < LP * LP; k++) if (lampBuf[k * 4 + 2]) LAMP_PTS.push([((k % LP) + lampBuf[k * 4] / 255) * lampCell, (Math.floor(k / LP) + lampBuf[k * 4 + 1] / 255) * lampCell, lampBuf[k * 4 + 2]]);
   console.log(`  ${nOsm} fanals d'OSM + ${nPut} col·locats → ${nCells} cel·les`);
 }
 if (process.env.ONLY === 'lamps') process.exit(0);
@@ -893,7 +893,7 @@ const svg = (bg, layers, extra = '') =>
 // Es pinten les zones prohibides a 2 m/px i s'erosiona a 4 m/px. Dues zones:
 //   - general (densitat dels usos del sòl): calçades + 3 m, vies del tren, edificis + 2,5 m, piscines, pistes, aparcaments, places;
 //   - arbres reals d'OSM (natural=tree, tree_row): calçades + 0,3 m, vies del tren, edificis + 0,5 m, piscines.
-const FR = 2, FPX = SIZE / FR, fs2 = 1 / FR;
+const FR = RES / 2, FPX = PX * 2, fs2 = 1 / FR;
 const fpath = (l) => 'M' + l.map((p) => (p[0] * fs2).toFixed(2) + ' ' + (p[1] * fs2).toFixed(2)).join('L');
 const fring = (r) => fpath(r) + 'Z';
 function forbidSvg(roadM, bldM, extra) {
@@ -1003,7 +1003,11 @@ for (const el of elements) {
 console.log(`  ${nTree} arbres d'OSM (${nTreeOff} descartats: dins d'un edifici o sense lloc fora de la calçada)`);
 // oclusió ambiental: taca dels edificis (més fosca com més alts), difuminada
 let aoPaths = '';
-for (const b of BLD) { const g = Math.min(255, 70 + b.floors * 38); aoPaths += `<path fill="rgb(${g},${g},${g})" d="${ringPath(b.outer)}"/>`; }
+for (const b of BLD) {
+  const floors = b.rise == null ? b.floors : b.h / 3;
+  const g = Math.min(255, Math.round(70 + floors * 38));
+  aoPaths += `<path fill-rule="evenodd" fill="rgb(${g},${g},${g})" d="${[b.outer, ...b.holes].map(ringPath).join('')}"/>`;
+}
 console.log('Ràsters…');
 const coverBuf = await sharp(Buffer.from(svg('#000', coverLayers)), sv).removeAlpha().raw().toBuffer();
 // jardins privats (parcel·les amb vegetació a l'ortofoto): densitat segons la seva fracció de verd, per sobre dels usos
@@ -1013,8 +1017,8 @@ const osmBuf = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" 
 // Copes reals vistes a l'ortofoto (l'ortofoto no es mostra mai): a cada cel·la de 4 m, la fracció de píxels de copa
 // (verd oliva fosc: més verd que blau i fosc; la gespa és més clara i l'ombra sobre paviment, blavosa). Així surten els
 // arbres de places, rambles, mitjanes, voreres i parcs on són de debò, encara que no estiguin mapats a OSM.
-const canopy = new Uint8Array(PX * PX);
-{
+const canopy = JOB?.sources.lidar ? await fs.readFile(RAW + 'canopy.bin') : new Uint8Array(PX * PX);
+if (hasOrtho) {
   const T = 4096, OP = T * 2, so = OP / SIZE, tiles = {};
   for (const n of ['0_0', '0_1', '1_0', '1_1']) tiles[n] = await sharp(RAW + `ortho_${n}.jpg`).removeAlpha().raw().toBuffer();
   const isCan = (i, j) => {
@@ -1080,7 +1084,7 @@ for (let r = 0; r < PX; r++)
 const raw3 = { raw: { width: PX, height: PX, channels: 3 } };
 // alçada del terreny a 8 m/px, en decímetres (16 bits a G/B): per a corbes de nivell
 {
-  const HP = 1500, hb = Buffer.alloc(HP * HP * 3);
+  const HP = PX / 2, hb = Buffer.alloc(HP * HP * 3);
   for (let r = 0; r < HP; r++)
     for (let c = 0; c < HP; c++) {
       const hd = Math.round(Math.min(65535, Math.max(0, H(((c + 0.5) * SIZE) / HP, ((r + 0.5) * SIZE) / HP) * 10)));
@@ -1871,7 +1875,7 @@ console.log('Marques vials…');
     }
   }
   // ---------- trens: les vies tal com s'han dibuixat, les andanes i les estacions (scripts/rails.mjs) ----------
-  {
+  if (!JOB) { // la simulació i les dades en directe són específiques de l'FGC a Sant Cugat
     const out = { SIZE, lines: [], platforms: [], stations: [] };
     for (const { w, lines } of railW) {
       const t = w.tags;
@@ -2285,6 +2289,13 @@ const METAL = ['#e3e6e8', '#d6dbde', '#cbd1d6', '#eaebea', '#c1c9cf', '#dadfe0']
 // tipus de coberta: 0 teula, 1 terrat de rajola, 2 terrat clar, 3 metall, 4 volum de coberta
 function roofStyle(b, a) {
   if (b.forceStyle) return b.forceStyle;
+  if (b.rise < 0.55) {
+    const metal = b.use === 3;
+    return { col: [metal ? 3 : 2, Math.floor(hash(b.id) * 255), b.use], hip: false, kind: metal ? 'metal' : 'flat' };
+  }
+  if (b.rise >= 1 && b.use === 1 && a < 450) {
+    return { col: [0, Math.floor(hash(b.id) * 255), b.use], hip: true, kind: 'tile' };
+  }
   const r = hash(b.id + 'c');
   if (b.use === 3 || (b.use === 5 && a > 400) || a > 3000) return { col: [3, Math.floor(hash(b.id) * 255), b.use], hip: false, kind: 'metal' };
   if (b.use === 1 || b.use === 0 || b.use === 2) {
@@ -2324,7 +2335,9 @@ let nMerged = 0, nMergedParts = 0, nTall = 0;
       if (!set.length) continue;
       // el ràfec dominant és el d'aquesta casa, no el de tota la finca: un garatge o un cobert d'una planta separat de
       // la casa de dues quedava alçat a l'alçada de la casa (1.700 peces, amb ombres llargues)
-      const F = modeH(set), hD = F * 3 + 0.5;
+      const F = modeH(set);
+      const measured = set.filter(b => b.rise != null && b.floors === F).map(b => b.h).sort((a, b) => a - b);
+      const hD = measured[Math.floor(measured.length / 2)] ?? F * 3 + 0.5;
       const tallOwn = set.filter((b) => b.floors > F).reduce((t, b) => t + ar(b), 0) >= 0.25 * set.reduce((t, b) => t + ar(b), 0);
       const g = 'g' + lead.ref + '_' + nMerged;
       const isTall = (b) => tallOwn && b.floors > F;
@@ -2351,7 +2364,7 @@ let nMerged = 0, nMergedParts = 0, nTall = 0;
   }
   console.log(`  una teulada per casa: ${nMerged} cases de ${nMergedParts} volums, ${nTall} cossos més alts amb teulada pròpia`);
 }
-const TB = 6, tileSize = SIZE / TB;
+const TB = Math.ceil(SIZE / 2000), tileSize = SIZE / TB;
 const chunks = Array.from({ length: TB * TB }, () => ({ bp: [], bc: [], bi: [], cmds: [] }));
 let nb = 0, ntri = 0, nbox = 0, npar = 0, nruin = 0, neave = 0, nTileFlat = 0;
 // capa de detall de cobertes (r_*.bin): només es dibuixa de prop
@@ -2421,7 +2434,7 @@ for (const b of BLD) {
     const W = (Math.hypot(v2[0] - v1[0], v2[1] - v1[1]) + Math.hypot(v3[0] - v0[0], v3[1] - v0[1])) / 2;
     const cx = (v0[0] + v1[0] + v2[0] + v3[0]) / 4, cz = (v0[1] + v1[1] + v2[1] + v3[1]) / 4;
     const ax = ((v1[0] - v0[0]) + (v2[0] - v3[0])) / 2, az2 = ((v1[1] - v0[1]) + (v2[1] - v3[1])) / 2, al = Math.hypot(ax, az2) || 1;
-    const half = Math.max(L - W, 0) / 2, rh = Math.min(W * 0.2, 2.6);
+    const half = Math.max(L - W, 0) / 2, rh = b.rise >= 1 ? Math.min(b.rise, W * 0.4) : Math.min(W * 0.2, 2.6);
     // (els quatre vèrtexs de dalt de les parets, propis d'aquesta malla: les parets van a l'ordre)
     const tq = bp.length / 3;
     for (let k = 0; k < 4; k++) { const q = RQ[0][ids[k]]; bp.push(q[0], qy(h + PH), q[1]); bc.push(...col, 255); }
@@ -2722,5 +2735,6 @@ console.log(`  ${roofOut.meta.length} peces r_*, ${roofOut.tris} triangles, ${(r
 
 // colors de vies menors (camins, pistes, serveis, voreres): s'esvaeixen de lluny
 const MINOR = ['path', 'track', 'footway', 'cycleway', 'sidewalk', 'marking'].map((n) => ROLES.indexOf(n));
-await fs.writeFile(OUT + 'map.json', JSON.stringify({ roofAz: 1, size: SIZE, res: RES, px: PX, yRange: 400, bbox: BBOX, muni: mb, palette: PALETTE, roles: ROLES, minor: MINOR, classes: COVER.length + 1, flatTiles: FLAT_TILES, chunks: chunkMeta, roofChunks: roofOut.meta }));
+const atlas = JOB ? { ...JOB, counts: { cadastre: nCat, osmBuildings: BLD.length - nCat, buildings: nb, pools: POOLS.length, roads: roads.length } } : undefined;
+await fs.writeFile(OUT + 'map.json', JSON.stringify({ atlas, roofAz: 1, size: SIZE, res: RES, px: PX, yRange: 400, bbox: BBOX, muni: mb, palette: PALETTE, roles: ROLES, minor: MINOR, classes: COVER.length + 1, flatTiles: FLAT_TILES, chunks: chunkMeta, roofChunks: roofOut.meta }));
 console.log('Fet.');

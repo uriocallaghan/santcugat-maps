@@ -10,22 +10,36 @@ import { encodeRd, decodeRd, packRdTile, PROPS, PROP_IDS, quantArgs, drawProp } 
 // Tot és determinista a partir de l'identificador de l'edifici. Mateix format de vèrtex que b_*:
 // posició uint16×3 + color uint8×4 (r tipus de coberta, g variació, b ús, a oclusió 0 base → 1 dalt).
 import earcut from 'earcut';
-import { createRequire } from 'node:module';
+import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 
-// Esquelet recte de CGAL (paquet straight-skeleton, compilat a Wasm per al navegador): a Node cal fer veure que
-// som en un worker mentre es carrega i s'inicialitza.
-const SkeletonBuilder = await (async () => {
-  const g = globalThis, had = { self: 'self' in g, importScripts: 'importScripts' in g };
-  g.self ??= g; g.importScripts ??= () => {};
-  try {
-    const { SkeletonBuilder: SB } = createRequire(import.meta.url)('straight-skeleton');
-    await SB.init();
-    return SB;
-  } finally {
-    if (!had.importScripts) delete g.importScripts;
-    if (!had.self) delete g.self;
+// CGAL es pot encallar fins i tot en plantes vàlides. Aïllem el Wasm en un
+// sol fil reutilitzable i mantenim l'ordre síncron de les peces del generador.
+let skeleton;
+export function buildSkeleton(rings) {
+  if (!skeleton) {
+    const { port1, port2 } = new MessageChannel();
+    const ready = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(new URL('./skeleton-worker.mjs', import.meta.url), {
+      workerData: { port: port2, ready }, transferList: [port2], execArgv: [],
+    });
+    worker.unref();
+    skeleton = { worker, port: port1, ready };
   }
-})();
+  const { worker, port, ready } = skeleton;
+  port.postMessage(rings);
+  const state = Atomics.wait(ready, 0, 0, 3000);
+  const reply = receiveMessageOnPort(port)?.message;
+  if (reply?.initError) throw new Error(reply.initError);
+  if (state === 'timed-out' || !reply || reply.error) {
+    console.warn('CGAL: es reinicia el fil de cobertes.', reply?.error ?? 'Temps exhaurit');
+    port.close();
+    worker.terminate();
+    skeleton = null;
+    return null;
+  }
+  Atomics.store(ready, 0, 0);
+  return reply.roof;
+}
 
 // ---------- geometria 2D ----------
 export function signedArea(r) {
@@ -463,13 +477,27 @@ function hipRoof(ring, party, gTop) {
   return { frags, G, owner, ridges, PL, ed };
 }
 
+// Dos patis que comparteixen un vèrtex poden deixar l'esquelet de CGAL en un bucle.
+// Comprovem els anells oberts, abans d'afegir-hi el vèrtex de tancament.
+function repeatedVertex(rings) {
+  const seen = new Set();
+  for (const ring of rings) {
+    for (const [x, z] of ring) {
+      const key = `${x},${z}`;
+      if (seen.has(key)) return true;
+      seen.add(key);
+    }
+  }
+  return false;
+}
+
 // Coberta a partir de l'esquelet recte de CGAL. Cada cara de l'esquelet baixa fins al seu costat; l'alçada és el
 // temps de l'esquelet (distància al costat). Costats mitgers: els vèrtexs interiors de la seva cara es porten
 // sobre la paret (frontó) i la cara no es dibuixa. Per sobre de gTop, cim pla. Retorna el mateix que hipRoof
 // (peces convexes, G, owner, careners, plans) o null si CGAL no pot.
 function cgalRoof(ring, party, gTop, holes = []) {
   const rings = [ring, ...holes];
-  if (!Math.sign(signedArea(ring))) return null;
+  if (!Math.sign(signedArea(ring)) || repeatedVertex(rings)) return null;
   // costats de tots els anells (exterior i patis), amb la normal cap a la coberta
   const ed = [], base = [];
   for (const [r, rg] of rings.entries()) {
@@ -489,8 +517,7 @@ function cgalRoof(ring, party, gTop, holes = []) {
   const KV = [];
   order.forEach((o, r) => o.forEach((i, pos) => KV.push({ r, pos, i })));
   const NC = KV.length;
-  let res = null;
-  try { res = SkeletonBuilder.buildFromPolygon(order.map((o, r) => [...o.map((i) => rings[r][i]), rings[r][o[0]]])); } catch { res = null; }
+  const res = buildSkeleton(order.map((o, r) => [...o.map((i) => rings[r][i]), rings[r][o[0]]]));
   if (!res || !res.polygons.length) return null;
   const V = res.vertices.map((v) => [v[0], v[1], v[2]]);
   // cara → costat original (els dos vèrtexs del contorn de la cara, consecutius al mateix anell)
@@ -596,7 +623,7 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
   const qv = qvx;
   const sq = (v) => qv(v) / Q; // coordenada tal com quedarà guardada
   const qy = (y) => Math.min(65535, Math.max(0, Math.round(y * QY)));
-  const TB = 12, TS = SIZE / TB;
+  const TB = Math.ceil(SIZE / 1000), TS = SIZE / TB;
   const chunks = new Map();
   const stats = { hip: 0, hipFail: 0, quad: 0, ridge: 0, chimney: 0, window: 0, ac: 0, tank: 0, vent: 0, sky: 0, dish: 0, hvac: 0, fan: 0, strip: 0, nave: 0, tHip: 0, tCap: 0, tTileF: 0, tFlat: 0 };
 
@@ -1111,7 +1138,7 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
     if (party.every(Boolean)) return false;
     const offs = eaveOffsets(b, outer, OV).map((d, i) => (party[i] ? 0 : d));
     // cap teulada no pot pujar per sobre del ràfec d'un volum més alt que la toca (ni d'un cos més alt de la casa)
-    let hiNb = capY;
+    let hiNb = b.rise >= 1 && !b.grp ? Math.min(capY, h + b.rise + 0.15) : capY;
     outer.forEach((A, i) => {
       const B = outer[(i + 1) % n], L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1, sg2 = Math.sign(signedArea(outer));
       const ox = ((B[1] - A[1]) / L) * sg2, oz = (-(B[0] - A[0]) / L) * sg2;
