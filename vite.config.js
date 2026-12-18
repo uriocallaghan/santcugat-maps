@@ -48,8 +48,9 @@ self.addEventListener('fetch', (e) => {
 });
 `;
 
-export default defineConfig({
-  build: { target: 'es2022', assetsInlineLimit: 0 },
+export default defineConfig(({ mode }) => ({
+  // Pages es munta amb els paquets agrupats. Evita copiar les versions de treball.
+  build: { target: 'es2022', assetsInlineLimit: 0, copyPublicDir: mode !== 'pages' },
   // versió de les dades: va a la URL de cada fitxer de /data/, així una publicació nova mai no llegeix dades velles de la memòria cau
   define: { __DATA_V__: JSON.stringify(V) },
   plugins: [
@@ -103,4 +104,4 @@ export default defineConfig({
       },
     },
   ],
-});
+}));

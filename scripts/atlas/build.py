@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from functools import lru_cache
@@ -45,19 +46,35 @@ def validate(folder, code):
     if atlas["cadastre"] and not atlas["counts"]["cadastre"]:
         raise ValueError(f"{code}: el GML no ha produït volums dins del municipi")
     for name in RASTERS:
+        if name == "fx" and atlas.get("compact"):
+            continue
         with (folder / f"{name}.webp").open("rb") as f:
             header = f.read(12)
             if (header[:4] != b"RIFF" or header[8:] != b"WEBP"
                     or int.from_bytes(header[4:8], "little") + 8 != os.fstat(f.fileno()).st_size):
                 raise ValueError(f"Ràster incorrecte: {name}")
-    files = ["lanes.bin"]
+    files = [{"f": "lanes.bin"}]
     for key in ("flatTiles", "chunks", "roofChunks"):
-        files.extend(tile["f"] for tile in meta[key])
-    for name in files:
+        files.extend(meta[key])
+    packs = {}
+    for tile in files:
+        name = tile["f"]
         if Path(name).name != name or not name.endswith(".bin"):
             raise ValueError(f"Nom de peça incorrecte: {name}")
         binary = folder / name
-        if binary.stat().st_size == 0 or gzip.decompress((folder / (name + ".gz")).read_bytes()) != binary.read_bytes():
+        if atlas.get("bundled") and name != "lanes.bin":
+            group, start, length = tile["pack"]
+            if not all(type(i) is int and i >= 0 for i in (group, start, length)):
+                raise ValueError(f"Interval incorrecte: {name}")
+            if group not in packs:
+                packs[group] = (folder / f"{group}.pack").read_bytes()
+            data = packs[group][start:start + length]
+            if len(data) != length:
+                raise ValueError(f"Peça truncada: {name}")
+        else:
+            data = (folder / (name + ".gz")).read_bytes()
+        raw = gzip.decompress(data)
+        if not raw or (not atlas.get("compact") and raw != binary.read_bytes()):
             raise ValueError(f"Peça incorrecta: {name}")
     return atlas["counts"]
 
@@ -97,8 +114,8 @@ def search_index(output):
         os.close(lock)
 
 
-def verify(directory, fingerprint=None):
-    version = current_version(directory)
+def verify(directory, fingerprint=None, version=None):
+    version = version or current_version(directory)
     folder = directory / version
     manifest = folder / "manifest.json"
     if sha256(manifest) != version:
@@ -113,6 +130,33 @@ def verify(directory, fingerprint=None):
             raise ValueError(f"Fitxer alterat: {name}")
     validate(folder, directory.name)
     return True
+
+
+def compact(source, destination, bundle=False):
+    """Exporta una versió verificada sense canviar el paquet de treball."""
+    version = current_version(source)
+    verify(source, version=version)
+    folder = source / version
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    atlas = json.loads((folder / "map.json").read_bytes())["atlas"]
+    if atlas.get("bundled") or (bundle and not atlas.get("compact")):
+        raise ValueError("compact requereix originals i bundle requereix paquets compactes")
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination) as tmp:
+        output = Path(tmp) / "package"
+        output.mkdir()
+        for name in manifest["files"]:
+            if name.endswith(".bin") or name in ("fx.webp", "map.json"):
+                continue
+            if bundle and name.endswith(".bin.gz") and name != "lanes.bin.gz":
+                continue
+            shutil.copyfile(folder / name, output / name)
+        # L'índex espacial es calcula sobre les peces descodificades pel mateix visor.
+        indexer = ROOT / "scripts/atlas" / ("bundle.mjs" if bundle else "bounds.mjs")
+        subprocess.run(["node", indexer, folder, output], check=True)
+        validate(output, source.name)
+        fingerprint = hashlib.sha256((version + sha256(indexer)).encode()).hexdigest()
+        return publish(output, destination, fingerprint)
 
 
 def publish(output, directory, fingerprint):

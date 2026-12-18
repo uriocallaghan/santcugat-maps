@@ -51,6 +51,32 @@ Cada `--cache` representa una instantània de fonts. Per actualitzar-les, indica
 
 La sortida és `public/atlas/<id>/<sha256>/` amb les peces, ràsters, `map.json` i un manifest. El generador actualitza `current.json` atòmicament després de validar el paquet. `npm run atlas -- verify --all` revisa els directoris de la sortida. Per publicar els paquets independentment de Vite, fes servir `--output` fora de `public/` i defineix `VITE_ATLAS_URL` en compilar el visor. Serveix els directoris versionats amb memòria cau immutable i els punters amb revalidació. En un altre domini cal habilitar CORS. Publica els punters al final i conserva les versions anteriors mentre hi hagi lectors.
 
+### Distribució compacta
+
+Per desplegar el visor i les dades junts, genera els paquets de treball fora de `public/` i exporta la distribució a una carpeta neta. Vite copia tot el contingut de `public/` durant la compilació.
+
+```bash
+npm run atlas -- build --all --output data-raw/packages
+npm run atlas -- compact --all --source data-raw/packages --output public/atlas --jobs 4
+npm run atlas -- verify --all --output public/atlas
+npm run build
+```
+
+Si ja tens els originals a `public/atlas`, executa `npm run atlas -- compact --all --output data-raw/web/atlas` i publica aquesta sortida per separat. L'exportació verifica els originals, conserva els binaris gzip i les textures que utilitza el visor, calcula els límits de cada peça i genera els manifests, els punters i l'índex de cerca. Amb `--all` s'exporten tots els paquets presents a l'origen.
+
+El visor prioritza la zona visible i les ombres, anticipa el desplaçament i demana les marques viàries i les cobertes detallades segons el zoom. Quan canvia el mapa, reutilitza el context WebGL i els recursos immutables de la memòria cau HTTP. Els paquets antics fan servir el radi de cada peça.
+
+Per a un servei estàtic amb límit de fitxers, agrupa les peces de la distribució compacta. Cada grup conté els gzip originals i el visor extreu només les peces sol·licitades. La primera vista de referència és de 16:9 amb la llum d'Hora daurada. La càmera real i l'estil actiu determinen què es carrega.
+
+```bash
+npm run atlas -- bundle --all --source data-raw/web/atlas --output data-raw/pages/atlas --jobs 4
+npm run atlas -- verify --all --output data-raw/pages/atlas
+npm run build -- --mode pages --outDir data-raw/pages-ui
+cp -R data-raw/pages-ui/* public/data public/*.png public/*.ico public/*.webmanifest scripts/atlas/_headers data-raw/pages/
+```
+
+Per servir-ho amb Cloudflare Pages, comença amb una carpeta de destinació buida i comprova que el directori final tingui com a màxim 20.000 fitxers de fins a 25 MiB cadascun. El mode `pages` desa els preferits al navegador i simula els trens del mapa original. La compilació habitual utilitza les funcions de Netlify per sincronitzar els preferits i els trens en directe.
+
 ### Una altra regió
 
 El contracte d'entrada és una FeatureCollection GeoJSON WGS84 amb Polygon o MultiPolygon, propietats `id` (text de fins a 80 caràcters, minúscules ASCII, dígits, guió i guió baix, primer caràcter alfanumèric) i `name`. El centre opcional `center: [longitud, latitud]` ha de ser interior. S'escull la zona UTM del centre. Aquests paquets fan servir edificis OSM. El format admet termes dins de la cobertura UTM, sense creuar l'antimeridià, que càpiguen en un quadrat de 64 km amb marge. Cal subdividir àrees més grans abans d'importar-les.

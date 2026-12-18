@@ -119,6 +119,25 @@ class AtlasTest(unittest.TestCase):
             meta = json.loads((package / "map.json").read_text())
             self.assertEqual(meta["atlas"]["crs"], "EPSG:32734")
             self.assertEqual(meta["atlas"]["counts"]["buildings"], 2)
+            subprocess.run(cli + ["compact", "--source", "out", "--output", "web", "--all"],
+                           cwd=folder, check=True)
+            subprocess.run(cli + ["verify", "--output", "web", "--all"], cwd=folder, check=True)
+            web = folder / "web/sud"
+            exported = web / json.loads((web / "current.json").read_bytes())["version"]
+            self.assertFalse(list(exported.glob("*.bin")))
+            self.assertFalse((exported / "fx.webp").exists())
+            self.assertEqual((exported / "fx_gb.webp").read_bytes(), (package / "fx_gb.webp").read_bytes())
+            tiles = json.loads((exported / "map.json").read_bytes())["chunks"]
+            self.assertTrue(all(len(tile["bounds"]) == 4 for tile in tiles))
+            subprocess.run(cli + ["bundle", "--source", "web", "--output", "pages", "--all"],
+                           cwd=folder, check=True)
+            subprocess.run(cli + ["verify", "--output", "pages", "--all"], cwd=folder, check=True)
+            pages = folder / "pages/sud"
+            bundle = pages / json.loads((pages / "current.json").read_bytes())["version"]
+            for tile in json.loads((bundle / "map.json").read_bytes())["chunks"]:
+                group, start, length = tile["pack"]
+                data = (bundle / f"{group}.pack").read_bytes()
+                self.assertEqual(data[start:start + length], (exported / (tile["f"] + ".gz")).read_bytes())
             original = pointer.stat().st_mtime_ns
             subprocess.run(build, cwd=folder, check=True)
             self.assertEqual(pointer.stat().st_mtime_ns, original)

@@ -26,7 +26,7 @@ export function mapUrl(id, href) {
   return url;
 }
 
-export function setupMapSearch(root, currentId) {
+export function setupMapSearch(root, currentId, navigate) {
   const dialog = document.getElementById('map-search');
   const input = document.getElementById('municipality');
   const list = document.getElementById('municipalities');
@@ -55,7 +55,7 @@ export function setupMapSearch(root, currentId) {
       option.dataset.index = index;
       option.setAttribute('role', 'option');
       option.textContent = map.name;
-      if (map === original || map.id === currentId) {
+      if (map === original || map.id === currentId()) {
         const label = document.createElement('small');
         label.textContent = map === original ? 'Original' : 'Actual';
         option.append(label);
@@ -96,7 +96,7 @@ export function setupMapSearch(root, currentId) {
     const map = results[index];
     if (!map) return;
     dialog.close();
-    location.assign(mapUrl(map.id, location.href));
+    navigate(mapUrl(map.id, location.href));
   }
 
   document.getElementById('search-toggle').addEventListener('click', open);

@@ -1,18 +1,19 @@
-"""npm run atlas -- {catalog,index,check,build,verify,search-index}"""
+"""npm run atlas -- {catalog,index,check,build,verify,compact,bundle,search-index}"""
 import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import osm
-from build import ROOT, compile_map, compiler_id, search_index, verify
+from build import ROOT, compact, compile_map, compiler_id, search_index, verify
 from catalog import catalog, ID
 from storage import write_json
 
 
 def main():
     parser = argparse.ArgumentParser(description="Generador de mapes per lots")
-    parser.add_argument("command", choices=["catalog", "index", "check", "build", "verify", "search-index"])
+    parser.add_argument("command", choices=["catalog", "index", "check", "build", "verify", "compact", "bundle", "search-index"])
+    parser.add_argument("--source", type=Path, default=ROOT / "public/atlas", help="Paquets per compactar")
     parser.add_argument("ids", nargs="*", help="Codis del catàleg")
     parser.add_argument("--all", action="store_true", help="Tot el catàleg")
     parser.add_argument("--cache", type=Path, default=ROOT / "data-raw/atlas")
@@ -38,8 +39,11 @@ def main():
         return 0
     if args.command != "catalog" and bool(args.ids) == args.all:
         parser.error("Tria codis o --all")
-    if args.command == "verify":
-        ids = args.ids or [d.name for d in args.output.iterdir() if d.is_dir()]
+    if args.command in ("verify", "compact", "bundle"):
+        origin = args.output if args.command == "verify" else args.source.resolve()
+        if args.command != "verify" and (origin == args.output or origin in args.output.parents):
+            parser.error("Tria un --output fora de l'atles d'origen")
+        ids = args.ids or [d.name for d in origin.iterdir() if d.is_dir() and ID.fullmatch(d.name)]
         if not ids:
             parser.error("No hi ha paquets per verificar")
     else:
@@ -62,6 +66,8 @@ def main():
         compiler = compiler_id()
 
     def run(code):
+        if args.command in ("compact", "bundle"):
+            return compact(origin / code, args.output / code, bundle=args.command == "bundle")
         if args.command == "verify":
             verify(args.output / code)
             return "verificat"
@@ -77,7 +83,7 @@ def main():
             except Exception as exc:
                 errors += 1
                 print(label, "ERROR", exc, file=sys.stderr, flush=True)
-    if args.command == "build":
+    if args.command in ("build", "compact", "bundle"):
         print(f"{search_index(args.output)} mapes al cercador")
     print(f"{len(tasks) - errors}/{len(tasks)} correctes · {errors} errors")
     return int(errors > 0)
