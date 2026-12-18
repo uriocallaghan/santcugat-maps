@@ -234,6 +234,8 @@ body:not(.picker-on) .styles, body:not(.picker-on) #style-list { display: none; 
 }
 .dock-divider { width: 1px; height: 29px; align-self: center; background: rgba(255,255,255,.22); }
 .ready .dock { opacity: 1; }
+body:not(.ready).search-enabled .dock { z-index: 51; opacity: 1; transition: none; }
+body:not(.ready).search-enabled .dock > :not(#search-toggle) { display: none; }
 .picker-on .dock { display: none; }
 .dock .plate, .search-field {
   position: relative; flex: none; display: grid; place-items: center; width: 47px; height: 47px; border-radius: 14px;

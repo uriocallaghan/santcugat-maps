@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts/atlas"))
 from osm import sea_polygons
 
 
-def fixture(folder):
+def fixture(folder, extra_road=None):
     # Dos exteriors i un forat. Un edifici a cada zona, tots tres dins del mateix enquadrament.
     mainland = box(18, -34, 18.005, -33.995).difference(box(18.002, -33.998, 18.003, -33.997))
     island = box(18.006, -34, 18.007, -33.999)
@@ -32,6 +32,10 @@ def fixture(folder):
         points.extend(list(box(x, y, x + 0.0002, y + 0.0002).exterior.coords)[:-1])
         ways.append(osmium.osm.mutable.Way(id=len(ways) + 1, tags={"building": "yes"},
                                            nodes=[*range(start, start + 4), start]))
+    if extra_road:
+        points.extend(extra_road)
+        ways.append(osmium.osm.mutable.Way(id=100, nodes=[len(points) - 1, len(points)],
+                                           tags={"highway": "residential"}))
     with osmium.SimpleWriter(str(folder / "region.pbf")) as out:
         for i, location in enumerate(points, 1):
             out.add_node(osmium.osm.mutable.Node(id=i, location=location))
@@ -98,6 +102,26 @@ class AtlasTest(unittest.TestCase):
         self.assertTrue(sea.equals(box(0, 0, 1, .5).difference(island)))
         # Una línia incompleta no pot inundar tot el terme.
         self.assertEqual(sea_polygons(area, [LineString([(0, .5), (.5, .5)])]), [])
+
+    def test_local_osm_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cli = [sys.executable, str(ROOT / "scripts/atlas"), "build", "sud",
+                   "--cache", "cache", "--output", "out", "--boundaries", "area.json",
+                   "--pbf", "region.pbf", "--dem", "dem.tif",
+                   "--boundary-credit", "test", "--dem-credit", "test"]
+
+            def compile_with(road):
+                (folder / "region.pbf").unlink(missing_ok=True)
+                fixture(folder, road)
+                subprocess.run(cli, cwd=folder, check=True)
+                return (folder / "out/sud/current.json").read_bytes()
+
+            initial = compile_with(None)
+            outside = compile_with([(20, -34), (20.005, -34)])
+            local = compile_with([(18.001, -33.996), (18.004, -33.996)])
+            self.assertEqual(initial, outside)
+            self.assertNotEqual(initial, local)
 
     def test_build_resume_repair(self):
         with tempfile.TemporaryDirectory() as tmp:

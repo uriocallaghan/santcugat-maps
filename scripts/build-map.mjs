@@ -1,3 +1,5 @@
+import { measureRoofs } from './lidar.mjs';
+import { packMesh } from './pack-mesh.mjs';
 // Reconstrucció zenital estilitzada a partir de dades (sense fotografia):
 //   public/data/cover.webp   color base del sòl (usos del sòl d'OSM), 4 m/px
 //   public/data/fx.png       R = densitat d'arbres, G = ombrejat del relleu, B = aigua
@@ -184,21 +186,6 @@ function hash(s) {
   for (const ch of String(s)) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
   return ((h >>> 0) % 10000) / 10000;
 }
-// Empaqueta una malla comprimida amb meshoptimizer: capçalera + vèrtexs + índexs
-function packMesh(vbytes, stride, idx, reorder) {
-  let nv = vbytes.length / stride, indices = Uint32Array.from(idx);
-  if (reorder) {
-    // reordena per a millor compressió (només on l'ordre de dibuix no importa)
-    const [remap, unique] = MeshoptEncoder.reorderMesh(indices, true, true);
-    const out = new Uint8Array(unique * stride);
-    for (let i = 0; i < nv; i++) if (remap[i] !== 0xffffffff) out.set(vbytes.subarray(i * stride, (i + 1) * stride), remap[i] * stride);
-    vbytes = out; nv = unique;
-  }
-  const ve = MeshoptEncoder.encodeVertexBuffer(vbytes, nv, stride);
-  const ie = MeshoptEncoder.encodeIndexBuffer(new Uint8Array(indices.buffer), indices.length, 4);
-  const pad = (b) => Buffer.concat([Buffer.from(b), Buffer.alloc((4 - (b.length % 4)) % 4)]);
-  return Buffer.concat([Buffer.from(new Uint32Array([nv, indices.length, stride, ve.length, ie.length]).buffer), pad(ve), pad(ie)]);
-}
 function osmHeight(t, a, id) {
   const r = hash(id);
   if (t.height) { const v = parseFloat(t.height); if (v > 0) return v; }
@@ -364,6 +351,10 @@ for (const el of elements) {
   }
 }
 BLD = BLD.filter((b) => inMuni(...centroid(b.outer)));
+if (JOB?.sources.lidar) {
+  JOB.measuredRoofs = await measureRoofs(RAW, BLD, bbOf);
+  console.log(`  ${JOB.measuredRoofs} volums amb mesures LiDAR`);
+}
 console.log(`  ${nCat} volums del cadastre + ${BLD.length - nCat} edificis d'OSM`);
 await writeMask();
 // piscines: cadastre + les d'OSM que no hi siguin
@@ -1012,7 +1003,11 @@ for (const el of elements) {
 console.log(`  ${nTree} arbres d'OSM (${nTreeOff} descartats: dins d'un edifici o sense lloc fora de la calçada)`);
 // oclusió ambiental: taca dels edificis (més fosca com més alts), difuminada
 let aoPaths = '';
-for (const b of BLD) { const g = Math.min(255, 70 + b.floors * 38); aoPaths += `<path fill="rgb(${g},${g},${g})" d="${ringPath(b.outer)}"/>`; }
+for (const b of BLD) {
+  const floors = b.rise == null ? b.floors : b.h / 3;
+  const g = Math.min(255, Math.round(70 + floors * 38));
+  aoPaths += `<path fill-rule="evenodd" fill="rgb(${g},${g},${g})" d="${[b.outer, ...b.holes].map(ringPath).join('')}"/>`;
+}
 console.log('Ràsters…');
 const coverBuf = await sharp(Buffer.from(svg('#000', coverLayers)), sv).removeAlpha().raw().toBuffer();
 // jardins privats (parcel·les amb vegetació a l'ortofoto): densitat segons la seva fracció de verd, per sobre dels usos
@@ -1022,7 +1017,7 @@ const osmBuf = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" 
 // Copes reals vistes a l'ortofoto (l'ortofoto no es mostra mai): a cada cel·la de 4 m, la fracció de píxels de copa
 // (verd oliva fosc: més verd que blau i fosc; la gespa és més clara i l'ombra sobre paviment, blavosa). Així surten els
 // arbres de places, rambles, mitjanes, voreres i parcs on són de debò, encara que no estiguin mapats a OSM.
-const canopy = new Uint8Array(PX * PX);
+const canopy = JOB?.sources.lidar ? await fs.readFile(RAW + 'canopy.bin') : new Uint8Array(PX * PX);
 if (hasOrtho) {
   const T = 4096, OP = T * 2, so = OP / SIZE, tiles = {};
   for (const n of ['0_0', '0_1', '1_0', '1_1']) tiles[n] = await sharp(RAW + `ortho_${n}.jpg`).removeAlpha().raw().toBuffer();
@@ -2294,6 +2289,13 @@ const METAL = ['#e3e6e8', '#d6dbde', '#cbd1d6', '#eaebea', '#c1c9cf', '#dadfe0']
 // tipus de coberta: 0 teula, 1 terrat de rajola, 2 terrat clar, 3 metall, 4 volum de coberta
 function roofStyle(b, a) {
   if (b.forceStyle) return b.forceStyle;
+  if (b.rise < 0.55) {
+    const metal = b.use === 3;
+    return { col: [metal ? 3 : 2, Math.floor(hash(b.id) * 255), b.use], hip: false, kind: metal ? 'metal' : 'flat' };
+  }
+  if (b.rise >= 1 && b.use === 1 && a < 450) {
+    return { col: [0, Math.floor(hash(b.id) * 255), b.use], hip: true, kind: 'tile' };
+  }
   const r = hash(b.id + 'c');
   if (b.use === 3 || (b.use === 5 && a > 400) || a > 3000) return { col: [3, Math.floor(hash(b.id) * 255), b.use], hip: false, kind: 'metal' };
   if (b.use === 1 || b.use === 0 || b.use === 2) {
@@ -2333,7 +2335,9 @@ let nMerged = 0, nMergedParts = 0, nTall = 0;
       if (!set.length) continue;
       // el ràfec dominant és el d'aquesta casa, no el de tota la finca: un garatge o un cobert d'una planta separat de
       // la casa de dues quedava alçat a l'alçada de la casa (1.700 peces, amb ombres llargues)
-      const F = modeH(set), hD = F * 3 + 0.5;
+      const F = modeH(set);
+      const measured = set.filter(b => b.rise != null && b.floors === F).map(b => b.h).sort((a, b) => a - b);
+      const hD = measured[Math.floor(measured.length / 2)] ?? F * 3 + 0.5;
       const tallOwn = set.filter((b) => b.floors > F).reduce((t, b) => t + ar(b), 0) >= 0.25 * set.reduce((t, b) => t + ar(b), 0);
       const g = 'g' + lead.ref + '_' + nMerged;
       const isTall = (b) => tallOwn && b.floors > F;
@@ -2430,7 +2434,7 @@ for (const b of BLD) {
     const W = (Math.hypot(v2[0] - v1[0], v2[1] - v1[1]) + Math.hypot(v3[0] - v0[0], v3[1] - v0[1])) / 2;
     const cx = (v0[0] + v1[0] + v2[0] + v3[0]) / 4, cz = (v0[1] + v1[1] + v2[1] + v3[1]) / 4;
     const ax = ((v1[0] - v0[0]) + (v2[0] - v3[0])) / 2, az2 = ((v1[1] - v0[1]) + (v2[1] - v3[1])) / 2, al = Math.hypot(ax, az2) || 1;
-    const half = Math.max(L - W, 0) / 2, rh = Math.min(W * 0.2, 2.6);
+    const half = Math.max(L - W, 0) / 2, rh = b.rise >= 1 ? Math.min(b.rise, W * 0.4) : Math.min(W * 0.2, 2.6);
     // (els quatre vèrtexs de dalt de les parets, propis d'aquesta malla: les parets van a l'ordre)
     const tq = bp.length / 3;
     for (let k = 0; k < 4; k++) { const q = RQ[0][ids[k]]; bp.push(q[0], qy(h + PH), q[1]); bc.push(...col, 255); }

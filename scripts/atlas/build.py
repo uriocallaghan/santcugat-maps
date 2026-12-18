@@ -10,13 +10,14 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import shapely
 from pyproj import Transformer
 
 import osm
 import sources
 from catalog import ID
-from storage import sha256, write_json
+from storage import atomic, sha256, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 RASTERS = ("cover", "fx", "fx_gb", "fx_r", "mask", "height", "lamps")
@@ -27,7 +28,8 @@ COPERNICUS_CREDIT = (
 
 
 def compiler_id():
-    files = [ROOT / "package-lock.json", ROOT / "scripts/atlas/requirements.txt"]
+    files = [ROOT / "package-lock.json", ROOT / "scripts/atlas/requirements.txt",
+             ROOT / "scripts/atlas/requirements-lidar.txt"]
     for pattern in ("scripts/*.mjs", "scripts/atlas/*.py", "src/*gen.js", "src/roofdir.js"):
         files.extend(sorted(ROOT.glob(pattern)))
     return hashlib.sha256("".join(map(sha256, files)).encode()).hexdigest()
@@ -45,7 +47,13 @@ def validate(folder, code):
         raise ValueError(f"{code}: falta geometria de carrers o edificis")
     if atlas["cadastre"] and not atlas["counts"]["cadastre"]:
         raise ValueError(f"{code}: el GML no ha produït volums dins del municipi")
-    for name in RASTERS:
+    if atlas.get("grid"):
+        grid = gzip.decompress((folder / "grid.bin.gz").read_bytes())
+        if len(grid) != 4 * atlas["grid"] ** 2:
+            raise ValueError("Graella de relleu incorrecta")
+    for name in RASTERS + (("focus",) if atlas.get("focus") else ()):
+        if name == "height" and atlas.get("grid"):
+            continue
         if name == "fx" and atlas.get("compact"):
             continue
         with (folder / f"{name}.webp").open("rb") as f:
@@ -132,7 +140,20 @@ def verify(directory, fingerprint=None, version=None):
     return True
 
 
-def compact(source, destination, bundle=False):
+def grid_sources(atlas, cache):
+    inputs = atlas.get("sources", {})
+    if not cache or inputs.get("lidar") or inputs.get("terrainStep") != 25:
+        return []
+    tiles = []
+    for name, digest in inputs.get("terrain", {}).items():
+        path = cache / name
+        if Path(name).name != name or not path.is_file() or source_digest(path) != digest:
+            return []
+        tiles.append(path)
+    return tiles
+
+
+def compact(source, destination, bundle=False, originals=None, cache=None):
     """Exporta una versió verificada sense canviar el paquet de treball."""
     version = current_version(source)
     verify(source, version=version)
@@ -141,7 +162,31 @@ def compact(source, destination, bundle=False):
     atlas = json.loads((folder / "map.json").read_bytes())["atlas"]
     if atlas.get("bundled") or (bundle and not atlas.get("compact")):
         raise ValueError("compact requereix originals i bundle requereix paquets compactes")
+    indexer = ROOT / "scripts/atlas" / ("bundle.mjs" if bundle else "bounds.mjs")
+    dependencies = [indexer, ROOT / "package-lock.json", Path(__file__)]
+    dependencies.extend(ROOT / "src" / name for name in
+                        ("bldgen.js", "flatgen.js", "roofgen.js", "roofdir.js", "decode.js"))
+    original = None
+    tiles = []
+    if bundle:
+        dependencies.extend(ROOT / path for path in ("scripts/atlas/dense.mjs", "scripts/atlas/raster.mjs",
+                            "scripts/pack-mesh.mjs", "scripts/atlas/sources.py", "src/tile-window.js", "src/elevation.js"))
+        tiles = grid_sources(atlas, cache)
+        if originals:
+            base = originals.resolve() / source.name
+            original = base / current_version(base)
+            verify(base, version=original.name)
+            for layer in ("fx_gb.webp", "fx_r.webp"):
+                if sha256(original / layer) != manifest["files"][layer]:
+                    raise ValueError("Textures incompatibles amb l'original")
+            dependencies.append(original / "fx.webp")
+    fingerprint = hashlib.sha256((version + str(bool(tiles)) + "".join(map(sha256, dependencies))).encode()).hexdigest()
     destination.mkdir(parents=True, exist_ok=True)
+    try:
+        if verify(destination, fingerprint):
+            return "verificat i reutilitzat"
+    except (OSError, KeyError, ValueError, TypeError, EOFError):
+        pass
     with tempfile.TemporaryDirectory(dir=destination) as tmp:
         output = Path(tmp) / "package"
         output.mkdir()
@@ -152,10 +197,15 @@ def compact(source, destination, bundle=False):
                 continue
             shutil.copyfile(folder / name, output / name)
         # L'índex espacial es calcula sobre les peces descodificades pel mateix visor.
-        indexer = ROOT / "scripts/atlas" / ("bundle.mjs" if bundle else "bounds.mjs")
-        subprocess.run(["node", indexer, folder, output], check=True)
+        if tiles:
+            grid = sources.terrain_grid(atlas["bbox"], atlas["crs"], tiles, 25)
+            cm = np.rint(grid.astype("float64") * 100).astype("<i4").ravel()
+            np.diff(cm, prepend=np.int32(0)).tofile(output / "grid.bin")
+        cmd = ["node", indexer, folder, output]
+        if original:
+            cmd.append(original)
+        subprocess.run(cmd, check=True)
         validate(output, source.name)
-        fingerprint = hashlib.sha256((version + sha256(indexer)).encode()).hexdigest()
         return publish(output, destination, fingerprint)
 
 
@@ -180,8 +230,32 @@ def publish(output, directory, fingerprint):
 
 
 @lru_cache(maxsize=64)
-def dem_digest(path):
+def source_digest(path):
     return sha256(path)
+
+
+def osm_layer(cache, database, pbf_hash, area):
+    """Identitat del contingut local independent dels canvis del PBF fora de l'àrea."""
+    extractor = sha256(Path(osm.__file__))
+    key = hashlib.sha256(area.wkb).hexdigest()
+    directory = cache / "extracts" / extractor / pbf_hash
+    path = directory / f"{key}.json.gz"
+    info = directory / f"{key}.json"
+    try:
+        record = json.loads(info.read_bytes())
+        if sha256(path) == record["gzip"]:
+            return path, record["count"], record["digest"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    with atomic(path) as tmp:
+        raw = tmp.with_suffix("")
+        count = osm.extract(database, area, raw)
+        digest = sha256(raw)
+        with raw.open("rb") as src, gzip.open(tmp, "wb", compresslevel=2) as out:
+            shutil.copyfileobj(src, out)
+        checksum = sha256(tmp)
+    write_json(info, dict(gzip=checksum, count=count, digest=digest))
+    return path, count, digest
 
 
 def compile_map(place, args, index, compiler):
@@ -211,9 +285,23 @@ def compile_map(place, args, index, compiler):
     job["sources"] = dict(osm=pbf_hash, boundary=hashlib.sha256(place.area.wkb).hexdigest(),
                           cadastre=sha256(archive) if archive else None,
                           terrainStep=resolution,
-                          terrain={t.name: dem_digest(t) for t in tiles})
+                          terrain={t.name: source_digest(t) for t in tiles})
+    lidar_files = []
+    if args.sheets:
+        lidar_files = [(path, source_digest(path)) for path in args.sheets.select(place)]
+        if lidar_files:
+            job["sources"]["lidar"] = [digest for _, digest in lidar_files]
+            job["credits"].append(args.lidar_credit)
+    padded = shapely.transform(place.area.buffer(100), project.transform, interleaved=False)
+    extract, count, digest = osm_layer(args.cache, database, pbf_hash, padded)
+    job["osmElements"] = count
+    job["sources"]["osmArea"] = digest
     job["compiler"] = compiler
-    fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
+    # El manifest conserva la procedència del paquet que es va compilar.
+    # Si el nou PBF dóna exactament el mateix extracte, encara és vàlid.
+    local = dict(job["sources"])
+    del local["osm"]
+    fingerprint = hashlib.sha256(json.dumps(dict(job, sources=local), sort_keys=True).encode()).hexdigest()
     directory = args.output / place.id
     directory.mkdir(parents=True, exist_ok=True)
     try:
@@ -228,10 +316,10 @@ def compile_map(place, args, index, compiler):
         rings = [list(ring.coords) for poly in shapely.get_parts(place.area)
                  for ring in (poly.exterior, *poly.interiors)]
         write_json(raw / "boundary.json", rings)
-        padded = shapely.transform(place.area.buffer(100), project.transform, interleaved=False)
-        job["osmElements"] = osm.extract(database, padded, raw / "osm.json")
+        with gzip.open(extract, "rb") as src, (raw / "osm.json").open("wb") as out:
+            shutil.copyfileobj(src, out)
         sources.buildings(archive, raw)
-        sources.terrain(place, tiles, raw, resolution)
+        sources.terrain(place, tiles, raw, resolution, lidar_files, args.cache)
         write_json(raw / "job.json", job)
         env = {**os.environ, "ATLAS_JOB": str(raw / "job.json"), "OUT_DIR": str(output)}
         for key in ("ONLY", "SKIP_RASTER", "LANES_ONLY", "RAILS_ONLY", "QA_OUT"):

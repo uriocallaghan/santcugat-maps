@@ -5,7 +5,7 @@ import { decodeCmds, isCmdTile } from './flatgen.js';
 import { buildTile, isBldTile } from './bldgen.js';
 import { roofDirections } from './roofdir.js';
 import { rdTile } from './roofgen.js';
-function unpack(u8) {
+export function unpack(u8) {
   if (u8.byteLength < 20) throw new Error('Malla buida');
   const h = new Uint32Array(u8.buffer.slice(u8.byteOffset, u8.byteOffset + 20));
   const [nv, ni, stride, vb, ib] = h;

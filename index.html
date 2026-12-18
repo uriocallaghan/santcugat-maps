@@ -15,7 +15,13 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="description" content="Sant Cugat del Vallès i Collserola vistos des de dalt, reconstruïts a partir de dades obertes." />
     <script>
-      if (new URLSearchParams(location.search).has('map')) {
+      const mapId = new URLSearchParams(location.search).get('map');
+      if (mapId !== null) {
+        if (/^[a-z0-9][a-z0-9_-]{0,79}$/.test(mapId)) {
+          const link = document.createElement('link');
+          Object.assign(link, { rel: 'preload', as: 'fetch', crossOrigin: 'anonymous', href: '/atlas/' + mapId + '/current.json' });
+          document.head.append(link);
+        }
         document.title = 'Atles municipal';
         document.querySelector('meta[name="description"]').content = document.title;
         document.querySelector('meta[name="apple-mobile-web-app-title"]').content = document.title;

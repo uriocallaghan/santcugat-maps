@@ -107,7 +107,7 @@ export function encodeBld(list) {
   out.set(h, 12); out.set(n, 12 + h.length); out.set(c, 12 + h.length + n.length);
   return out;
 }
-export function decodeBld(u8, o) {
+export function decodeBld(u8, o, emit = building) {
   const [hl, nl, cl] = new Uint32Array(u8.buffer.slice(u8.byteOffset, u8.byteOffset + 12));
   const H = new Rd(u8.subarray(12, 12 + hl)), N = new Rd(u8.subarray(12 + hl, 12 + hl + nl)), C = new Rd(u8.subarray(12 + hl + nl, 12 + hl + nl + cl));
   let px = 0, pz = 0, py = 0;
@@ -117,7 +117,7 @@ export function decodeBld(u8, o) {
     const yTop = (py += N.s()), yCap = mode >= 2 ? yTop + N.s() : 0;
     const nr = N.u(), R = [];
     for (let r = 0; r < nr; r++) { const m = N.u(), ring = []; for (let q = 0; q < m; q++) { px += C.s(); pz += C.s(); ring.push([px * STEP, pz * STEP]); } R.push(ring); }
-    building(o, R, yTop, col, mode, yCap);
+    emit(o, R, yTop, col, mode, yCap);
   }
 }
 export const isBldTile = (buf) => buf.byteLength >= 16 && new Uint32Array(buf, 0, 1)[0] === 0x314c4243; // 'CBL1'

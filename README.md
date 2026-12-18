@@ -47,9 +47,20 @@ Cada `build` publica `search.json` a l'arrel de la sortida amb els identificador
 
 Per generar només una part del catàleg, passa els codis, per exemple `npm run atlas -- build 170947 082055`. Cada fase de Node té un límit de 3.600 segons, configurable amb `--timeout`. El motor conserva la coberta plana si dos patis comparteixen un vèrtex i omet els segments de marques viàries que desapareixen en arrodonir-los. CGAL s'executa en un fil aïllat. Si triga més de tres segons en una planta o falla el mòdul WebAssembly, el generador descarta aquest càlcul, prova les alternatives de coberta i obre un fil nou per al següent càlcul.
 
+L'índex regional conserva els extractes comprimits per àrea i versió de l'extractor. Si canvia el PBF, es recalcula l'extracte i es reutilitza el paquet quan coincideixen el contingut local i la resta d'entrades. El paquet reutilitzat conserva la procedència original.
+
 Cada `--cache` representa una instantània de fonts. Per actualitzar-les, indica una carpeta nova a totes les ordres. Pots fixar un extracte local amb `--pbf`. El paquet inclou crèdits, CRS, enquadrament, recomptes i empremtes SHA-256 de les entrades i del compilador. Una segona execució comprova els fitxers de cada versió abans de reutilitzar-la. Un error queda identificat pel codi del municipi, el lot continua i l'ordre acaba amb estat d'error. Els registres del compilador són a `<cache>/logs/`. Torna a executar el mateix lot per reprendre'l.
 
 La sortida és `public/atlas/<id>/<sha256>/` amb les peces, ràsters, `map.json` i un manifest. El generador actualitza `current.json` atòmicament després de validar el paquet. `npm run atlas -- verify --all` revisa els directoris de la sortida. Per publicar els paquets independentment de Vite, fes servir `--output` fora de `public/` i defineix `VITE_ATLAS_URL` en compilar el visor. Serveix els directoris versionats amb memòria cau immutable i els punters amb revalidació. En un altre domini cal habilitar CORS. Publica els punters al final i conserva les versions anteriors mentre hi hagi lectors.
+
+### Pilot LiDAR opcional
+
+```bash
+python3 -m pip install -r scripts/atlas/requirements-lidar.txt
+npm run atlas -- build --all --lidar fulls --lidar-credit "Font i llicència" --output data-raw/packages
+```
+
+El directori admet fulls LAS/LAZ classificats amb el mateix EPSG mètric que els límits, de fins a cinc milions de cel·les d'1 m² per full. El compilador indexa els fulls per extensió i reutilitza els ràsters per hash. La classe 2 ajusta les cotes, la 5 aporta densitat de capçada i la 6 permet estimar l'alçada del ràfec i el desnivell de la coberta. La geometria de les carenes continua sent procedimental. Es conserven les estimacions de base per a plantes tallades entre fulls, mostres insuficients i discrepàncies grans amb l'alçada prevista. El camp `atlas.measuredRoofs` registra el nombre de volums que passen els filtres.
 
 ### Distribució compacta
 
@@ -66,10 +77,10 @@ Si ja tens els originals a `public/atlas`, executa `npm run atlas -- compact --a
 
 El visor prioritza la zona visible i les ombres, anticipa el desplaçament i demana les marques viàries i les cobertes detallades segons el zoom. Quan canvia el mapa, reutilitza el context WebGL i els recursos immutables de la memòria cau HTTP. Els paquets antics fan servir el radi de cada peça.
 
-Per a un servei estàtic amb límit de fitxers, agrupa les peces de la distribució compacta. Cada grup conté els gzip originals i el visor extreu només les peces sol·licitades. La primera vista de referència és de 16:9 amb la llum d'Hora daurada. La càmera real i l'estil actiu determinen què es carrega.
+Per a un servei estàtic amb límit de fitxers, agrupa les peces de la distribució compacta. El compilador subdivideix les peces denses mantenint cada ordre d'edifici sencera. El visor extreu només les peces sol·licitades de cada grup. Amb `--originals`, el compilador crea una finestra de relleu i oclusió si estalvia almenys el 35 % i l'error quadràtic dels dos canals respecte a la font és igual o inferior al de la textura completa. En sortir-ne, el visor carrega la textura completa. Les cotes només es distribueixen en graella si la reconstrucció coincideix píxel per píxel amb la textura i pesa menys. La primera vista de referència és de 16:9 amb la llum d'Hora daurada. La càmera real i l'estil actiu determinen què es carrega.
 
 ```bash
-npm run atlas -- bundle --all --source data-raw/web/atlas --output data-raw/pages/atlas --jobs 4
+npm run atlas -- bundle --all --source public/atlas --originals data-raw/packages --output data-raw/pages/atlas --jobs 4
 npm run atlas -- verify --all --output data-raw/pages/atlas
 npm run build -- --mode pages --outDir data-raw/pages-ui
 cp -R data-raw/pages-ui/* public/data public/*.png public/*.ico public/*.webmanifest scripts/atlas/_headers data-raw/pages/

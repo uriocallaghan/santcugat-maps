@@ -1138,7 +1138,7 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
     if (party.every(Boolean)) return false;
     const offs = eaveOffsets(b, outer, OV).map((d, i) => (party[i] ? 0 : d));
     // cap teulada no pot pujar per sobre del ràfec d'un volum més alt que la toca (ni d'un cos més alt de la casa)
-    let hiNb = capY;
+    let hiNb = b.rise >= 1 && !b.grp ? Math.min(capY, h + b.rise + 0.15) : capY;
     outer.forEach((A, i) => {
       const B = outer[(i + 1) % n], L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1, sg2 = Math.sign(signedArea(outer));
       const ox = ((B[1] - A[1]) / L) * sg2, oz = (-(B[0] - A[0]) / L) * sg2;

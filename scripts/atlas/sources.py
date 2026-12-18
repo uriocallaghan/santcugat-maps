@@ -72,8 +72,23 @@ def dem_tiles(cache, area):
             yield fetch(COPERNICUS.format(name), cache / (name + ".tif"), check)
 
 
-def terrain(place, tiles, raw, resolution):
+def terrain(place, tiles, raw, resolution, lidar_files=(), cache=None):
     box = place.info()["bbox"]
+    grid = terrain_grid(box, place.crs, tiles, resolution, place.area)
+    if raw is None:
+        return
+    if lidar_files:
+        from lidar import prepare
+        prepare(lidar_files, cache, raw, box, grid)
+    pixels = grid.shape[0]
+    step = (box["maxE"] - box["minE"]) / pixels
+    with (raw / "dem.asc").open("w") as f:
+        f.write(f"NCOLS {pixels}\nNROWS {pixels}\nXLLCORNER {box['minE']}\n"
+                f"YLLCORNER {box['minN']}\nCELLSIZE {step}\nNODATA_VALUE -9999\n")
+        np.savetxt(f, grid, fmt="%.2f")
+
+
+def terrain_grid(box, crs, tiles, resolution, area=None):
     width = box["maxE"] - box["minE"]
     pixels = math.ceil(width / resolution)
     step = width / pixels
@@ -85,17 +100,11 @@ def terrain(place, tiles, raw, resolution):
             with rasterio.open(tile) as src:
                 if not src.crs or src.transform.is_identity:
                     raise ValueError(f"Relleu sense georeferència: {tile}")
-                reproject(rasterio.band(src, 1), grid, dst_transform=transform, dst_crs=place.crs,
+                reproject(rasterio.band(src, 1), grid, dst_transform=transform, dst_crs=crs,
                           init_dest_nodata=False, dst_nodata=np.nan, resampling=Resampling.bilinear)
         missing = ~np.isfinite(grid)
         if missing.any():
-            inside = geometry_mask([place.area], grid.shape, transform, invert=True)
-            if (missing & inside).any():
+            if area is not None and (missing & geometry_mask([area], grid.shape, transform, invert=True)).any():
                 raise ValueError("El relleu no cobreix tot el terme")
             grid[missing] = 0
-    if raw is None:
-        return
-    with (raw / "dem.asc").open("w") as f:
-        f.write(f"NCOLS {pixels}\nNROWS {pixels}\nXLLCORNER {box['minE']}\n"
-                f"YLLCORNER {box['minN']}\nCELLSIZE {step}\nNODATA_VALUE -9999\n")
-        np.savetxt(f, grid, fmt="%.2f")
+    return grid

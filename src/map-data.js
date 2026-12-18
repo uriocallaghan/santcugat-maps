@@ -50,6 +50,27 @@ export async function openMap(id, controller = new AbortController()) {
   // Una sola descàrrega compartida per les peces simultànies del mateix grup.
   // Cada worker rep una còpia independent del seu interval descomprimit.
   const groups = new Map();
+  const resident = new Map();
+  let total = 0, inflateMs = 0;
+  async function decompress(buffer) {
+    const start = performance.now();
+    const bytes = await inflate(buffer);
+    inflateMs += performance.now() - start;
+    return bytes;
+  }
+  const budget = (globalThis.navigator?.deviceMemory <= 4 ? 4 : 12) * 1024 * 1024;
+
+  function remember(group, bytes) {
+    if (resident.has(group)) resident.delete(group);
+    else total += bytes;
+    resident.set(group, bytes);
+    while (total > budget && resident.size > 1) {
+      const oldest = resident.keys().next().value;
+      total -= resident.get(oldest);
+      resident.delete(oldest);
+      groups.delete(oldest);
+    }
+  }
   async function packed([group, start, length]) {
     signal.throwIfAborted();
     if (![group, start, length].every(n => Number.isSafeInteger(n) && n >= 0) || !length) {
@@ -66,11 +87,15 @@ export async function openMap(id, controller = new AbortController()) {
       groups.set(group, request);
     }
     const buffer = await groups.get(group);
+    signal.throwIfAborted();
     if (start + length > buffer.byteLength) {
+      total -= resident.get(group) || 0;
+      resident.delete(group);
       groups.delete(group);
       throw new Error('Grup de peces truncat');
     }
-    return inflate(buffer.slice(start, start + length));
+    remember(group, buffer.byteLength);
+    return decompress(buffer.slice(start, start + length));
   }
 
   function binary(name, pack) {
@@ -79,7 +104,7 @@ export async function openMap(id, controller = new AbortController()) {
       const compressed = await fetch(url(name + '.gz'), options);
       // Un allotjament amb fallback SPA pot retornar index.html amb estat 200.
       if (compressed.ok && !compressed.headers.get('content-type')?.includes('text/html')) {
-        return inflate(await compressed.arrayBuffer());
+        return decompress(await compressed.arrayBuffer());
       }
       if (meta.atlas?.compact) throw new Error(compressed.status + ' ' + name);
       return (await checked(url(name), options)).arrayBuffer();
@@ -89,8 +114,15 @@ export async function openMap(id, controller = new AbortController()) {
   function bitmap(name) {
     return retry(async () => {
       const blob = await (await checked(url(name), options)).blob();
-      return createImageBitmap(blob, { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      const image = await createImageBitmap(blob, { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      if (signal.aborted) image.close();
+      signal.throwIfAborted();
+      return image;
     }, signal);
   }
-  return { id, url, meta, binary, bitmap, controller, signal };
+  return {
+    id, url, meta, binary, bitmap, controller, signal,
+    get packedBytes() { return total; },
+    get inflateMs() { return inflateMs; },
+  };
 }

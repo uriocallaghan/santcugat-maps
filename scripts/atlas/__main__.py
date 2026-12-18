@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description="Generador de mapes per lots")
     parser.add_argument("command", choices=["catalog", "index", "check", "build", "verify", "compact", "bundle", "search-index"])
     parser.add_argument("--source", type=Path, default=ROOT / "public/atlas", help="Paquets per compactar")
+    parser.add_argument("--originals", type=Path, help="Paquets originals per generar finestres de textures a bundle")
     parser.add_argument("ids", nargs="*", help="Codis del catàleg")
     parser.add_argument("--all", action="store_true", help="Tot el catàleg")
     parser.add_argument("--cache", type=Path, default=ROOT / "data-raw/atlas")
@@ -24,9 +25,17 @@ def main():
     parser.add_argument("--osm-only", action="store_true", help="Edificis d'OSM sense Cadastre")
     parser.add_argument("--boundaries", type=Path, help="GeoJSON WGS84 amb id i name")
     parser.add_argument("--boundary-credit", help="Atribució dels límits propis")
+    parser.add_argument("--lidar", type=Path, help="Directori de fulls classificats LAS/LAZ")
+    parser.add_argument("--lidar-credit", help="Atribució del núvol de punts")
     parser.add_argument("--dem", type=Path, help="GeoTIFF local en metres, amb CRS")
     parser.add_argument("--dem-credit", help="Atribució del GeoTIFF")
     args = parser.parse_intermixed_args()
+    args.sheets = None
+    if args.lidar:
+        if args.command != "build" or not args.lidar_credit:
+            parser.error("--lidar requereix build i --lidar-credit")
+        from lidar import SheetIndex
+        args.sheets = SheetIndex(args.lidar)
     args.cache = args.cache.resolve()
     args.output = args.output.resolve()
     if args.jobs < 1 or args.timeout < 1 or any(not ID.fullmatch(code) for code in args.ids):
@@ -67,7 +76,8 @@ def main():
 
     def run(code):
         if args.command in ("compact", "bundle"):
-            return compact(origin / code, args.output / code, bundle=args.command == "bundle")
+            return compact(origin / code, args.output / code, bundle=args.command == "bundle",
+                           originals=args.originals, cache=args.cache)
         if args.command == "verify":
             verify(args.output / code)
             return "verificat"
