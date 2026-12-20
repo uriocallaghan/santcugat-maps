@@ -2,11 +2,14 @@ import { world, VW, VH, maxH, zoomAnim } from './controls.js';
 import { halfH } from './tile-window.js';
 import { mapUrl } from './map-search.js';
 
+import { isRegion, isMedium, regionGrid, windowId } from './region-grid.js';
+export { isRegion, isMedium };
+
 const path = '/territori-v2/';
 let index,
   lookup,
   requested = false;
-export const isRegion = (id) => /^cat(?:-hi|-[0-6]-[0-6])?$/.test(id);
+const available = new Set(document.documentElement.dataset.windows?.split(' '));
 function loadIndex() {
   Promise.all([fetch(path + 'towns.json').then((r) => r.json()), loadLookup()])
     .then(([towns]) => {
@@ -107,8 +110,8 @@ export function anticipateRegion(active) {
   const nextH = zoomAnim.on ? zoomAnim.h1 : h;
   const width = 2 * halfH * nextH * Math.max(1, VW() / VH());
   let id;
-  if (active === 'cat' && nextH < maxH() * 0.96) id = 'cat-hi';
-  if (active === 'cat-hi' && width < 90000) id = sectionId(e, n);
+  if (active === 'cat' && nextH < maxH() * 0.96) id = windowId(true, e, n, 154999, available);
+  if (isMedium(active) && width < 90000) id = windowId(false, e, n, 34999, available);
   if (id === ahead?.id) return;
   ahead?.controller.abort();
   ahead = null;
@@ -122,12 +125,8 @@ export function anticipateRegion(active) {
 
 export async function openRegion(id, controller = new AbortController()) {
   const { signal } = controller;
-  const [_, i, j] = id.split('-');
-  const section = j !== undefined,
-    size = section ? 73728 : 294912;
-  const px = section ? 2048 : id === 'cat' ? 1536 : 3072;
-  const minE = 246000 + (section ? +i * 36864 : 0),
-    maxN = 4766000 - (section ? +j * 36864 : 0);
+  const { x, y, size, px } = regionGrid(id);
+  const minE = 246000 + x, maxN = 4766000 - y;
   const bbox = { minE, maxN, maxE: minE + size, minN: maxN - size };
   const url = () => path + id + '.pack';
   let early;
@@ -211,12 +210,7 @@ export async function openRegion(id, controller = new AbortController()) {
   };
 }
 
-function sectionId(e, n) {
-  const cell = (x) => Math.min(6, Math.max(0, Math.round(x / 36864 - 1)));
-  return 'cat-' + cell(e - 246000) + '-' + cell(4766000 - n);
-}
-
-export function targetId(active) {
+export function targetId(active, inFlight) {
   const { e, n, h } = world();
   const width = 2 * halfH * h * Math.max(1, VW() / VH());
   if (h < 90000 && !index) loadIndexOnce();
@@ -225,8 +219,9 @@ export function targetId(active) {
     if (town) return active === null && town[0] === '082055' ? null : town[0];
     if (!isRegion(active) && !lookup) return active;
   }
-  if (width < 35000) return sectionId(e, n);
-  if (width < 155000 && !navigator.connection?.saveData) return 'cat-hi';
+  const resident = isRegion(inFlight) ? inFlight : active;
+  if (width < 35000) return windowId(false, e, n, width, available, resident);
+  if (width < 155000 && !navigator.connection?.saveData) return windowId(true, e, n, width, available, resident);
   return 'cat';
 }
 let started = false;

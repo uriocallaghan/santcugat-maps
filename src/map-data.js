@@ -147,16 +147,16 @@ export async function openMap(id, controller = new AbortController(), request) {
     }, signal);
   }
 
+  const textures = initial?.textures ?? new Map();
   function prefetchTexture(name) {
-    const textures = initial?.textures;
-    if (!textures || textures.has(name) || signal.aborted) return;
+    if (textures.has(name) || signal.aborted) return;
     textures.set(name, checked(url(name), options).then(r => r.blob()).catch(() => null));
   }
 
   function bitmap(name) {
     return retry(async () => {
-      const early = initial?.textures?.get(name);
-      initial?.textures?.delete(name);
+      const early = textures.get(name);
+      textures.delete(name);
       const blob = (early && await early) || await (await checked(url(name), options)).blob();
       const image = typeof ImageBitmap !== 'undefined' && blob instanceof ImageBitmap ? blob : await createImageBitmap(blob, { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
       if (signal.aborted) image.close();

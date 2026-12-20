@@ -24,6 +24,13 @@ if (site !== source) {
   }});
 }
 cpSync(ui,site,{recursive:true});
+// Només anunciem les finestres que tenen el paquet i el relleu publicats.
+const territory = resolve(site, 'territori-v2');
+if (existsSync(territory)) {
+  const windows = readdirSync(territory).filter(file => /^cat-[fm]-[0-8]-[0-8]\.pack$/.test(file))
+    .map(file => file.slice(0, -5)).filter(id => existsSync(resolve(territory, id + '.webp')));
+  writeFileSync(site + '/index.html', html.replace('<html ', '<html data-windows="' + windows.join(' ') + '" '));
+}
 const headers=readFileSync(new URL('./_headers',import.meta.url),'utf8');
 writeFileSync(site+'/_headers',headers.trimEnd()+'\n/\n  Link: <'+entry+'>; rel=modulepreload; crossorigin; fetchpriority=high\n');
 let count=0;

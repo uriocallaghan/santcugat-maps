@@ -1,6 +1,6 @@
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
 import {extendSurface,linkTiles,padTexture} from './neighbours.js';
-import {region,openRegion,isRegion,targetId,anticipateRegion} from './region.js';
+import {region,openRegion,isRegion,isMedium,targetId,anticipateRegion} from './region.js';
 import { createRivers } from './rivers.js';
 import FlatWorker from './flat-worker.js?worker&inline';
 import { focusCovers, covers } from './focus.js';
@@ -2281,7 +2281,7 @@ addEventListener('hashchange', () => {
 for (const { tile, geometry } of first.meshes) attach(tile, geometry);
 // Keep the full-country shader inputs on the GPU for immediate zoom-out.
 let baseMap=active.id==='cat'?{source:active,next:first}:null;
-let retryAt=0,following;
+let retryAt=0,following,approachingTown;
 function bindAtlas(){
   const rect=shared.uAtlasRect.value;
   rect.set(0,0,0);
@@ -2345,13 +2345,50 @@ if (carsWanted && !quiet) whenIdle(loadTraffic);
 if (isMobile && !FIXRES) setTimeout(() => setInterval(tuneMobile, 700), 1200);
 // El mapa anterior continua visible mentre es prepara la primera vista del següent.
 // Si es fan dues cerques seguides, només la darrera pot canviar l'escena i l'URL.
+// En l'últim pas de zoom, anticipem només el municipi del centre. Les mateixes
+// promeses passen a prepare; no creem geometries ni textures GPU especulatives.
+function anticipateTown() {
+  const h = zoomAnim.on ? zoomAnim.h1 : goal.h;
+  const town = active.regional && h < 17000 && !navigator.connection?.saveData &&
+    !document.hidden && region.town();
+  if (approachingTown?.id === town?.[0]) return;
+  approachingTown?.controller.abort();
+  approachingTown = null;
+  if (!town) return;
+  const id = town[0], controller = new AbortController();
+  const ready = openMap(id, controller).then(source => {
+    const { atlas, flatTiles = [], chunks = [] } = source.meta;
+    source.prefetchTexture('mask.webp');
+    source.prefetchTexture(atlas.surface ? 'surface.webp' : 'cover.webp');
+    source.prefetchTexture(atlas.crowns ? 'crowns.webp' : 'fx_r.webp');
+    const aspect = VW() / VH();
+    const params = region.target(town).searchParams;
+    params.set('h', Math.min(8400, goal.h));
+    const cameraView = initialCamera(source.meta, params, aspect);
+    if (focusCovers(source, cameraView, aspect)) source.prefetchTexture('focus.webp');
+    const visible = tileWindow(cameraView, aspect, STYLES[current].sun);
+    const tiles = visible([...flatTiles.filter(tile => !tile.d), ...chunks]);
+    for (const tile of tiles.slice(0, 3)) if (tile.pack) source.prefetchGroup(tile.pack[0]);
+    return source;
+  });
+  ready.catch(() => {
+    if (approachingTown?.controller === controller) {
+      controller.abort();
+      approachingTown = null;
+    }
+  });
+  approachingTown = { id, controller, ready };
+}
 function followView(busy,now){
-  const id=targetId(active.id);
+  const id=targetId(active.id, following);
   if(following && following!==id){pending?.abort();pending=null;following=null;}
-  if(id===active.id && !pending && active.regional && busy) anticipateRegion(active.id);
+  if (!pending && busy) {
+    if (id === active.id && active.regional) anticipateRegion(active.id);
+    anticipateTown();
+  }
   if(id===active.id||pending||now<retryAt)return false;
   const wide=isRegion(id);
-  if(wide&&baseMap&&(!active.regional||id==='cat'||id==='cat-hi'&&active.id!=='cat')){
+  if(wide&&baseMap&&(!active.regional||id==='cat'||isMedium(id)&&!isMedium(active.id)&&active.id!=='cat')){
     const {e,n,h}=world();
     const {source,next}=baseMap;
     next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
@@ -2370,9 +2407,12 @@ function followView(busy,now){
 async function navigate(url, push, permanent = url, follow=false) {
   if(!follow)following=null;
   pending?.abort();
-  const controller = new AbortController();
-  pending = controller;
   const id = url.searchParams.get('map');
+  const warm = follow && approachingTown?.id === id ? approachingTown : null;
+  if (!warm) approachingTown?.controller.abort();
+  approachingTown = null;
+  const controller = warm?.controller ?? new AbortController();
+  pending = controller;
   if (id === active.id && !push) {
     const target = initialCamera(meta, url.searchParams, camera.aspect);
     Object.assign(goal, target);
@@ -2388,10 +2428,11 @@ async function navigate(url, push, permanent = url, follow=false) {
   try {
     const hit = anticipated?.href === url.href && anticipated.aspect === innerWidth / innerHeight;
     if (!hit) anticipateMap(null);
-    const request = isRegion(id)?null:anticipated?.request ?? window.__firstPack?.(id, url.searchParams, url.hash);
+    const request = isRegion(id)||warm?null:anticipated?.request ?? window.__firstPack?.(id, url.searchParams, url.hash);
     anticipated = null;
-    source = isRegion(id)?await openRegion(id,controller):await openMap(id, controller, request);
-    if(follow&&targetId(active.id)!==id){controller.abort();pending=null;return;}
+    source = warm ? await warm.ready : isRegion(id) ? await openRegion(id,controller) : await openMap(id, controller, request);
+    if (controller.signal.aborted) return;
+    if(follow&&targetId(active.id, following)!==id){controller.abort();pending=null;return;}
     next = await prepare(source, url);
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -2410,7 +2451,7 @@ async function navigate(url, push, permanent = url, follow=false) {
     history.pushState({map:id}, '', permanent);
   }
   if (follow) {
-    if (targetId(active.id)!==id) { controller.abort(); return; }
+    if (targetId(active.id, following)!==id) { controller.abort(); return; }
     const {e,n,h}=world();
     next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
     history.replaceState({map:id},'',isRegion(id)?'/'+location.hash:mapUrl(id,location.href));

@@ -106,7 +106,7 @@ for row in lookup:
 
 # Pack the same numeric channels the municipal loader consumes. The active
 # plate is applied in WebGL at runtime, including during zoom.
-def package(key, x, y, width, px):
+def package(key, x, y, width, px, reference=None):
     region = np.s_[y : y + width, x : x + width]
     a = layers[region]
     mask = ids[region] > 0
@@ -121,7 +121,12 @@ def package(key, x, y, width, px):
         entries[name + ".webp"] = [len(data), buf.tell()]
         data.extend(buf.getvalue())
 
-    add("surface", Image.fromarray(a[:, :, 0]), True, Image.Resampling.NEAREST)
+    if reference:
+        left, top = x * px // width, y * px // width
+        crop = (left, top, left + px, top + px)
+        add("surface", reference[0].crop(crop))
+    else:
+        add("surface", Image.fromarray(a[:, :, 0]), True, Image.Resampling.NEAREST)
     add("mask", Image.fromarray(mask.astype("uint8") * 255))
     add(
         "crowns",
@@ -139,12 +144,13 @@ def package(key, x, y, width, px):
     )
     head = json.dumps(entries).encode()
     (out / (key + ".pack")).write_bytes(len(head).to_bytes(4, "little") + head + data)
-    height = Image.fromarray(
-        np.stack([np.zeros_like(a[:, :, 0]), a[:, :, 5], a[:, :, 6]], 2)
-    )
-    height.resize((px // 2, px // 2), Image.Resampling.NEAREST).save(
-        out / (key + ".webp"), lossless=True, method=1
-    )
+    if reference:
+        height = reference[1].crop(tuple(edge // 2 for edge in crop))
+    else:
+        height = Image.fromarray(
+            np.stack([np.zeros_like(a[:, :, 0]), a[:, :, 5], a[:, :, 6]], 2)
+        ).resize((px // 2, px // 2), Image.Resampling.NEAREST)
+    height.save(out / (key + ".webp"), lossless=True, method=1)
     print(key, len(data), flush=True)
 
 
@@ -153,3 +159,23 @@ package("cat-hi", 0, 0, 8192, 3072)
 for j in range(7):
     for i in range(7):
         package(f"cat-{i}-{j}", 1024 * i, 1024 * j, 2048, 2048)
+
+# Mateixa graella de 36 m, amb finestres més petites per al zoom profund.
+# No publiquem duplicats de les finestres buides (mar o fora del territori).
+for j in range(9):
+    for i in range(9):
+        x, y = 864 * i, 864 * j
+        if ids[y : y + 1280, x : x + 1280].any():
+            package(f"cat-f-{i}-{j}", x, y, 1280, 1280)
+
+# El mostreig NEAREST de Pillow arrodoneix segons l'origen. Retallem les
+# capes sense pèrdua de cat-hi un cop mostrejades per mantenir la graella.
+country = (out / "cat-hi.pack").read_bytes()
+length = int.from_bytes(country[:4], "little")
+parts = json.loads(country[4 : 4 + length])
+start, size = parts["surface.webp"]
+surface = Image.open(io.BytesIO(country[4 + length + start : 4 + length + start + size]))
+height = Image.open(out / "cat-hi.webp")
+for j in range(3):
+    for i in range(3):
+        package(f"cat-m-{i}-{j}", 1280 * i, 1280 * j, 5632, 2112, (surface, height))
