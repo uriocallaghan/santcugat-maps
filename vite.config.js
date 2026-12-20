@@ -60,12 +60,25 @@ export default defineConfig(({ mode }) => ({
       name: 'initial-modules',
       apply: 'build',
       enforce: 'pre',
+      buildStart() {
+        for (const style of ['daurada', 'campanya', 'daurada-mati', 'posta-de-foc']) {
+          const fileName = 'opening/country/' + style + '.webp';
+          this.emitFile({ type: 'asset', fileName, source: readFileSync('src/opening/' + style + '.webp') });
+        }
+      },
       transformIndexHtml: {
         order: 'post',
         handler(html, ctx) {
           const entry = html.match(/<script type="module" crossorigin src="([^"]+)"/)?.[1];
           if (!entry) return html;
           // La precàrrega i l'execució comparteixen la mateixa entrada ESM.
+          const main = ctx.bundle?.[entry.slice(1)]?.dynamicImports?.find(f => f.startsWith('assets/main-'));
+          if (main) {
+            const files = [main, ...ctx.bundle[main].imports.filter(f => f.startsWith('assets/three.core-'))];
+            html = html.replace('</title>', '</title>' + files.map(f =>
+              '<link rel="modulepreload" crossorigin href="/' + f + '">').join(''));
+          }
+          html = html.replace('/src/opening/', '/opening/country/');
           html = html.replace('</title>', '</title><link rel="modulepreload" crossorigin fetchpriority="high" href="' + entry + '">');
           html = html.replace('<script type="module" crossorigin src=', '<script type="module" fetchpriority="high" crossorigin src=');
           return html.replace(/<link rel="stylesheet" crossorigin href="\/(assets\/index-[\w-]+\.css)">/, (link, path) => {

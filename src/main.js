@@ -1,6 +1,6 @@
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
 import {extendSurface,linkTiles,padTexture} from './neighbours.js';
-import {region,openRegion,isRegion,targetId} from './region.js';
+import {region,openRegion,isRegion,targetId,anticipateRegion} from './region.js';
 import { createRivers } from './rivers.js';
 import FlatWorker from './flat-worker.js?worker&inline';
 import { focusCovers, covers } from './focus.js';
@@ -112,7 +112,13 @@ function setSun(azDeg, elDeg) {
 setSun(238, 40);
 
 // si la càrrega inicial falla del tot, es diu (abans la barra es quedava aturada per sempre)
-const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader .lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
+const loadFailed = () => {
+  if (document.body.classList.contains('ready')) return;
+  const loader = document.getElementById('loader');
+  loader.querySelector('.lt-bg img')?.remove();
+  loader.classList.remove('country');
+  loader.querySelector('.lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina.";
+};
 addEventListener('unhandledrejection', loadFailed);
 addEventListener('error', loadFailed);
 const flatWorkers = [], flatWait = new Map();
@@ -2342,6 +2348,7 @@ if (isMobile && !FIXRES) setTimeout(() => setInterval(tuneMobile, 700), 1200);
 function followView(busy,now){
   const id=targetId(active.id);
   if(following && following!==id){pending?.abort();pending=null;following=null;}
+  if(id===active.id && !pending && active.regional && busy) anticipateRegion(active.id);
   if(id===active.id||pending||now<retryAt)return false;
   const wide=isRegion(id);
   if(wide&&baseMap&&(!active.regional||id==='cat'||id==='cat-hi'&&active.id!=='cat')){
@@ -2352,7 +2359,9 @@ function followView(busy,now){
     activate(source,next,current,true);
     return false;
   }
-  if(busy&&!(wide&&!active.regional))return false;
+  // Les capes regionals cobreixen tot el tram. Només cal estabilitzar el centre
+  // quan la finestra inicial depèn del carrer o del municipi concret.
+  if (!wide && (zoomAnim.on || now - lastInput < 55)) return false;
   const url=wide?mapUrl(id,location.href):region.target(region.town());
   following=id;
   navigate(url,false,url,true).finally(()=>{if(following===id)following=null;});

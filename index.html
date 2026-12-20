@@ -35,6 +35,13 @@
       const query = new URLSearchParams(location.search);
       const mapId = query.get('map');
       if (location.pathname === '/' && !mapId && !query.has('x') && !query.has('original')) {
+        // Primer fotograma del visor original, amb la mateixa projecció i làmina.
+        const plate = location.hash.slice(1);
+        const style = ['campanya','daurada-mati','posta-de-foc'].includes(plate) ? plate : 'daurada';
+        const frame = window.__countryFrame = new Image();
+        frame.fetchPriority = 'high';
+        frame.alt = '';
+        frame.src = '/src/opening/' + style + '.webp';
         window.__country = fetch('/territori-v2/cat.pack')
           .then(r => r.ok ? r.blob() : null).catch(() => null);
       }
@@ -157,6 +164,10 @@
          encara que el fil principal estigui ocupat descomprimint i compilant) */
       #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .26s ease, visibility 0s linear .26s; }
       #loader .lt-bg { position: absolute; inset: 0; background: #f2f0ea; }
+      #loader.country { pointer-events:none; z-index:1; transition:none; }
+      #loader.country .lt-bg { background:black; }
+      #loader.country .lt-bg img { position:absolute; left:50%; top:50%; width:min(100vh,104.45205vw); width:min(100lvh,104.45205vw); transform:translate(-50%,-50%); }
+      #loader.country > :not(.lt-bg) { display:none; }
       #loader .opening { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
       #loader.show-map .lt-map, #loader.show-map .lt-feed, #loader.show-map .lt-smp { display:none; }
       #loader.show-map .lt-c { top:max(16px,env(safe-area-inset-top)); width:auto; transform:translateX(-50%); }
@@ -213,7 +224,7 @@
     <canvas id="scene"></canvas>
     <script>
       // El mateix context que reutilitza WebGLRenderer quan arriba el mòdul.
-      if (window.__mapRequest) document.getElementById('scene').getContext('webgl2', {alpha:true, powerPreference:'high-performance'});
+      if (window.__mapRequest || window.__country) document.getElementById('scene').getContext('webgl2', {alpha:true, powerPreference:'high-performance'});
     </script>
 
     <nav id="dock" class="dock" aria-label="Municipis i làmines">
@@ -295,6 +306,15 @@
       // 9 = 441 m), '.' és fora del terme. Es parteix en peces de 2 km, que s'encenen a mesura que avança la càrrega.
       (() => {
         const L = document.getElementById('loader'), map = L.querySelector('.lt-map'), cur = L.querySelector('.lt-cur');
+        if (window.__countryFrame) {
+          const frame = window.__countryFrame;
+          L.classList.add('country');
+          frame.decode().then(() => {
+            if (document.body.classList.contains('ready') || !L.classList.contains('country')) return;
+            L.querySelector('.lt-bg').append(frame);
+            performance.mark('map-preview');
+          }).catch(() => L.classList.remove('country'));
+        }
         window.__showOpening = () => {
         const image = window.__opening;
         if (image) {

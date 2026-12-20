@@ -98,6 +98,7 @@ for row in lookup:
 (out / "towns.bin").write_bytes(
     np.asarray(rows, "<u4").tobytes() + np.concatenate(runs).tobytes()
 )
+(out / "towns.bin.gz").write_bytes(gzip.compress((out / "towns.bin").read_bytes(), mtime=0))
 (out / "towns.json").write_text(
     json.dumps(towns, ensure_ascii=False, separators=(",", ":"))
 )

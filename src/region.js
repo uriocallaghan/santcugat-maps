@@ -1,4 +1,4 @@
-import { world, VW, VH } from './controls.js';
+import { world, VW, VH, maxH, zoomAnim } from './controls.js';
 import { halfH } from './tile-window.js';
 import { mapUrl } from './map-search.js';
 
@@ -17,10 +17,21 @@ function loadIndex() {
 function loadLookup() {
   if (requested) return;
   requested = true;
-  return fetch(path + 'towns.bin')
-    .then(async (response) => {
-      if (!response.ok) throw Error(response.status);
-      const bytes = await response.arrayBuffer();
+  async function getBytes(compressed) {
+    const response = await fetch(path + (compressed ? 'towns.bin.gz' : 'towns.bin'));
+    if (!response.ok) throw Error(response.status);
+    const bytes = await response.arrayBuffer();
+    const prefix = new Uint8Array(bytes, 0, 2);
+    if (compressed && prefix[0] === 31 && prefix[1] === 139) {
+      return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    }
+    if (response.headers.get('content-type')?.includes('text/html')) throw Error('Municipis');
+    return bytes;
+  }
+  const lookupBytes = typeof DecompressionStream === 'undefined'
+    ? getBytes(false) : getBytes(true).catch(() => getBytes(false));
+  return lookupBytes
+    .then(bytes => {
       const rows = new Uint32Array(bytes, 0, 4097),
         runs = new Uint16Array(bytes, rows.byteLength);
       if (rows[4096] * 2 !== runs.length) throw Error('Municipis');
@@ -88,6 +99,27 @@ async function readLayer(url, signal) {
   }
 }
 
+// Una sola descàrrega especulativa. No reservem textures GPU fins que calguin.
+let ahead;
+export function anticipateRegion(active) {
+  if (navigator.connection?.saveData || document.hidden) return;
+  const { e, n, h } = world();
+  const nextH = zoomAnim.on ? zoomAnim.h1 : h;
+  const width = 2 * halfH * nextH * Math.max(1, VW() / VH());
+  let id;
+  if (active === 'cat' && nextH < maxH() * 0.96) id = 'cat-hi';
+  if (active === 'cat-hi' && width < 90000) id = sectionId(e, n);
+  if (id === ahead?.id) return;
+  ahead?.controller.abort();
+  ahead = null;
+  if (!id) return;
+  const controller = new AbortController();
+  const data = fetch(path + id + '.pack', { signal: controller.signal, priority: 'low' })
+    .then(r => r.ok && !r.headers.get('content-type')?.includes('text/html') ? r.blob() : null)
+    .catch(() => null);
+  ahead = { id, controller, data };
+}
+
 export async function openRegion(id, controller = new AbortController()) {
   const { signal } = controller;
   const [_, i, j] = id.split('-');
@@ -98,11 +130,28 @@ export async function openRegion(id, controller = new AbortController()) {
     maxN = 4766000 - (section ? +j * 36864 : 0);
   const bbox = { minE, maxN, maxE: minE + size, minN: maxN - size };
   const url = () => path + id + '.pack';
-  const early = id === 'cat' ? window.__country : undefined;
-  if (early) delete window.__country;
-  const data = (await early) ?? await readLayer(url(), signal);
-  const length = new DataView(await data.slice(0, 4).arrayBuffer()).getUint32(0, true);
-  const parts = JSON.parse(await data.slice(4, 4 + length).text());
+  let early;
+  if (id === 'cat') {
+    early = window.__country;
+    delete window.__country;
+  } else if (id === ahead?.id) {
+    const request = ahead;
+    ahead = null;
+    const cancel = () => request.controller.abort();
+    signal.addEventListener('abort', cancel, { once: true });
+    early = request.data.finally(() => signal.removeEventListener('abort', cancel));
+  }
+  // La geometria i els programes es poden preparar mentre arriben les capes.
+  let packedBytes = 0;
+  async function unpack() {
+    const data = (await early) ?? await readLayer(url(), signal);
+    packedBytes = data.size;
+    const length = new DataView(await data.slice(0, 4).arrayBuffer()).getUint32(0, true);
+    const parts = JSON.parse(await data.slice(4, 4 + length).text());
+    return { data, length, parts };
+  }
+  const pack = unpack();
+  pack.catch(() => {}); // bitmap propaga l'error encara que es cancel·li abans de prepare
   const atlas = {
     id,
     name: 'Catalunya',
@@ -134,6 +183,8 @@ export async function openRegion(id, controller = new AbortController()) {
     let blob;
     if (name === 'height.webp') blob = await readLayer(path + id + '.webp', signal);
     else {
+      const { data, length, parts } = await pack;
+      signal.throwIfAborted();
       const [start, len] = parts[name];
       blob = data.slice(4 + length + start, 4 + length + start + len, 'image/webp');
     }
@@ -155,9 +206,14 @@ export async function openRegion(id, controller = new AbortController()) {
     bitmap,
     regional: true,
     hasStart: () => false,
-    packedBytes: data.size,
+    get packedBytes() { return packedBytes; },
     inflateMs: 0,
   };
+}
+
+function sectionId(e, n) {
+  const cell = (x) => Math.min(6, Math.max(0, Math.round(x / 36864 - 1)));
+  return 'cat-' + cell(e - 246000) + '-' + cell(4766000 - n);
 }
 
 export function targetId(active) {
@@ -169,10 +225,7 @@ export function targetId(active) {
     if (town) return active === null && town[0] === '082055' ? null : town[0];
     if (!isRegion(active) && !lookup) return active;
   }
-  if (width < 35000) {
-    const cell = (x) => Math.min(6, Math.max(0, Math.round(x / 36864 - 1)));
-    return 'cat-' + cell(e - 246000) + '-' + cell(4766000 - n);
-  }
+  if (width < 35000) return sectionId(e, n);
   if (width < 155000 && !navigator.connection?.saveData) return 'cat-hi';
   return 'cat';
 }
