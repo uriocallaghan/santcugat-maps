@@ -35,9 +35,8 @@
       const query = new URLSearchParams(location.search);
       const mapId = query.get('map');
       if (location.pathname === '/' && !mapId && !query.has('x') && !query.has('original')) {
-        const link = document.createElement('link');
-        Object.assign(link,{rel:'preload', as:'fetch', crossOrigin:'anonymous', href:'/territori-v2/cat.pack'});
-        document.head.append(link);
+        window.__country = fetch('/territori-v2/cat.pack')
+          .then(r => r.ok ? r.blob() : null).catch(() => null);
       }
       const boot = /* START_CONFIG */ null;
       // Algunes connexions HTTP/2 lliuren tot el mapa abans del primer byte

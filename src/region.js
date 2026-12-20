@@ -75,6 +75,19 @@ export const region = {
 };
 
 // The regional packs contain only input textures for the original Three.js pipeline.
+async function readLayer(url, signal) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, { signal, cache: attempt ? 'reload' : 'default' });
+      if (!r.ok || r.headers.get('content-type')?.includes('text/html')) throw Error(r.status + ' ' + url);
+      return await r.blob();
+    } catch (error) {
+      if (signal.aborted || attempt >= 2) throw error;
+      await new Promise(resolve => setTimeout(resolve, 200 * 2 ** attempt));
+    }
+  }
+}
+
 export async function openRegion(id, controller = new AbortController()) {
   const { signal } = controller;
   const [_, i, j] = id.split('-');
@@ -85,9 +98,9 @@ export async function openRegion(id, controller = new AbortController()) {
     maxN = 4766000 - (section ? +j * 36864 : 0);
   const bbox = { minE, maxN, maxE: minE + size, minN: maxN - size };
   const url = () => path + id + '.pack';
-  const response = await fetch(url(), { signal });
-  if (!response.ok) throw Error(response.status + ' ' + id);
-  const data = await response.blob();
+  const early = id === 'cat' ? window.__country : undefined;
+  if (early) delete window.__country;
+  const data = (await early) ?? await readLayer(url(), signal);
   const length = new DataView(await data.slice(0, 4).arrayBuffer()).getUint32(0, true);
   const parts = JSON.parse(await data.slice(4, 4 + length).text());
   const atlas = {
@@ -119,7 +132,7 @@ export async function openRegion(id, controller = new AbortController()) {
   };
   async function bitmap(name) {
     let blob;
-    if (name === 'height.webp') blob = await fetch(path + id + '.webp', { signal }).then((r) => r.blob());
+    if (name === 'height.webp') blob = await readLayer(path + id + '.webp', signal);
     else {
       const [start, len] = parts[name];
       blob = data.slice(4 + length + start, 4 + length + start + len, 'image/webp');
