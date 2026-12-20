@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { inflate, openMap } from '../src/map-data.js';
+import { covers } from '../src/focus.js';
 import { initialCamera, tileWindow } from '../src/tile-window.js';
 
 test('La finestra inclou les ombres i prioritza la vista per davant del moviment', () => {
@@ -47,6 +48,10 @@ test('Dues peces simultànies del mateix grup comparteixen la descàrrega i es p
     return new Response(Buffer.concat([a, b]));
   });
   const map = await openMap('test');
+  map.prefetchGroup(-1);
+  map.prefetchGroup(0);
+  map.prefetchGroup(0);
+  assert.equal(downloads, 1);
   const [street, building] = await Promise.all([
     map.binary('a.bin', [0, 0, a.length]),
     map.binary('b.bin', [0, a.length, b.length]),
@@ -69,4 +74,37 @@ test("El visor recupera el binari antic si l'allotjament retorna HTML pel gzip a
   });
   const map = await openMap(null);
   assert.deepEqual(new Uint8Array(await map.binary('a.bin')), new Uint8Array([1, 2, 3]));
+});
+
+test('La precàrrega es consumeix un sol cop i la navegació posterior revalida el punter', async t => {
+  const version = 'a'.repeat(64), meta = { atlas: { schema: 1, id: 'test' } };
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    requests.push(url);
+    return Response.json(url.endsWith('/current.json') ? { version } : meta);
+  });
+  const base = '/atlas/test/';
+  t.after(() => { delete globalThis.__atlasStart; });
+  globalThis.__atlasStart = { base, ready: Promise.resolve({ version, meta }) };
+  assert.deepEqual((await openMap('test')).meta, meta);
+  assert.deepEqual(requests, []);
+  await openMap('test');
+  const expected = [base + 'current.json', base + version + '/map.json'];
+  assert.deepEqual(requests, expected);
+  globalThis.__atlasStart = { base, ready: Promise.resolve(null) };
+  await openMap('test');
+  assert.deepEqual(requests, [...expected, ...expected]);
+  globalThis.__atlasStart = { base, ready: Promise.resolve({ version: '../bad', meta }) };
+  await assert.rejects(openMap('test'), /invàlida/);
+});
+
+test('El marge de textura s’esgota abans de veure el resum en girar o allunyar-se', () => {
+  const meta = { px: 2500, size: 10000 };
+  const rect = { left: 1100, top: 1000, width: 300, height: 500 };
+  const view = { x: 5000, z: 5000, h: 2800 };
+  assert(covers(meta, rect, view, 390 / 844));
+  assert(!covers(meta, rect, view, 844 / 390));
+  assert(!covers(meta, rect, { ...view, x: 5100 }, 390 / 844));
+  assert(!covers(meta, rect, { ...view, h: 3600 }, 390 / 844));
+  assert(covers(meta, { left: 0, top: 0, width: 2500, height: 2500 }, view, 2));
 });

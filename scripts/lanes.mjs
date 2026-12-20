@@ -1,3 +1,4 @@
+import { laneClass } from './urban.mjs';
 // Graf de carrils per al trànsit animat (src/traffic.js).
 //
 // build-map.mjs crida exportLaneInput() quan ja té les línies centrals suavitzades i les franges de carril (bandOf):
@@ -1118,7 +1119,7 @@ export async function buildLanes(segs, OUT, nodeCtrl = [], sigPts = [], rings = 
     // flags: bit0 connector, bit1 rotonda, bits2-3 control, bit4 doble sentit, bit5 sense sortida,
     //        bit6 gir a l'esquerra (o en U): cedeix el pas als que venen de cara
     flags[i] = (isC ? 1 : 0) | (base.seg.rb ? 2 : 0) | ((isC ? 0 : l.ctl) << 2) | (base.seg.ow === 0 ? 16 : 0) | (sc.length ? 0 : 32) | (isC && (l.mv === 'l' || l.mv === 'u') ? 64 : 0) | ((isC ? l.from.seg.bike || l.to.seg.bike : l.seg.bike) ? 128 : 0);
-    cls[i] = base.seg.cls; spd[i] = Math.min(255, Math.round(isC ? Math.min(base.seg.spd, l.mv === 's' ? 60 : 30) : base.seg.spd));
+    cls[i] = laneClass(base.seg); spd[i] = Math.min(255, Math.round(isC ? Math.min(base.seg.spd, l.mv === 's' ? 60 : 30) : base.seg.spd));
     wt[i] = Math.min(255, Math.round(base.seg.wt * 20));
     sig[i] = isC ? -1 : l.sig; grp[i] = isC ? 0 : l.grp; layer[i] = base.seg.layer;
     sCount[i] = Math.min(255, sc.length); S.push(...sc.slice(0, 255).map((x) => x - i)); // (relatius: es comprimeixen molt millor)

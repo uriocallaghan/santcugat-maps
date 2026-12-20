@@ -35,6 +35,14 @@ def compiler_id():
     return hashlib.sha256("".join(map(sha256, files)).encode()).hexdigest()
 
 
+def viewer_metadata(meta):
+    """Metadades de pantalla. El JSON complet continua accessible des dels crèdits."""
+    atlas = {k: v for k, v in meta["atlas"].items() if k not in {
+        "compiler", "counts", "cadastre", "sources", "osmElements", "heightData", "measuredRoofs"
+    }}
+    return {**meta, "atlas": atlas}
+
+
 def validate(folder, code):
     meta = json.loads((folder / "map.json").read_bytes())
     atlas = meta["atlas"]
@@ -47,11 +55,16 @@ def validate(folder, code):
         raise ValueError(f"{code}: falta geometria de carrers o edificis")
     if atlas["cadastre"] and not atlas["counts"]["cadastre"]:
         raise ValueError(f"{code}: el GML no ha produït volums dins del municipi")
+    if (folder / "map.json.gz").exists():
+        decoded = gzip.decompress((folder / "map.json.gz").read_bytes())
+        if decoded != (folder / "map.json").read_bytes() and json.loads(decoded) != viewer_metadata(meta):
+            raise ValueError("Les metadades comprimides no coincideixen")
     if atlas.get("grid"):
         grid = gzip.decompress((folder / "grid.bin.gz").read_bytes())
         if len(grid) != 4 * atlas["grid"] ** 2:
             raise ValueError("Graella de relleu incorrecta")
-    for name in RASTERS + (("focus",) if atlas.get("focus") else ()):
+    extra = tuple(k for k in ("focus", "crowns", "surface") if atlas.get(k))
+    for name in RASTERS + extra:
         if name == "height" and atlas.get("grid"):
             continue
         if name == "fx" and atlas.get("compact"):
@@ -160,7 +173,10 @@ def compact(source, destination, bundle=False, originals=None, cache=None):
     folder = source / version
     manifest = json.loads((folder / "manifest.json").read_bytes())
     atlas = json.loads((folder / "map.json").read_bytes())["atlas"]
-    if atlas.get("bundled") or (bundle and not atlas.get("compact")):
+    repack = atlas.get("bundled") and bundle
+    if repack and originals:
+        raise ValueError("En reagrupar paquets les textures ja estan incloses. Omet --originals.")
+    if (atlas.get("bundled") and not bundle) or (bundle and not atlas.get("compact")):
         raise ValueError("compact requereix originals i bundle requereix paquets compactes")
     indexer = ROOT / "scripts/atlas" / ("bundle.mjs" if bundle else "bounds.mjs")
     dependencies = [indexer, ROOT / "package-lock.json", Path(__file__)]
@@ -169,8 +185,9 @@ def compact(source, destination, bundle=False, originals=None, cache=None):
     original = None
     tiles = []
     if bundle:
-        dependencies.extend(ROOT / path for path in ("scripts/atlas/dense.mjs", "scripts/atlas/raster.mjs",
-                            "scripts/pack-mesh.mjs", "scripts/atlas/sources.py", "src/tile-window.js", "src/elevation.js"))
+        dependencies.extend(ROOT / path for path in ("scripts/atlas/first-view.mjs", "scripts/atlas/dense.mjs", "scripts/pack-mesh.mjs", "src/tile-window.js"))
+    if bundle and not repack:
+        dependencies.extend(ROOT / path for path in ("scripts/atlas/raster.mjs", "scripts/atlas/sources.py", "src/elevation.js"))
         tiles = grid_sources(atlas, cache)
         if originals:
             base = originals.resolve() / source.name
@@ -191,9 +208,11 @@ def compact(source, destination, bundle=False, originals=None, cache=None):
         output = Path(tmp) / "package"
         output.mkdir()
         for name in manifest["files"]:
-            if name.endswith(".bin") or name in ("fx.webp", "map.json"):
+            if name.endswith(".bin") or name in ("fx.webp", "map.json", "map.json.gz"):
                 continue
-            if bundle and name.endswith(".bin.gz") and name != "lanes.bin.gz":
+            if repack and name.endswith(".pack"):
+                continue
+            if bundle and not repack and name.endswith(".bin.gz") and name != "lanes.bin.gz":
                 continue
             shutil.copyfile(folder / name, output / name)
         # L'índex espacial es calcula sobre les peces descodificades pel mateix visor.
@@ -205,6 +224,8 @@ def compact(source, destination, bundle=False, originals=None, cache=None):
         if original:
             cmd.append(original)
         subprocess.run(cmd, check=True)
+        if bundle:
+            (output / "map.json.gz").write_bytes(gzip.compress((output / "map.json").read_bytes(), mtime=0))
         validate(output, source.name)
         return publish(output, destination, fingerprint)
 
@@ -225,7 +246,10 @@ def publish(output, directory, fingerprint):
             target = destination / filename
             if not target.is_file() or sha256(target) != digest:
                 os.replace(output / filename, target)
-    write_json(directory / "current.json", dict(version=version))
+    pointer = dict(version=version)
+    if "map.json.gz" in files:
+        pointer["gz"] = True
+    write_json(directory / "current.json", pointer)
     return version
 
 
@@ -296,6 +320,10 @@ def compile_map(place, args, index, compiler):
     extract, count, digest = osm_layer(args.cache, database, pbf_hash, padded)
     job["osmElements"] = count
     job["sources"]["osmArea"] = digest
+    models = getattr(args, "height_models", None)
+    if models:
+        job["sources"]["heightModels"] = models["version"]
+        job["credits"].append(models["credit"])
     job["compiler"] = compiler
     # El manifest conserva la procedència del paquet que es va compilar.
     # Si el nou PBF dóna exactament el mateix extracte, encara és vàlid.
@@ -320,6 +348,10 @@ def compile_map(place, args, index, compiler):
             shutil.copyfileobj(src, out)
         sources.buildings(archive, raw)
         sources.terrain(place, tiles, raw, resolution, lidar_files, args.cache)
+        if models:
+            from height_models import sample
+            job["heightData"] = sample(models["directory"], job["bbox"], place.crs, raw)
+            shutil.copyfile(raw / "plants.bin", models["plants"])
         write_json(raw / "job.json", job)
         env = {**os.environ, "ATLAS_JOB": str(raw / "job.json"), "OUT_DIR": str(output)}
         for key in ("ONLY", "SKIP_RASTER", "LANES_ONLY", "RAILS_ONLY", "QA_OUT"):

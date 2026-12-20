@@ -20,6 +20,7 @@ const BASE = {
   under: '#3e4a34',
   grain: 1, hill: 1, ao: 0.72,
   lush: 1, // herba vellutada (gra fi de fulles i degradats amplis) a prats, parcs i jardins; 0 = plana
+  sea: ['#548e96', '#2a5c74'],
   contour: [0, 10, '#6b5a45'],
   classEdge: [0, '#000000'],
   tree: { on: 1, a: '#40543a', b: '#687d52', c: '#7b875e', flat: 0, shadow: 1, scale: 1 },
@@ -50,32 +51,15 @@ const POST = {
   scan: 0, glow: 0, grain: 0, paperTex: 0, vignette: 0.12, wobble: 0, posterize: 0,
 };
 
-import { CATEGORIES } from './categories.js';
-const catOf = Object.fromEntries(CATEGORIES.flatMap((c) => c.ids.map((id) => [id, c.name])));
+import S from './style-catalog.js';
 const mixHex = (a, b, t) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t).toString(16).padStart(2, '0')).join('');
-// Cada estil viu en un fitxer propi a ./estils (NN-id.js). L'ordre és el del prefix numèric, agrupat per
-// categories (./categories.js): el número que es veu és la posició.
-// Si l'estil porta "mode" (un objecte { color, info, glsl }), es registra com a passada final pròpia.
-// A producció s'agrupen en una sola petició. En desenvolupament un estil trencat queda aïllat.
-async function localStyles() {
-  const files = import.meta.glob('./estils/*.js', { import: 'default' });
-  const keys = Object.keys(files).sort();
-  const loaded = await Promise.allSettled(keys.map(k => files[k]()));
-  const styles = [];
-  loaded.forEach((r, i) => {
-    if (r.status === 'fulfilled' && r.value?.id) styles.push(r.value);
-    else console.error('Estil amb error:', keys[i], r.reason);
-  });
-  return styles;
-}
-const S = import.meta.env.DEV ? await localStyles() : (await import('./style-catalog.js')).default;
 export const OWN_MODES = {};
 for (const st of S) if (st.mode && typeof st.mode === 'object') OWN_MODES[st.id] = st.mode;
 
 export const STYLES = S.map((st) => ({
   ...BASE,
   ...st,
-  cat: catOf[st.id] || 'Altres',
+  cat: 'Làmines',
   mode: OWN_MODES[st.id] ? st.id : st.mode || 'tone',
   cls: { ...BASE.cls, ...(st.cls || {}) },
   // els jardins segueixen l'herba de l'estil (neu, nit, tardor…) si l'estil no en diu res
@@ -83,7 +67,7 @@ export const STYLES = S.map((st) => ({
   // andanes com la vorera una mica més clara. Un estil pot fixar-los a roles: { sleeper, railsteel, platform }.
   roles: (() => {
     const r = { ...BASE.roles, ...(st.cls?.grass ? { garden: st.cls.grass } : {}), ...(st.roles || {}) };
-    return { sleeper: mixHex(r.railtrack, '#ffffff', 0.38), railsteel: mixHex(r.railtrack, '#000000', 0.58), platform: mixHex(r.sidewalk, '#ffffff', 0.14), manhole: mixHex(r.road, '#000000', 0.3), markingy: mixHex(r.marking, '#d9a400', 0.8), markingg: mixHex(r.marking, '#3f9a5c', 0.8), markingb: mixHex(r.marking, '#2f6fc0', 0.8), ...r, ...(st.roles || {}) };
+    return { drybed: mixHex(r.parkingdirt, r.water, .18), sleeper: mixHex(r.railtrack, '#ffffff', 0.38), railsteel: mixHex(r.railtrack, '#000000', 0.58), platform: mixHex(r.sidewalk, '#ffffff', 0.14), manhole: mixHex(r.road, '#000000', 0.3), markingy: mixHex(r.marking, '#d9a400', 0.8), markingg: mixHex(r.marking, '#3f9a5c', 0.8), markingb: mixHex(r.marking, '#2f6fc0', 0.8), ...r, ...(st.roles || {}) };
   })(),
   tree: { ...BASE.tree, ...(st.tree || {}) },
   post: { ...POST, ...(st.post || {}) },

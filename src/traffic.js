@@ -753,7 +753,7 @@ export function createTraffic({ renderer, fetchBin, fgc = true, signal }) {
       // creixia sense parar)
       if (!XO.noAvoid && laneFirst[to] >= 0) q /= 1 + (XO.avoid ?? 0.8) * slowN[to];
       // (un autobús no es fica pels carrers residencials, de serveis o de zona 20: no hi cap)
-      if (bus && D.cls[to] >= 5 && D.cls[to] <= 8) q *= 0.01;
+      if (bus && ((D.clearance[to] && D.clearance[to] < 12) || (D.cls[to] >= 5 && D.cls[to] <= 8))) q *= 0.01;
       chW[k] = q; tot += q;
     }
     if (tot <= 0) return -1;
@@ -854,6 +854,13 @@ export function createTraffic({ renderer, fetchBin, fgc = true, signal }) {
     const c = D.cls[l], main = c <= 3 || (c >= 9 && c <= 12);
     const rr = Math.random();
     ctype[i] = bike ? 4 : main && rr < 0.035 ? 2 : rr < 0.1 ? 3 : rr < 0.18 ? 1 : 0;
+    // Selecció per amplada útil. No reduïm el vehicle mentre gira.
+    const clearance = D.clearance[l];
+    if (clearance && !bike) {
+      if (clearance < 4) ctype[i] = 3;
+      else if (clearance < 7 && (ctype[i] === 1 || ctype[i] === 2)) ctype[i] = 0;
+      else if (clearance < 12 && ctype[i] === 2) ctype[i] = 1;
+    }
     // de tant en tant, una bicicleta pel carrer (zones residencials)
     if (!bike && !XO.noBikes && (c === 6 || c === 7) && Math.random() < 0.03) ctype[i] = 4;
     amax[i] = A_MAX; vcap[i] = 99;

@@ -39,11 +39,14 @@ uniform float uMpp;      // metres per píxel
 uniform float uSize;
 uniform float uHeightPx;
 uniform vec3 uBgD;       // fons fora del terme (sRGB)
+uniform float uSea;      // 1 si la màscara porta el mar (mar.js)
+uniform vec3 uSeaC[2];   // color arran de costa i mar endins (sRGB)
 uniform vec2 uLight;     // direcció cap al sol, a la pantalla (x dreta, y amunt)
 uniform vec2 uShadowW;   // desplaçament de l'ombra per metre d'alçada, al món
 uniform vec3 uC[12];
 uniform float uP[8];
-uniform float uExposure, uContrast, uSat, uGrain, uVignette;
+uniform bool uHistoryPass;
+uniform float uExposure, uContrast, uSat, uGrain, uGrainPx, uVignette;
 uniform vec3 uTint;
 varying vec2 vUv;
 // capa opcional per sobre de tot (núvols): rgb premultiplicat en sRGB i opacitat. Es compon després de l'AO i del retall al terme.
@@ -131,13 +134,13 @@ float maxAround(vec2 uv, float r) {
   if (r * 2. <= 512.) return mx4(tMax3, p, r, 512.);
   return 1e9;
 }
-float aoAt(vec2 uv) {
+float aoAt(vec2 uv, float h0) {
   if (uAO <= 0.) return 1.;
   // oclusió per horitzó: a cada direcció, el pendent màxim cap als volums del costat (3 passos fins a R).
   // Es sumen les dues direccions oposades: un pla inclinat s'anul·la (vessants nets) i la foscor baixa contínuament
   // amb la distància al mur (sense "ecos" a distàncies fixes).
-  float h0 = heightUV(uv), occ = 0.;
-  float R = max(3.2, uMpp * 4.);
+  float occ = 0.;
+  float R = max(3.2, min(6., uMpp * 3.));
   if (uAOSkip > .5 && maxAround(uv, R / uMpp * 1.03 + 2.) <= h0) return 1.;
   vec2 rp = vec2(R / uMpp) / uRes;
   // soroll de gradient intercalat, diferent a cada fotograma: l'antiparpelleig el promedia i no queden bandes
@@ -163,31 +166,99 @@ float aoAt(vec2 uv) {
 // resolució que són a una altra alçada (un mur, un terrat) no compten, i l'enfosquiment no travessa les vores.
 uniform sampler2D tAO;
 uniform float uAOHalf;
-float aoFull(vec2 uv) {
-  if (uAOHalf < .5) return aoAt(uv);
+float aoFull(vec2 uv, float h0) {
+  if (uAOHalf < .5) return aoAt(uv, h0);
   vec2 hs = vec2(textureSize(tAO, 0));
   vec2 p = uv * hs - .5, f = fract(p);
   vec2 b = (floor(p) + .5) / hs;
-  float h0 = heightUV(uv), sw = 0., sa = 0.;
+  float sw = 0., sa = 0.;
   for (int j = 0; j <= 1; j++) for (int i = 0; i <= 1; i++) {
     vec2 q = b + vec2(i, j) / hs;
     float wb = (i == 0 ? 1. - f.x : f.x) * (j == 0 ? 1. - f.y : f.y) + 1e-4;
-    float w = wb / (.05 + abs(heightUV(q) - h0));
+    // Evita importar l'ombra d'un altre pla. Si cap veí és compatible, deixa passar la llum.
+    float dh = abs(heightUV(q) - h0);
+    float w = wb * (1. - smoothstep(.45, 2., dh)) / (.05 + dh * dh);
     sa += texture2D(tAO, q).r * w; sw += w;
   }
-  return sa / sw;
+  return (sa + .001) / (sw + .001);
 }
 // línia antialiàsing: distància d en unitats de la funció, amb gruix en píxels
 float aaLine(float d, float fw, float px) { return 1. - smoothstep(px * .5 * fw, (px * .5 + 1.) * fw, abs(d)); }
 // mida de cel·la al món: com a mínim n píxels, arrodonida a potència de 2 perquè no salti contínuament
 float cellSize(float minMeters, float minPx) { return max(minMeters, exp2(ceil(log2(minPx * uMpp)))); }
 // retall al terme, amb ombra de l'illa sobre el fons
-vec3 finish(vec3 c, vec2 w) {
-  float m = smoothstep(.42, .58, maskAt(w));
+// Mar: només es calcula fora del terme, on ja no s'ombreja res més. La distància a la costa surt dels nivells
+// reduïts de la mateixa màscara (dues lectures); les ones són soroll ancorat al món i s'esvaeixen abans de centellejar.
+const float SEA = 40. / 255.;
+float maskLod(vec2 w, float lod) { return textureLod(tMask, texUV(w), lod).r; }
+float seaHere(vec2 w, float v) {
+  if (abs(maskLod(w, 2.) - SEA) + abs(v - SEA) < .01) return 1.;   // mar obert: gairebé tots els píxels acaben aquí
+  // A les vores els valors es barregen (i el WebP hi deixa soroll per sota de 16): decideix el que hi ha al voltant.
+  float n = 0., l = 0., r = max(16., uMpp * 2.);
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * .7854, q = maskLod(w + r * vec2(cos(a), sin(a)), 0.);
+    if (q < .4 * SEA) l++; else if (q > .7 * SEA && q < 1.3 * SEA) n++;
+  }
+  // costa dels termes veïns: el contorn surt del nivell de 32 m, sense els esglaons de la graella
+  if (v < 1.05 * SEA) return smoothstep(.45, .6, maskLod(w, 2.) / SEA) * (l < .5 ? 1. : step(2.5, n));
+  return l < .5 || n > l ? 1. : 0.;
+}
+vec3 seaColor(vec2 w) {
+  // Només els nivells de 128 i 512 m: el centre de les badies conserva el color de mar obert.
+  float lod = log2(128. * float(textureSize(tMask, 0).x) / uSize);
+  float shore = max(0., maskLod(w, lod) - SEA);
+  float shelf = max(0., maskLod(w, lod + 2.) - SEA);
+  vec2 p = mat2(.94, .34, -.34, .94) * w;
+  float bank = vnoise(p / vec2(185., 108.)) - .5;
+  float bed = vnoise((p + 48. * bank) / vec2(42., 26.)) - .5;
+  float shoal = clamp((.84 * shore + 1.85 * shelf) * (1. + .26 * bank), 0., 1.);
+  vec3 c = uSeaC[1];
+  if (shoal > .002) {
+    // Fons sintètic fix al món. Reutilitza el detall del visor amb nivells explícits
+    // perquè la roca fina es fongui sense parpellejar quan ens allunyem.
+    vec2 bottom = p + vec2(54. * bank, 12. * bed);
+    float mip = log2(uMpp);
+    vec4 reef = textureLod(tDetail, bottom / 256., mip - 1.);
+    vec4 stone = textureLod(tDetail, mat2(.8, -.6, .6, .8) * bottom / 64., mip + 1.);
+    float patches = bed + .8 * (reef.b - .5) + .55 * (stone.b - .5) + .58 * bank;
+    float grass = smoothstep(.04, .42, patches);
+    float rock = smoothstep(.64, .93, reef.g + .32 * (stone.a - .5) - .42 * patches);
+    vec3 sand = uSeaC[0] * (1. + .13 * (stone.b - .5));
+    vec3 floorColor = mix(sand, sand * vec3(.56, .70, .68), grass);
+    floorColor = mix(floorColor, sand * (.60 + .30 * stone.g), rock);
+    // El blau gris de l'aigua domina progressivament sobre els tons de la sorra.
+    vec3 transmission = shoal * vec3(.58 + .28 * shoal, .98, 1.06 - .10 * shoal);
+    c = mix(c, floorColor, transmission);
+  }
+  c *= 1. + .08 * bank + .04 * bed;
+
+  // Ones creuades i reflexos només si es poden resoldre. El temps és el del visor.
+  if (uMpp < 9.) {
+    float fade = 1. - smoothstep(2., 9., uMpp);
+    float wave = vnoise(p / vec2(29., 11.) + vec2(bed, bank - uTime * .09)) - .5;
+    c *= 1. + .09 * fade * wave;
+    if (uMpp < 3.) {
+      vec2 q = vec2(p.x + .46 * p.y, p.y - .22 * p.x);
+      float ripple = vnoise(q / vec2(8., 2.8) + vec2(wave, wave + uTime * .23));
+      float detail = 1. - smoothstep(.65, 3., uMpp);
+      c *= 1. + detail * (.12 * (ripple - .5) + .25 * smoothstep(.91, 1.15, ripple + .43 * wave));
+    }
+  }
+  return c;
+}
+vec3 finish(vec3 c, vec2 w, float coverage, float fw) {
+  // Una vora de prop d’un píxel tant en allunyar-se com en fer zoom.
+  // El llindar central conserva la posició del límit municipal.
+  float aa = clamp(.65 * fw, .012, .5);
+  float m = smoothstep(.5 - aa, .5 + aa, coverage);
   float sh = smoothstep(.2, .8, maskAt(w - vec2(-1., 1.) * uMpp * 9.));
   vec3 bg = uBgD * (1. - .16 * sh * (1. - m));
+  if (uSea > .5 && m < 1.) {
+    float sea = seaHere(w, coverage);
+    if (sea > 0.) bg = mix(bg, seaColor(w), sea);
+  }
   c = mix(bg, c, m);
-  c += (h12(gl_FragCoord.xy) - .5) * uGrain; // gra fix: amb la càmera sempre en moviment, un gra animat semblaria soroll
+  c += (h12(floor(gl_FragCoord.xy / uGrainPx) + .5) - .5) * uGrain * m; // gra fix: amb la càmera sempre en moviment, un gra animat semblaria soroll
   vec2 q = (vUv - .5) * vec2(uRes.x / uRes.y, 1.);
   c *= 1. - uVignette * smoothstep(.35, 1.1, length(q));
   c += (h12(gl_FragCoord.xy * 1.37 + 17.) - .5) / 255.; // tramat imperceptible: evita anells als degradats
@@ -208,10 +279,10 @@ vec3 run(vec2 uv, vec2 w) {
 };
 
 // ---------------------------------------------------------------------------------------------
-// optimitzacions que es poden apagar (per comparar): ?noblit, ?noaoskip, ?norelief, o en viu amb OPT
+// optimitzacions que es poden apagar (per comparar): ?aoskip, ?norelief, o en viu amb OPT
 const _q = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 // (la piràmide de l'oclusió queda apagada: construir-la costa més del que estalvia, mesurat amb la GPU lliure)
-export const OPT = { blit: !_q.has('noblit'), aoskip: _q.has('aoskip'), relief: !_q.has('norelief'), aohalf: !_q.has('noaohalf') };
+export const OPT = { aoskip: _q.has('aoskip'), relief: !_q.has('norelief'), aohalf: !_q.has('noaohalf') };
 export function createPost(renderer, shared) {
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
   quad.frustumCulled = false;
@@ -226,17 +297,18 @@ export function createPost(renderer, shared) {
     tColor: { value: null }, tInfo: { value: null }, tFx: { value: null }, tHeight: { value: null }, tMask: { value: null }, tDepth: { value: null },
     uCamZ: { value: new THREE.Vector3(1, 2, 1) }, uAO: { value: 0 }, uAOJit: { value: 0 },
     uRes: { value: new THREE.Vector2() }, uView: { value: new THREE.Vector4() }, uMpp: { value: 1 }, uSize: shared.uSize, uHeightPx: shared.uHeightPx,
-    uBgD: { value: new THREE.Vector3() }, uLight: { value: new THREE.Vector2() }, uShadowW: shared.uShadow,
+    uBgD: { value: new THREE.Vector3() }, uSea: { value: 0 }, uSeaC: { value: [new THREE.Vector3(), new THREE.Vector3()] }, uLight: { value: new THREE.Vector2() }, uShadowW: shared.uShadow,
     uC: { value: C }, uP: { value: [0, 0, 0, 0, 0, 0, 0, 0] },
-    uExposure: { value: 1 }, uContrast: { value: 0.28 }, uSat: { value: 1 }, uGrain: { value: 0 }, uVignette: { value: 0 }, uTime: shared.uTime, uCloud: shared.uCloud, uCloudOff: shared.uCloudOff, uCloudTex: shared.uCloudTex, uCloudRect: shared.uCloudRect, uLampTex: shared.uLampTex, uLampPx: shared.uLampPx, uLampList: shared.uLampList, uLampListOn: shared.uLampListOn,
+    uHistoryPass: { value: false }, uExposure: { value: 1 }, uContrast: { value: 0.28 }, uSat: { value: 1 }, uGrain: { value: 0 }, uGrainPx: { value: 1 }, uVignette: { value: 0 }, uTime: shared.uTime, uCloud: shared.uCloud, uCloudOff: shared.uCloudOff, uCloudTex: shared.uCloudTex, uCloudRect: shared.uCloudRect, uLampTex: shared.uLampTex, uLampPx: shared.uLampPx, uLampList: shared.uLampList, uLampListOn: shared.uLampListOn,
     uTint: { value: new THREE.Vector3(1, 1, 1) },
     tField: { value: null }, tDetail: { value: null }, uFieldRect: { value: new THREE.Vector3(0, 0, 1) },
   };
   const mats = {};
+  // Fora del terme no es veu ni l'estil ni l'oclusió: no es calculen (el marge cobreix els blocs de 2 × 2 de les derivades).
   const matFor = (mode) =>
     (mats[mode] ??= new THREE.ShaderMaterial({
       vertexShader: vert,
-      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); vec3 c = run(vUv, w); c *= mix(1., aoFull(vUv), uAO); c = finish(c, w); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, 1.); }`,
+      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); float v = maskAt(w), fw = fwidth(v); vec3 c = vec3(0.); float z = ${MODES[mode].color ? "heightUV(vUv)" : "0."}; if (v + 2. * fw + max(.65 * fw, .012) > .5) { c = run(vUv, w); c *= mix(1., aoFull(vUv, z), uAO); } c = finish(c, w, v, fw); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, uHistoryPass ? clamp(z / 255., 0., 1.) : 1.); }`,
       uniforms, depthTest: false, depthWrite: false,
     }));
   Object.assign(MODES, OWN_MODES);
@@ -314,26 +386,29 @@ void main() {
   uniforms.tDetail.value = detailRT.texture;
   // antiparpelleig temporal: cada fotograma es barreja amb l'anterior reprojectat al món (la càmera només es desplaça
   // i fa zoom), limitat al rang de colors del veïnat del píxel perquè no deixi rastres. Treu el centelleig del balanceig.
-  const taaU = { tCur: { value: null }, tHist: { value: null }, uView: uniforms.uView, uViewPrev: { value: new THREE.Vector4() }, uRes: uniforms.uRes, uBlend: { value: 0 } };
+  const taaU = { uCamZ: uniforms.uCamZ, tCur: { value: null }, tHist: { value: null }, uView: uniforms.uView, uViewPrev: { value: new THREE.Vector4() }, uRes: uniforms.uRes, uBlend: { value: 0 } };
   // Al mòbil, el límit del veïnatge amb la creu (4 lectures) en lloc del quadrat de 3 × 3 (8): la passada d'antiparpelleig
   // es fa a cada fotograma en moviment i a resolució sencera; la diferència no es veu a densitats de 2× o més.
   const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
   const taaMat = new THREE.ShaderMaterial({ uniforms: taaU, vertexShader: vert, depthTest: false, depthWrite: false, defines: coarse ? { TAA_CROSS: 1 } : {}, fragmentShader: `
-uniform sampler2D tCur, tHist; uniform vec4 uView, uViewPrev; uniform vec2 uRes; uniform float uBlend; varying vec2 vUv;
+uniform sampler2D tCur, tHist; uniform vec3 uCamZ; uniform vec4 uView, uViewPrev; uniform vec2 uRes; uniform float uBlend; varying vec2 vUv;
 // historial amb Catmull-Rom (5 lectures): la lectura bilineal es tornava a filtrar a cada fotograma i, amb la càmera
 // sempre en moviment, acumulava desenfocament
-vec3 histCR(vec2 uv) {
+vec3 histCR(vec2 uv, out float previous) {
   vec2 sp = uv * uRes, tp = floor(sp - .5) + .5, f = sp - tp;
   vec2 w0 = f * (-.5 + f * (1. - .5 * f)), w1 = 1. + f * f * (-2.5 + 1.5 * f), w2 = f * (.5 + f * (2. - 1.5 * f)), w3 = f * f * (-.5 + .5 * f);
   vec2 w12 = w1 + w2, tc12 = (tp + w2 / w12) / uRes, tc0 = (tp - 1.) / uRes, tc3 = (tp + 2.) / uRes;
+  vec4 center = texture2D(tHist, tc12);
+  previous = center.a;
   vec3 r = texture2D(tHist, vec2(tc12.x, tc0.y)).rgb * w12.x * w0.y
-    + texture2D(tHist, vec2(tc0.x, tc12.y)).rgb * w0.x * w12.y + texture2D(tHist, tc12).rgb * w12.x * w12.y + texture2D(tHist, vec2(tc3.x, tc12.y)).rgb * w3.x * w12.y
+    + texture2D(tHist, vec2(tc0.x, tc12.y)).rgb * w0.x * w12.y + center.rgb * w12.x * w12.y + texture2D(tHist, vec2(tc3.x, tc12.y)).rgb * w3.x * w12.y
     + texture2D(tHist, vec2(tc12.x, tc3.y)).rgb * w12.x * w3.y;
   float n = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
   return max(r / n, 0.);
 }
 void main() {
-  vec3 c = texture2D(tCur, vUv).rgb, mn = c, mx = c;
+  vec4 cur = texture2D(tCur, vUv);
+  vec3 c = cur.rgb, mn = c, mx = c;
   vec2 px = 1. / uRes;
   for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
     if (i == 0 && j == 0) continue;
@@ -342,15 +417,28 @@ void main() {
 #endif
     vec3 s = texture2D(tCur, vUv + vec2(i, j) * px).rgb; mn = min(mn, s); mx = max(mx, s);
   }
-  vec2 w = uView.xy + (vUv * 2. - 1.) * uView.zw * vec2(1., -1.);
-  vec2 pu = ((w - uViewPrev.xy) / uViewPrev.zw * vec2(1., -1.) + 1.) * .5;
+  // La mateixa cornisa es desplaça més que el carrer. L'alfa de la història
+  // guarda l'alçada en metres sense una altra textura ni una altra passada.
+  float z = cur.a * 255.;
+  float offset = z / uCamZ.z;
+  vec2 w = uView.xy + (vUv * 2. - 1.) * uView.zw * vec2(1., -1.) * (1. - offset);
+  float scale = 1. - offset * uView.w / uViewPrev.w;
+  vec2 pu = ((w - uViewPrev.xy) / (uViewPrev.zw * max(scale, .001)) * vec2(1., -1.) + 1.) * .5;
   float ok = step(0., pu.x) * step(pu.x, 1.) * step(0., pu.y) * step(pu.y, 1.);
-  vec3 h = clamp(histCR(pu), mn, mx);
-  gl_FragColor = vec4(mix(c, h, uBlend * ok), 1.);
+  float previous;
+  vec3 h = clamp(histCR(pu, previous), mn, mx);
+  ok *= step(.001, scale) * (1. - smoothstep(.8, 3., abs(previous * 255. - z)));
+  gl_FragColor = vec4(mix(c, h, uBlend * ok), cur.a);
 }` });
   const copyU = { t: { value: null } };
   const copyMat = new THREE.ShaderMaterial({ uniforms: copyU, vertexShader: vert, depthTest: false, depthWrite: false,
-    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main() { gl_FragColor = texture2D(t, vUv); }' });
+    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(t, vUv).rgb, 1.); }' });
+  function presentOpaque(texture) {
+    copyU.t.value = texture;
+    quad.material = copyMat;
+    renderer.setRenderTarget(null);
+    renderer.render(scene, cam);
+  }
   let outRT, hist = [], hi = 0, histValid = false;
   const prevView = new THREE.Vector4();
   // alguns mòbils no poden dibuixar en coma flotant: llavors el render il·luminat va en 8 bits
@@ -433,7 +521,7 @@ void main() {
   }
   let aoRT = null;
   const aoMat = new THREE.ShaderMaterial({ uniforms, vertexShader: vert, depthTest: false, depthWrite: false,
-    fragmentShader: head + '\nvoid main() { gl_FragColor = vec4(aoAt(vUv), 0., 0., 1.); }' });
+    fragmentShader: head + '\nvoid main() { gl_FragColor = vec4(aoAt(vUv, heightUV(vUv)), 0., 0., 1.); }' });
   function buildAO() {
     const s = uniforms.uRes.value, w = Math.ceil(s.x / 2), h = Math.ceil(s.y / 2);
     if (!aoRT || aoRT.width !== w || aoRT.height !== h) {
@@ -496,11 +584,12 @@ void main() {
     resetHistory() { histValid = false; },
     // la darrera imatge acabada (després de l'antiparpelleig) encara és a la història: es pot tornar a posar a la
     // pantalla sense refer res (els fotogrames que només mouen els cotxes)
+    get finalTexture() { return hist[hi].texture; },
     get hasFinal() { return histValid; },
     present() {
       // còpia amb una passada de shader (no blit): a Chrome, una còpia per blit al framebuffer de la pantalla no compta
       // com a dibuix, i el primer dibuix de després (els cotxes) n'esborrava el resultat (flaixos del color de fons)
-      copyU.t.value = hist[hi].texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam);
+      presentOpaque(hist[hi].texture);
     },
     // toScreen = false: no es copia a la pantalla (qui crida ho farà amb present(), p. ex. per dibuixar-hi els cotxes a
     // sobre: abans es copiava dues vegades, una passada sencera de més a cada fotograma en moviment)
@@ -512,6 +601,7 @@ void main() {
       uniforms.uView.value.set(view.x, view.z, halfW, halfH);
       uniforms.uMpp.value = (2 * halfH) / uniforms.uRes.value.y;
       uniforms.uTime.value = time;
+      uniforms.uHistoryPass.value = taa;
       uniforms.uAOJit.value = taa ? time : 0;
       uniforms.uCamZ.value.copy(camZ);
       uniforms.uAO.value = MODES[mode].color ? ao : 0; // sense render il·luminat no hi ha profunditat
@@ -520,7 +610,7 @@ void main() {
       if (maxOk && uniforms.uAO.value > 0 && OPT.aoskip) { buildMax(); uniforms.uAOSkip.value = 1; }
       // radi de l'oclusió en píxels (el mateix càlcul que aoAt): de prop, a mitja resolució
       uniforms.uAOHalf.value = 0;
-      if (uniforms.uAO.value > 0 && OPT.aohalf && Math.max(3.2, uniforms.uMpp.value * 4) / uniforms.uMpp.value >= 8) { buildAO(); uniforms.uAOHalf.value = 1; }
+      if (uniforms.uAO.value > 0 && OPT.aohalf && uniforms.uMpp.value <= .4) { buildAO(); uniforms.uAOHalf.value = 1; }
       quad.material = matFor(mode);
       if (!taa) { renderer.setRenderTarget(null); renderer.render(scene, cam); histValid = false; return; }
       renderer.setRenderTarget(outRT);
@@ -531,14 +621,9 @@ void main() {
       taaU.uBlend.value = histValid ? 0.75 : 0;
       quad.material = taaMat;
       renderer.setRenderTarget(next); renderer.render(scene, cam);
-      // a la pantalla: còpia directa del framebuffer (blit), sense una altra passada de shader
-      const gl = renderer.getContext(), fb = renderer.properties.get(next).__webglFramebuffer;
-      if (!toScreen) { /* res */ } else if (gl.blitFramebuffer && fb && OPT.blit) {
-        const w = next.width, h = next.height;
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        renderer.resetState(); // three no sap que hem tocat els framebuffers
-      } else { copyU.t.value = next.texture; quad.material = copyMat; renderer.setRenderTarget(null); renderer.render(scene, cam); }
+      // L'alfa de la història és una cota. Un blit directe la faria arribar al
+      // compositor de WebKit i el terreny a cota zero quedaria transparent.
+      if (toScreen) presentOpaque(next.texture);
       prevView.copy(uniforms.uView.value); hi ^= 1; histValid = true;
     },
   };

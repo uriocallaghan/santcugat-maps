@@ -28,14 +28,23 @@ const tri = (F) => {
 // 2 llosa 30 cm per sota de la teulada (yCap), 3 terrat amb ampit (yCap = alçada del terrat; les parets pugen a yTop)
 // o = { p: [x, y, z enters], c: [4 bytes per vèrtex], i: [] }
 export function building(o, R, yTop, col, mode, yCap) {
+  // La variació és un byte. Els bits superiors ometen parets interiors.
+  const hidden = col[1] >>> 8;
+  const downhill = col[2] >>> 8;
+  if (hidden || downhill) col = [col[0], col[1] & 255, col[2] & 255];
   const F = R.map((r) => r.map((q) => [q[0] / QX, q[1] / QX]));
   const off = o.p.length / 3;
   // parets: (base, dalt) per punt; el canal alfa és l'oclusió (0 = fosc arran de terra)
-  for (const r of R) for (const q of r) { o.p.push(q[0], 0, q[1], q[0], yTop, q[1]); o.c.push(col[0], col[1], col[2], 0, col[0], col[1], col[2], 255); }
+  let baseMask = downhill;
+  for (const r of R) for (const q of r) {
+    o.p.push(q[0], 0, q[1], q[0], yTop, q[1]);
+    o.c.push(col[0], col[1], col[2], (baseMask & 1) * 55, col[0], col[1], col[2], 255);
+    baseMask >>>= 1;
+  }
   let start = 0;
   for (const r of R) {
     const m = r.length;
-    for (let k = 0; k < m; k++) { const a0 = off + (start + k) * 2, a1 = off + (start + ((k + 1) % m)) * 2; o.i.push(a0, a1, a0 + 1, a0 + 1, a1, a1 + 1); }
+    for (let k = 0; k < m; k++) { if (!start && k < 24 && (hidden & (1 << k))) continue; const a0 = off + (start + k) * 2, a1 = off + (start + ((k + 1) % m)) * 2; o.i.push(a0, a1, a0 + 1, a0 + 1, a1, a1 + 1); }
     start += m;
   }
   if (mode === 0) return;
@@ -129,10 +138,10 @@ export function packBldTile(cmdBytes, meshBytes) {
   return out;
 }
 // ordres + malla ja descodificada (v: 12 bytes per vèrtex, idx) → una sola malla
-export function buildTile(buf, mesh) {
+export function buildTile(buf, mesh, emit = building) {
   const [, cl] = new Uint32Array(buf, 0, 3);
   const o = { p: [], c: [], i: [] };
-  decodeBld(new Uint8Array(buf, 12, cl), o);
+  decodeBld(new Uint8Array(buf, 12, cl), o, emit);
   const n1 = o.p.length / 3, n2 = mesh ? mesh.v.length / 12 : 0;
   const v = new Uint8Array((n1 + n2) * 12), dv = new DataView(v.buffer);
   for (let i = 0; i < n1; i++) {

@@ -1,6 +1,6 @@
 # Com es fa un estil
 
-Cada estil és **un sol fitxer** `src/estils/NN-id.js` que exporta un objecte. L'ordre al selector és el del prefix `NN`.
+Cada estil és **un sol fitxer** `src/estils/NN-id.js` que exporta un objecte. Només es publiquen els fitxers importats explícitament a `src/style-catalog.js`, en l’ordre del catàleg. La resta són l’arxiu d’estils.
 El mapa és **totalment zenital** (càmera perpendicular, nord amunt). No es pot inclinar la càmera ni canviar geometria.
 
 Hi ha dues palanques, que es poden combinar:

@@ -126,7 +126,11 @@ uniform sampler2DShadow uShadowMap;
 uniform mat4 uShadowM;
 uniform vec4 uShadowWin; // part vàlida de l'anell del mapa d'ombres (coordenades de textura sense embolcallar)
 uniform vec2 uShadowSoft;
-uniform float uShadowBias;
+uniform float uShadowBias, uShadowTexel;
+float normalBias(vec3 n, float lam) {
+  float slope = 1. - lam;
+  return (n.y > .4 ? .18 + .9 * slope : .5 + 1.5 * slope) * (.8 + .35 * uShadowTexel);
+}
 uniform float uShadowFade;
 
 float h12(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
@@ -140,19 +144,23 @@ ${cloudGLSL}
 ${lampsGLSL}
 ${treeGLSL}
 float edge(vec2 p) { return 1.; } // el retall al terme municipal es fa a la passada final
-float shadowAt(vec3 wp) {
+float shadowAt(vec3 wp, float contact) {
   vec4 s = uShadowM * vec4(wp, 1.);
   float cl = cloudAt(wp.xz);
   if (s.x < uShadowWin.x || s.x > uShadowWin.z || s.y < uShadowWin.y || s.y > uShadowWin.w) return cl;
   float d = s.z - uShadowBias;
   // 3×3 lectures amb comparació bilineal per maquinari: penombra suau i contínua
-  vec2 o = uShadowSoft * .5;
+  // A l'escriptori reutilitzem la mostra central per estimar si l'oclusor
+  // queda a més de 12 m. En mòbil mantenim quatre comparacions independents.
+  ${MOBILE ? 'float distant = 0.;' : 'float distant = 1. - texture(uShadowMap, vec3(s.xy, d - 12. / 59000.));'}
+  vec2 o = uShadowSoft * (.5 - .14 * contact + .09 * distant);
   float l = 0.;
 ${MOBILE ? `  for (int j = 0; j <= 1; j++) for (int i = 0; i <= 1; i++)
     l += texture(uShadowMap, vec3(s.xy + (vec2(i, j) - .5) * o * 1.6, d)) * .25;` : `  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++)
-    l += texture(uShadowMap, vec3(s.xy + vec2(i, j) * o, d)) * (i == 0 && j == 0 ? .2 : (i == 0 || j == 0) ? .125 : .075);`}
+    if (i != 0 || j != 0) l += texture(uShadowMap, vec3(s.xy + vec2(i, j) * o, d)) * ((i == 0 || j == 0) ? .16 : .09);`}
   return mix(1., mix(1., l, uShadowStr), uShadowFade) * cl;
 }
+float shadowAt(vec3 wp) { return shadowAt(wp, 0.); }
 vec3 shade(vec3 albedo, float ndl, float sh, float ao) {
   return albedo * (uAmb * ao + uSunCol * ndl * sh);
 }
@@ -183,7 +191,9 @@ uniform sampler2D uMask;   // terme municipal (passada d'informació)
 varying vec2 vP;
 
 vec2 uvOf(vec2 p) { return vec2(p.x / uSize, 1. - p.y / uSize); }
-int clsAt(ivec2 t) { return int(texelFetch(uCover, clamp(t, ivec2(0), ivec2(int(uCoverPx) - 1)), 0).r * 255. + .5); }
+int surfaceAt(ivec2 t) { return int(texelFetch(uCover, clamp(t, ivec2(0), ivec2(int(uCoverPx) - 1)), 0).r * 255. + .5); }
+// Els quatre bits baixos sempre són la classe de la cartografia original.
+int clsAt(ivec2 t) { return surfaceAt(t) & 15; }
 // informació del sòl: fora del terme, 0; si no, la classe amb més pes bilineal entre les quatre cel·les veïnes (les vores
 // entre classes surten en diagonals suaus en lloc dels quadrats de 4 m del ràster) i l'ombra sh
 vec4 groundInfo(vec2 p, float sh) {
@@ -203,10 +213,16 @@ vec4 groundInfo(vec2 p, float sh) {
   return vec4(float(k + 1) / 255., 0., sh, 0.);
 }
 // color del sòl amb fusió bilineal entre classes (vores suaus sense perdre la classe exacta)
-vec3 groundColor(vec2 p) {
+// En làmines sense passada d'informació, l'alfa del color conserva
+// la fracció sense aigua. La mateixa interpolació serveix per a la riba.
+vec4 landSample(ivec2 cell) {
+  int k = clsAt(cell);
+  return vec4(uCls[k], k == 14 ? 0. : 1.);
+}
+vec4 groundSample(vec2 p) {
   vec2 uv = uvOf(p) * uCoverPx - .5;
   ivec2 i = ivec2(floor(uv)); vec2 f = fract(uv);
-  vec3 a = uCls[clsAt(i)], b = uCls[clsAt(i + ivec2(1, 0))], c = uCls[clsAt(i + ivec2(0, 1))], d = uCls[clsAt(i + ivec2(1, 1))];
+  vec4 a = landSample(i), b = landSample(i + ivec2(1, 0)), c = landSample(i + ivec2(0, 1)), d = landSample(i + ivec2(1, 1));
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 float hgt(ivec2 t) { vec3 v = texelFetch(uHeight, clamp(t, ivec2(0), ivec2(int(uHeightPx) - 1)), 0).rgb; return (v.g * 65280. + v.b * 255.) * .1; }
@@ -278,17 +294,31 @@ ${groundCommon}
 void main() {
   vec2 p = vP;
   vec4 fx = texture2D(uFx, uvOf(p));
-  vec3 c = groundColor(p);
-  c *= mix(1., (.86 + .28 * fbm3(p * .012)) * (.95 + .1 * vnoise(p * .45)), uGrain);
+  vec4 land = groundSample(p);
+  vec3 c = land.rgb;
   {
-    int gk = clsAt(ivec2(uvOf(p) * uCoverPx));
+    int code = surfaceAt(ivec2(uvOf(p) * uCoverPx)), gk = code & 15, feature = code >> 4;
+    // Dues escales de textura. Es conserva el nombre de lectures de soroll.
+    vec2 freq = gk == 14 ? vec2(.055, .38) : gk == 1 ? vec2(.08) : gk == 3 ? vec2(.25) : vec2(.45);
+    vec2 sampleAt = p * freq;
+    if (gk == 1 && feature > 0) {
+      // Orientació de la parcel·la, només on l'eix és inequívoc.
+      float angle = float(feature - 1) * (3.14159265 / 15.);
+      vec2 axis = vec2(cos(angle), sin(angle));
+      sampleAt = vec2(dot(p, axis) * .023, dot(p, vec2(-axis.y, axis.x)) * .34);
+    } else if (gk == 14 && feature > 0) {
+      sampleAt = p * (feature == 1 ? vec2(.15, .26) : feature == 3 ? vec2(.042, .29) : vec2(.07, .14));
+    }
+    float grain = (vnoise(sampleAt) - .5) * (1. - smoothstep(.65, 2.4, uPx));
+    float patchTone = fbm3(p * .012) - .5;
+    c *= 1. + uGrain * (patchTone * (gk == 14 ? .09 : .28) + grain * (gk == 3 ? .19 : gk == 14 ? .055 : .10));
     if (gk == 2 || gk == 10 || gk == 11) c *= mix(vec3(1.), grassTex(p, uPx), uGrain * (1. - uLush));
   }
   c = mix(c, uUnder, textureLod(uFx, uvOf(p), 1.6).r * .5 * uGrain); // sotabosc difuminat: sense esglaons de 4 m
   float ao = 1. - uAO * smoothstep(.02, .55, fx.b);
-  float hs = mix(1., .15 + 1.3 * fx.g, uHill);
+  float hs = mix(1., .15 + 1.3 * fx.g + .08 * (1. - smoothstep(.05, .46, fx.g)), uHill);
   float ndl = uSun.y;
-  float gsh = shadowAt(vec3(p.x, 0., p.y));
+  float gsh = shadowAt(vec3(p.x, 0., p.y), smoothstep(.08, .58, fx.b));
   float lush = uLush * smoothstep(0., .3, uGrain);
   if (lush > 0.) {
     float v0 = vegAt(p), veg = v0 * lush;
@@ -317,10 +347,11 @@ void main() {
     float v = heightAt(p) / uContourStep, fw = fwidth(v);
     float line = 1. - smoothstep(.5, 1.4, abs(fract(v - .5) - .5) / max(fw, 1e-4));
     float idx = 1. - smoothstep(.5, 1.6, abs(fract(v / 5. - .5) - .5) / max(fw / 5., 1e-4));
-    c = mix(c, uContourCol, clamp(line * .55 + idx, 0., 1.) * uContour * smoothstep(1.2, .25, fw));
+    c = mix(c, uContourCol, max(line * .55 * (1. - smoothstep(.16, .45, fw)), idx * (1. - smoothstep(.8, 2.25, fw))) * uContour);
   }
   if (uLamps > 0.) c += uLampCol * uLamps * lampsAt(p, 4.2, uPx) * .8;
   gl_FragColor = outc(c, p);
+  gl_FragColor.a = land.a;
   pc_info = uInfoOn > .5 ? groundInfo(p, gsh) : vec4(0.);
 }
 `;
@@ -330,6 +361,7 @@ export const treesFrag = /* glsl */ `
 ${groundCommon}
 uniform vec3 uTreeA, uTreeB, uTreeC;
 uniform float uTreeFlat, uTreeShadow, uTreeOn, uTreeScale;
+uniform bool uCrowns;
 // alçada de les capçades precalculada a mitja resolució per a la zona visible (més marge): l'ombra que es fan els
 // arbres llegeix aquí en lloc de recalcular 4 capçades per píxel. uTHRect.z = 0 si no n'hi ha.
 uniform sampler2D uTreeH;
@@ -351,11 +383,15 @@ float crown(vec2 p, float CELL, out vec3 n, out float id, out float rim, out flo
     vec2 hh = h22(c);
     vec2 ctr = (c + .25 + .5 * hh) * CELL;
     float seed = h12(c + 1.1);
-    float dens = texture2D(uFx, uvOf(ctr - treeWarp(ctr) + (h22(c + 9.7) - .5) * 4.2)).r; // lectura desplaçada: la vora del bosc no segueix la quadrícula de 4 m
+    vec2 tree = texture2D(uFx, uvOf(ctr - treeWarp(ctr) + (h22(c + 9.7) - .5) * 4.2)).ra;
+    float dens = tree.x; // lectura desplaçada: la vora del bosc no segueix la quadrícula de 4 m
     dens *= dens > .8 ? 1. : .5 + vnoise(ctr / 31. + 2.7) * 1.;                    // rodals i clarianes on no és bosc tancat
     if (seed * .98 + .01 > dens) continue;
     float pn = step(.82, dens) * step(.5, h12(c + 5.3)) * (1. - uTreeFlat);
     float r = CELL * (.34 + .42 * hh.x) * (1. + pn * .08);
+    // Factor local centrat a 128. Limitem el radi al suport de les quatre cel·les.
+    float growth = uCrowns ? tree.y * (255. / 128.) : 1.;
+    if (uCrowns) r = min(.82 * CELL, r * (.5 + .5 * growth));
     vec2 rel = p - ctr;
     float rr = dot(rel, rel);
     // fora del radi màxim dels lòbuls (1,34 r) no cal calcular-los: el resultat és idèntic i s'estalvia l'atan i els sins
@@ -363,7 +399,7 @@ float crown(vec2 p, float CELL, out vec3 n, out float id, out float rim, out flo
       float lk = mix(lobeK(rel, seed, pn), 1., uTreeFlat * .7);
       float q = rr / (r * r * lk * lk);
       if (q < 1.) {
-        float h = r * 2. + r * (1.3 - pn * .4) * sqrt(1. - q);
+        float h = min(9. * uTreeScale, r * (1. + growth + (1.3 - pn * .4) * sqrt(1. - q)));
         if (h > best) { best = h; n = normalize(vec3(rel.x, r * sqrt(1. - q) * (1. - pn * .3) + .7, rel.y)); id = seed; rim = q; pine = pn; }
       }
     }
@@ -379,17 +415,21 @@ float crownH(vec2 p, float CELL) {
     vec2 hh = h22(c);
     vec2 ctr = (c + .25 + .5 * hh) * CELL;
     float seed = h12(c + 1.1);
-    float dens = texture2D(uFx, uvOf(ctr - treeWarp(ctr) + (h22(c + 9.7) - .5) * 4.2)).r; // lectura desplaçada: la vora del bosc no segueix la quadrícula de 4 m
+    vec2 tree = texture2D(uFx, uvOf(ctr - treeWarp(ctr) + (h22(c + 9.7) - .5) * 4.2)).ra;
+    float dens = tree.x; // lectura desplaçada: la vora del bosc no segueix la quadrícula de 4 m
     dens *= dens > .8 ? 1. : .5 + vnoise(ctr / 31. + 2.7) * 1.;                    // rodals i clarianes on no és bosc tancat
     if (seed * .98 + .01 > dens) continue;
     float pn = step(.82, dens) * step(.5, h12(c + 5.3)) * (1. - uTreeFlat);
     float r = CELL * (.34 + .42 * hh.x) * (1. + pn * .08);
+    // Factor local centrat a 128. Limitem el radi al suport de les quatre cel·les.
+    float growth = uCrowns ? tree.y * (255. / 128.) : 1.;
+    if (uCrowns) r = min(.82 * CELL, r * (.5 + .5 * growth));
     vec2 rel = p - ctr;
     float rr = dot(rel, rel);
     if (rr < r * r * 1.8) {
       float lk = lobeK(rel, seed, pn);
       float q = rr / (r * r * lk * lk);
-      if (q < 1.) best = max(best, r * 2. + r * (1.3 - pn * .4) * sqrt(1. - q));
+      if (q < 1.) best = max(best, min(9. * uTreeScale, r * (1. + growth + (1.3 - pn * .4) * sqrt(1. - q))));
     }
   }
   return best;
@@ -417,7 +457,7 @@ void main() {
     return;
   }
   float e = edge(p);
-  float hs = mix(1., .15 + 1.3 * fx.g, uHill);
+  float hs = mix(1., .15 + 1.3 * fx.g + .08 * (1. - smoothstep(.05, .46, fx.g)), uHill);
   // de lluny: la capçada es llegeix com un relleu (la densitat fa d'alçada) amb grumolls a una escala estable
   // (potència de 2 de la mida del píxel, amb fosa entre octaves): es manté el detall sense parpelleig
   float far = smoothstep(.9, 2., px / uTreeScale);
@@ -432,7 +472,7 @@ void main() {
     vec3 cn = normalize(vec3(-dX / ee * 16., 1., -dZ / ee * 16.));
     float ls = log2(max(px, .5) * 3.), lq = floor(ls), lt = ls - lq;
     float q0 = exp2(lq);
-    float clump = mix(vnoise(p / q0 + 3.1), vnoise(p / (q0 * 2.) + 7.9), lt);
+    float clump = mix(vnoise(p / q0 + 3.1), vnoise(p / (q0 * 2.) + 3.1), lt);
     vec3 farBase = mix(uTreeA, uTreeB, fbm3(p * .05)) * mix(.78 + .44 * clump, 1., uTreeFlat);
     float lamF = max(dot(cn, uSun), 0.) * .75 + uSun.y * .35;
     farc = mix(shade(farBase, lamF * hs * (.8 + .3 * clump), bsh, .72 + .3 * clump), farBase, uTreeFlat);
@@ -493,7 +533,7 @@ void main() {
   }
   // vora de la capçada antialiasada: cobertura segons la distància a la vora (r ~ 2 m)
   float cover = clamp((1. - sqrt(rim)) * 2.1 / max(px, .04), 0., 1.);
-  cover = mix(cover, 1., far);
+  cover = mix(cover, farA, far);
   gl_FragColor = vec4(mix(uBg, mix(c, farc, far), e), cover);
   pc_info = wantI ? treeInfo(p, h) : vec4(0.);
 }
@@ -512,7 +552,7 @@ uniform float uSize;
 uniform vec3 uRole[32];
 uniform vec2 uRoleEx[32];      // x = emissió, y = alçada on es comença a fondre (0 = mai)
 uniform sampler2D uPal;        // paleta: una fila de texels (R = rol, G = modulació); sense límit d'uniforms
-uniform float uH;
+uniform float uH, uPx;
 varying vec3 vC;
 varying vec2 vP;
 varying float vFade, vEmit, vLamp;
@@ -535,13 +575,15 @@ void main() {
   vPool = r == 11 ? 1. : 0.;
   vGarden = float(r) == uGardenRole ? 1. : 0.;
   float f0 = uRoleEx[r].y;
-  vFade = f0 > 0. ? smoothstep(f0, f0 * 2.6, uH) : 0.; // es fon quan seria més prim que un píxel
+  vFade = f0 > 0. ? smoothstep(f0, f0 * 2.6, f0 <= 1400. ? uPx * 1450. : uH) : 0.; // es fon quan seria més prim que un píxel
   float fr = float(r);
   vRail = (fr == uRailFx.x || fr == uRailFx.y) ? 1. : (fr == uRailFx.z || fr == uRailFx.w) ? 2. : 0.;
   vRailC = uRole[int(uRailFx.z + .5)];
   gl_Position = projectionMatrix * viewMatrix * vec4(p.x, 0., p.y, 1.);
   // per sota de qualsevol volum i just per davant del sòl; el nivell de pintat (0–63) dona l'ordre (més tard, més a prop)
-  gl_Position.z = gl_Position.w * (.99998 - aLevel * 5e-7);
+  // Tres subnivells dins del mateix interval. La cota més propera
+  // (.9999418) encara queda darrere del trànsit (.99994).
+  gl_Position.z = gl_Position.w * (.99998 - (aLevel * 3. + pe.b) * 2e-7);
 }
 `;
 export const flatFrag = /* glsl */ `
@@ -554,6 +596,7 @@ varying float vRole;
 // (la capa plana es dibuixa amb mescla: alfa 1 substitueix la informació de sota, alfa 0 la deixa; el color sempre
 // porta alfa 1 i, per tant, es substitueix com sense mescla). Una via fosa deixa la que hi ha a sota: per això el detall
 // es dibuixa després del sòl i, de lluny (quan es fonen camins i voreres), el sòl abans de la capa plana (main.js).
+uniform bool uWaterAlpha;
 vec4 flatInfo(float sh) {
   if (uInfoOn < .5) return vec4(0.);
   if (texture2D(uMask, uvOf(vP)).r < .5) return vec4(0., 0., 0., 1.);
@@ -582,9 +625,9 @@ void main() {
     pc_info = flatInfo(sh);
     return;
   }
-  vec3 c = vC * mix(1., .93 + .12 * vnoise(vP * .09), uGrain);
+  vec3 c = vC * mix(1., .93 + .12 * vnoise(vP * (vRole == 18. ? .32 : vRole == 8. ? .09 : vRole == 0. ? .05 : .16)), uGrain);
   if (vGarden > .5) c *= mix(vec3(1.), grassTex(vP, uPx), uGrain * (1. - uLush));
-  vec3 g = mix(groundColor(vP), uUnder, textureLod(uFx, uvOf(vP), 1.6).r * .5 * uGrain);
+
   if (vRail > .5) {
     // via del tren: travesses i carrils es fonen amb el balast quan serien més prims que un píxel (res de moaré);
     // el balast té gra de pedra picada (de prop) i clapes de brutícia (sempre)
@@ -594,11 +637,14 @@ void main() {
     bal *= mix(1., (.8 + .4 * stone) * mix(1., .9 + .2 * vnoise(vP * .6), .8), uGrain * smoothstep(.3, .08, pxr));
     bal *= mix(1., .92 + .16 * vnoise(vP * .13 + 3.), uGrain);
     c = vRail > 1.5 ? bal : mix(c, bal, vFade);
-  } else c = mix(c, g, vFade * .85);
+  } else if (vFade > 0.) {
+    vec3 g = mix(groundSample(vP).rgb, uUnder, textureLod(uFx, uvOf(vP), 1.6).r * .5 * uGrain);
+    c = mix(c, g, vFade * .85);
+  }
   float ao = 1. - uAO * .85 * smoothstep(.02, .55, fx.b);
-  float hs = mix(1., .15 + 1.3 * fx.g, uHill);
+  float hs = mix(1., .15 + 1.3 * fx.g + .08 * (1. - smoothstep(.05, .46, fx.g)), uHill);
   float ndl = uSun.y;
-  float gsh = shadowAt(vec3(vP.x, 0., vP.y));
+  float gsh = shadowAt(vec3(vP.x, 0., vP.y), smoothstep(.08, .58, fx.b));
   float lush = uLush * smoothstep(0., .3, uGrain);
   if (lush > 0. && vGarden > .5) {
     vec4 f = velvet(vP, uPx, gsh, 0., 0.);
@@ -613,6 +659,7 @@ void main() {
     c += uLampCol * uLamps * (lampsAt(vP, 4.2, px) * .85 + lampsAt(vP, .55, px) * 2.2 + .012);
   }
   gl_FragColor = outc(c, vP);
+  if (uWaterAlpha && vRole < .5) gl_FragColor.a = 0.;
   pc_info = flatInfo(gsh);
 }
 `;
@@ -701,7 +748,7 @@ void roofFrame(vec3 n, vec3 w, out vec2 sd, out float s, out float t) {
 // amb fosa entre nivells), de manera que sempre es veu l'estriat de les teules o la quadrícula de rajoles, sense parpelleig.
 float rowsLod(float s, float P, float px, out float amp) {
   float lv = max(0., log2(px * 3.4 / P));
-  float l0 = floor(lv), f = lv - l0;
+  float l0 = floor(lv), f = smoothstep(0., 1., lv - l0);
   float p0 = P * exp2(l0);
   float r0 = smoothstep(0., .85, fract(s / p0)), r1 = smoothstep(0., .85, fract(s / (p0 * 2.)));
   amp = 1. / (1. + lv * .3);
@@ -709,7 +756,7 @@ float rowsLod(float s, float P, float px, out float amp) {
 }
 float gridLod(vec2 q, float P, float px, out float amp) {
   float lv = max(0., log2(px * 3.4 / P));
-  float l0 = floor(lv), f = lv - l0;
+  float l0 = floor(lv), f = smoothstep(0., 1., lv - l0);
   float p0 = P * exp2(l0);
   vec2 g0 = abs(fract(q / p0) - .5) * 2., g1 = abs(fract(q / (p0 * 2.)) - .5) * 2.;
   float w0 = 1. - 1.4 * px / p0, w1 = 1. - 1.4 * px / (p0 * 2.);
@@ -724,7 +771,8 @@ vec3 roofDetail(int kind, vec3 n, vec3 w, float var) {
   vec2 sd; float s, t;
   roofFrame(n, w, sd, s, t);
   float px = pxAt(w.y);
-  float dirt = vnoise(w.xz * .35 + var * 50.) * .6 + vnoise(w.xz * 1.3) * .4;
+  float coarseDirt = vnoise(w.xz * .35 + var * 50.);
+  float dirt = mix(coarseDirt, vnoise(w.xz * 1.3), .4 * (1. - smoothstep(.2, .7, px)));
   // regalims: soroll estirat en el sentit del pendent (la pluja baixa per la coberta)
   float streak = vnoise(vec2(t * 1.6, s * .12) + var * 20.);
   if (kind == 0) {
@@ -775,7 +823,7 @@ vec3 roofDetail(int kind, vec3 n, vec3 w, float var) {
 // pendent (secció de cosinus, 22 cm), cada filera de 32 cm munta sobre la de baix (esglaó i ombra sota el llavi).
 // Planxa: ondulat. Tot filtrat per la mida del píxel: de lluny queda l'esglaó de filera, que es dobla (sense parpelleig).
 vec4 roofBump(int kind, vec3 n, vec3 w, float var) {
-  if (n.y > .985 || (kind != 0 && kind != 3)) return vec4(n, 1.);
+  if (n.y > .985 || (kind != 0 && kind != 3) || (kind == 3 && pxAt(w.y) >= .1)) return vec4(n, 1.);
   vec2 sd; float s, t;
   roofFrame(n, w, sd, s, t);
   vec2 pd = vec2(-sd.y, sd.x);
@@ -790,7 +838,7 @@ vec4 roofBump(int kind, vec3 n, vec3 w, float var) {
     gt = .045 * 6.2832 / .22 * sin(6.2832 * u) * a;      // inclinació a través del pendent (secció corba de 4,5 cm)
     ao *= mix(1., .7 + .3 * (.5 + .5 * c), a);           // el fons del canal és més fosc (oclusió)
     // esglaó de filera a tots els zooms (període que es dobla de lluny)
-    float lv = max(0., log2(px * 3.4 / .32)), l0 = floor(lv), fl = lv - l0;
+    float lv = max(0., log2(px * 3.4 / .32)), l0 = floor(lv), fl = smoothstep(0., 1., lv - l0);
     for (int j = 0; j < 2; j++) {
       float p0 = .32 * exp2(l0 + float(j)), ph = fract(s / p0), wd = clamp(2.5 * px / p0, .06, .5);
       float x = clamp((ph - (1. - wd)) / wd, 0., 1.);
@@ -849,6 +897,8 @@ void main() {
   vec3 n = normalize(cross(dFdx(vW), dFdy(vW)));
   if (dot(n, cameraPosition - vW) < 0.) n = -n; // orientada cap a la càmera: a les façanes n.y ≈ 0 i el signe era aleatori
   int kind = int(vA.r * 255. + .5), use = int(vA.b * 255. + .5);
+  bool slate = kind < 5 && use >= 128;
+  if (slate) use -= 128;
   if (underCanopy(kind, vW)) discard;
   float var = vA.g - .5;
   // tipus 5 = murs i tanques de parcel·la (color de façana), 6 = bardisses (to dels arbres, amb grumolls)
@@ -865,15 +915,19 @@ void main() {
     float shw = shadowAt(vW + vec3(0., .05, 0.));
     vec3 w = b * (uAmb * .9 + uSunCol * uSun.y * shw * (.8 + .55 * caus)) + uAmb * .06;
     gl_FragColor = outc(w, vW.xz);
-    if (uInfoOn > .5) { float lamI = max(dot(n, uSun), 0.); pc_info = buildInfo(kind, n, shadowAt(vW + n * (n.y > .4 ? .18 + .9 * (1. - lamI) : .5 + 1.5 * (1. - lamI)))); }
+    if (uInfoOn > .5) { float lamI = max(dot(n, uSun), 0.); pc_info = buildInfo(kind, n, shadowAt(vW + n * normalBias(n, lamI))); }
     else pc_info = vec4(0.);
     return;
   }
   if (uBuildMode > .5 && uBuildMode < 1.5 && kind < 5) col = ramp(vW.y / uRampMax);
   if (uBuildMode > 1.5 && kind < 5) col = uUse[use] * (1. + var * uRoofVar);
   if (uBuildMode < .5 && uRoofReal > 0. && kind < 5) col = mix(col, realRoof(kind, fract(vA.g * 7.31 + .13)) * (1. + var * .16), uRoofReal);
+  if (slate && n.y > .4 && uBuildMode < .5) {
+    vec3 stone = lin(vec3(.32, .355, .395)) * (1. + var * .19);
+    col = mix(col, stone, .5 + .5 * uRoofReal);
+  }
   float lam = max(dot(n, uSun), 0.);
-  float sh = shadowAt(vW + n * (n.y > .4 ? .18 + .9 * (1. - lam) : .5 + 1.5 * (1. - lam))); // més desplaçament com més rasant: evita l'acne
+  float sh = shadowAt(vW + n * normalBias(n, lam)); // més desplaçament com més rasant: evita l'acne
   vec3 c;
   if (n.y > .4) {
     if (kind < 5) col *= mix(roofDetail(kind, n, vW, var), vec3(1.), uBuildFlat);
@@ -976,7 +1030,7 @@ void main() {
   if (underCanopy(kind, vW)) discard;
   float id = kind == 6 ? 64. : kind == 7 ? 43. : kind == 8 ? 42. : n.y > .4 ? 80. + float(kind) : 90.;
   float lam = max(dot(n, uSun), 0.);
-  gl_FragColor = vec4(id / 255., clamp(vW.y / 100., 0., 1.), shadowAt(vW + n * (n.y > .4 ? .18 + .9 * (1. - lam) : .5 + 1.5 * (1. - lam))), 1.);
+  gl_FragColor = vec4(id / 255., clamp(vW.y / 100., 0., 1.), shadowAt(vW + n * normalBias(n, lam)), 1.);
 }
 `;
 // passada prèvia de l'alçada de les capçades (vegeu uTreeH): el quad cobreix uTHRect

@@ -10,6 +10,11 @@ export function parseLanes(buf) {
   const col = (T, n) => { const a = new T(buf, off, n); off += a.byteLength; off += (4 - (off % 4)) % 4; return a; };
   const D = { N, nSig, nSeg };
   D.ptCount = col(Uint16Array, N); D.flags = col(Uint8Array, N); D.cls = col(Uint8Array, N); D.spd = col(Uint8Array, N); D.wt = col(Uint8Array, N);
+  D.clearance = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    D.clearance[i] = D.cls[i] >> 4;
+    D.cls[i] &= 15;
+  }
   D.sig = col(Int16Array, N); D.grp = col(Uint8Array, N); D.layer = col(Int8Array, N); D.sCount = col(Uint8Array, N); D.cCount = col(Uint8Array, N);
   const kq = col(Uint8Array, N), kq2 = col(Uint8Array, N);
   const first = col(Int32Array, nSeg * 2), planes = col(Uint8Array, nDelta * 4);

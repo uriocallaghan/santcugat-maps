@@ -40,7 +40,7 @@ def rasterize(path):
         if cells <= 0 or cells > 5_000_000:
             raise ValueError(f"Cal dividir el núvol en fulls de fins a 5 km²: {path}")
         count = np.zeros((3, cells), dtype=np.uint32)
-        sums = np.zeros((2, cells), dtype=np.float64)
+        sums = np.zeros((3, cells), dtype=np.float64)
         for chunk in f.chunk_iterator(500_000):
             col = np.floor(chunk.x).astype(int) - x0
             row = np.floor(chunk.y).astype(int) - y0
@@ -52,10 +52,9 @@ def rasterize(path):
                 take = valid & (chunk.classification == cls)
                 indices = index[take]
                 np.add.at(count[i], indices, 1)
-                if i < 2:
-                    np.add.at(sums[i], indices, np.asarray(chunk.z)[take])
+                np.add.at(sums[i], indices, np.asarray(chunk.z)[take])
 
-    ground, roof = (sums / np.maximum(count[:2], 1)).reshape(2, height, width)
+    ground, roof, trees = (sums / np.maximum(count, 1)).reshape(3, height, width)
     known, built, green = (count >= 3).reshape(3, height, width)
     if not known.any():
         raise ValueError(f"Falten punts de terreny de classe 2: {path}")
@@ -65,8 +64,12 @@ def rasterize(path):
     above = roof - surface
     supported = built & (distance <= 20) & (above >= 2) & (above < 400)
     roofs = np.where(supported, np.rint(above * 100), 0).astype("<u2")
+    # Descartem vegetació baixa, punts sense suport i retorns damunt d'edificis.
+    height_m = trees - surface
+    canopy = green & ~built & (distance <= 20) & (height_m >= 2) & (height_m < 100)
     surface[distance > 12] = np.nan
-    return dict(x=int(x0), y=int(y0), roofs=roofs, canopy=green & ~built, ground=surface.astype("f4"))
+    return dict(x=int(x0), y=int(y0), roofs=roofs, canopy=canopy,
+                canopy_m=np.where(canopy, height_m, 0).astype("f4"), ground=surface.astype("f4"))
 
 
 def prepare(files, cache, raw, box, grid):
@@ -75,8 +78,12 @@ def prepare(files, cache, raw, box, grid):
     size = box["maxE"] - box["minE"]
     px = min(4096, size // 4)
     canopy = np.zeros((px, px), dtype=np.uint16)
+    sums = np.zeros_like(grid, dtype="f8")
+    weights = np.zeros_like(sums)
+    footprint = np.zeros_like(grid, dtype=bool)
     sheets = []
-    for path, digest in files:
+    # Ordre estable per a les interseccions i cap retorn comptat dues vegades.
+    for digest, path in sorted({digest: path for path, digest in files}.items()):
         raster = directory / (digest + ".npz")
         if not raster.exists():
             with atomic(raster) as tmp:
@@ -89,7 +96,17 @@ def prepare(files, cache, raw, box, grid):
             name = f"roofs-{len(sheets)}.bin"
             roofs.tofile(raw / name)
             sheets.append(dict(x=x, z=z, width=width, height=height, name=name))
-            rows, cols = np.nonzero(data["canopy"][::-1])
+            green = data["canopy"][::-1]
+            for prior in sheets[:-1]:
+                x0, z0 = max(x, prior["x"]), max(z, prior["z"])
+                x1 = min(x + width, prior["x"] + prior["width"])
+                z1 = min(z + height, prior["z"] + prior["height"])
+                if x0 < x1 and z0 < z1:
+                    with np.load(directory / (prior["digest"] + ".npz")) as prev:
+                        green[z0-z:z1-z, x0-x:x1-x] &= ~prev["canopy"][::-1][
+                            z0-prior["z"]:z1-prior["z"], x0-prior["x"]:x1-prior["x"]]
+            sheets[-1]["digest"] = digest
+            rows, cols = np.nonzero(green)
             u = np.floor((cols + x + 0.5) * px / size).astype(int)
             v = np.floor((rows + z + 0.5) * px / size).astype(int)
             ok = (u >= 0) & (v >= 0) & (u < px) & (v < px)
@@ -104,6 +121,18 @@ def prepare(files, cache, raw, box, grid):
             edge = np.minimum(np.minimum(u, width - 1 - u), np.minimum(v, height - 1 - v)[:, None])
             region = np.ix_(rows, cols)
             delta = surface - grid[region]
-            grid[region] += np.where(np.abs(delta) < 30, delta * np.minimum(edge / 60, 1), 0)
+            valid = np.abs(delta) < 30
+            footprint[region] = True
+            weight = np.where(valid, np.minimum((edge + 1) / 60, 1), 0)
+            sums[region] += np.where(valid, delta, 0) * weight
+            weights[region] += weight
+    # La vora que s'ha de fondre amb el DEM és la del mosaic, no la de
+    # cadascun dels fulls. Un límit interior no ha de produir una vall.
+    border = distance_transform_edt(np.pad(footprint, 1))[1:-1, 1:-1]
+    blend = np.clip((border - .5) * (size / len(grid)) / 60, 0, 1)
+    np.divide(sums, weights, out=sums, where=weights > 0)
+    grid += sums * blend
+    for sheet in sheets:
+        del sheet["digest"]
     np.clip(canopy * (235 * (px / size) ** 2), 0, 235).astype("u1").tofile(raw / "canopy.bin")
     write_json(raw / "lidar.json", sheets)

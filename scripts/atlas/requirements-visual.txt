@@ -1,0 +1,3 @@
+-r requirements-lidar.txt
+Pillow>=10
+zopfli>=0.2.3

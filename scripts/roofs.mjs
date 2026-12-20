@@ -1132,7 +1132,13 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
       return { party: pt, nbH: nb };
     };
     const { party, nbH } = partyOf(outer);
-    const holes = holes0.map((r) => simplifyRing(r, 0.3)).filter((r) => r.length >= 3 && Math.abs(signedArea(r)) > 1);
+    // Un pati que desapareix amb la simplificació no es pot cobrir.
+    const holes = holes0.map(r => {
+      const area = Math.abs(signedArea(r));
+      const simple = simplifyRing(r, Math.min(.3, Math.sqrt(area) * .04));
+      return simple.length >= 3 && Math.abs(Math.abs(signedArea(simple)) - area) <= area * .05 ? simple : r;
+    });
+    if (holes.some(r => r.length < 3 || Math.abs(signedArea(r)) < .1)) return false;
     // un forat amb un altre edifici a dins no és un pati: aquesta teulada no es fa (es queda la coberta plana)
     if (holes0.some((hh) => { const c = centroid(hh); return insideRing(c, hh) && hAt(c, b) >= 0; })) { stats.roofHoleBld = (stats.roofHoleBld || 0) + 1; return false; }
     if (party.every(Boolean)) return false;
@@ -1481,7 +1487,7 @@ export function createRoofDetail({ SIZE, QY, BLD, centroid, PARCELS = [] }) {
       return false;
     };
 
-    if (kind === 'metal') {
+    if (kind === 'metal' && b.rise == null) {
       // nau: carener al llarg de l'eix llarg i franges de lluernes (plaques translúcides) cada ~6 m
       const { cx, cz, L, W } = ob;
       const px = -uz, pz = ux;

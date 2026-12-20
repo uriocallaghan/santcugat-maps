@@ -1,3 +1,4 @@
+import { startPack } from './start-pack.js';
 export const atlasRoot = (import.meta.env?.VITE_ATLAS_URL || '/atlas').replace(/\/$/, '');
 const dataVersion = typeof __DATA_V__ !== 'undefined' ? __DATA_V__ : 'dev';
 
@@ -31,20 +32,40 @@ export async function inflate(buffer) {
   return new Response(stream).arrayBuffer();
 }
 
-export async function openMap(id, controller = new AbortController()) {
+export async function openMap(id, controller = new AbortController(), request) {
   const { signal } = controller;
-  let base = '/data/';
+  let base = '/data/', gz;
+  let initial = request ? await (request.early ?? startPack(request, id, signal, inflate)) : null;
+  signal.throwIfAborted();
   if (id !== null) {
     if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id)) throw new Error('Identificador de mapa invàlid');
     base = atlasRoot + '/' + id + '/';
-    const { version } = await retry(async () =>
+    const early = globalThis.__atlasStart;
+    if (!initial && early?.base === base) {
+      delete globalThis.__atlasStart;
+      initial = await early.ready;
+      if (signal.aborted) throw signal.reason;
+    }
+    const pointer = initial ?? await retry(async () =>
       (await checked(base + 'current.json', { signal, cache: 'no-cache' })).json(), signal);
+    const { version } = pointer;
+    if (!initial && pointer.meta?.atlas?.id === id && pointer.meta.atlas.schema === 1) initial = pointer;
+    gz = pointer.gz;
     if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('Versió de mapa invàlida');
     base += version + '/';
   }
   const url = name => base + name + (id === null ? '?v=' + dataVersion + (name.startsWith('rails.bin') ? '-5' : '') : '');
   const options = { signal, cache: id === null ? 'default' : 'force-cache' };
-  const meta = await retry(async () => (await checked(url('map.json'), options)).json(), signal);
+  let meta = initial?.meta;
+  if (gz && !meta) {
+    try {
+      const r = await checked(url('map.json.gz'), options);
+      meta = JSON.parse(new TextDecoder().decode(await inflate(await r.arrayBuffer())));
+    } catch (e) {
+      if (signal.aborted) throw e;
+    }
+  }
+  meta ??= await retry(async () => (await checked(url('map.json'), options)).json(), signal);
   if (id !== null && (meta.atlas?.schema !== 1 || meta.atlas.id !== id)) throw new Error('Paquet incompatible');
 
   // Una sola descàrrega compartida per les peces simultànies del mateix grup.
@@ -71,11 +92,7 @@ export async function openMap(id, controller = new AbortController()) {
       groups.delete(oldest);
     }
   }
-  async function packed([group, start, length]) {
-    signal.throwIfAborted();
-    if (![group, start, length].every(n => Number.isSafeInteger(n) && n >= 0) || !length) {
-      throw new Error('Interval de peça invàlid');
-    }
+  function requestGroup(group) {
     if (!groups.has(group)) {
       const request = retry(async () => {
         const response = await checked(url(group + '.pack'), options);
@@ -86,7 +103,19 @@ export async function openMap(id, controller = new AbortController()) {
       });
       groups.set(group, request);
     }
-    const buffer = await groups.get(group);
+    return groups.get(group);
+  }
+  function prefetchGroup(group) {
+    if (!Number.isSafeInteger(group) || group < 0 || signal.aborted || groups.has(group)) return;
+    // La lectura normal propaga l'error si el grup continua sense estar disponible.
+    requestGroup(group).catch(() => {});
+  }
+  async function packed([group, start, length]) {
+    signal.throwIfAborted();
+    if (![group, start, length].every(n => Number.isSafeInteger(n) && n >= 0) || !length) {
+      throw new Error('Interval de peça invàlid');
+    }
+    const buffer = await requestGroup(group);
     signal.throwIfAborted();
     if (start + length > buffer.byteLength) {
       total -= resident.get(group) || 0;
@@ -98,7 +127,14 @@ export async function openMap(id, controller = new AbortController()) {
     return decompress(buffer.slice(start, start + length));
   }
 
-  function binary(name, pack) {
+  async function binary(name, pack) {
+    const entry = initial?.parts?.get(name);
+    if (entry) {
+      initial.parts.delete(name);
+      const data = await entry;
+      signal.throwIfAborted();
+      if (data) return decompress(data);
+    }
     if (pack) return packed(pack);
     return retry(async () => {
       const compressed = await fetch(url(name + '.gz'), options);
@@ -111,17 +147,27 @@ export async function openMap(id, controller = new AbortController()) {
     }, signal);
   }
 
+  function prefetchTexture(name) {
+    const textures = initial?.textures;
+    if (!textures || textures.has(name) || signal.aborted) return;
+    textures.set(name, checked(url(name), options).then(r => r.blob()).catch(() => null));
+  }
+
   function bitmap(name) {
     return retry(async () => {
-      const blob = await (await checked(url(name), options)).blob();
-      const image = await createImageBitmap(blob, { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      const early = initial?.textures?.get(name);
+      initial?.textures?.delete(name);
+      const blob = (early && await early) || await (await checked(url(name), options)).blob();
+      const image = typeof ImageBitmap !== 'undefined' && blob instanceof ImageBitmap ? blob : await createImageBitmap(blob, { imageOrientation: 'flipY', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
       if (signal.aborted) image.close();
       signal.throwIfAborted();
       return image;
     }, signal);
   }
   return {
-    id, url, meta, binary, bitmap, controller, signal,
+    id, url, meta, binary, bitmap, prefetchGroup, prefetchTexture, controller, signal,
+    rasterWindow: initial?.rasterWindow,
+    hasStart: name => initial?.parts?.has(name),
     get packedBytes() { return total; },
     get inflateMs() { return inflateMs; },
   };

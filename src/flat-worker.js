@@ -1,3 +1,4 @@
+import { roofPlan } from './roof-plan.js';
 import { redChannel } from './red-channel.js';
 import { elevationPixels } from './elevation.js';
 import { decodeTile } from './decode.js';
@@ -16,11 +17,11 @@ self.onmessage = async ({ data }) => {
       return;
     }
     const start = performance.now();
-    const { v, idx } = await decodeTile(data);
+    const { v, idx, flow, triangles } = await decodeTile(data, roofPlan);
     // WebGL2 reserva 65535 per al reinici de primitives. No partim mai
     // una malla només per escurçar els índexs.
     const indices = v.length / data.stride <= 65535 ? new Uint16Array(idx) : idx;
-    self.postMessage({ id, v, idx: indices, decodeMs: performance.now() - start }, [v.buffer, indices.buffer]);
+    self.postMessage({ id, v, flow, triangles, idx: indices, decodeMs: performance.now() - start }, [v.buffer, indices.buffer, ...(flow ? [flow.buffer, triangles.buffer] : [])]);
   } catch (err) {
     self.postMessage({ id, err: String(err) });
   }

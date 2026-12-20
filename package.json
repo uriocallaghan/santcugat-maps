@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "scripts": {
     "dev": "vite",
+    "qa:cat": "node scripts/atlas/qa.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "atlas": "python3 scripts/atlas",

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ca">
+<html lang="ca" prefix="og: https://ogp.me/ns#">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -8,30 +8,138 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Sant Cugat" />
+    <meta name="apple-mobile-web-app-title" content="Atles de Catalunya" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <title>Sant Cugat des de dalt</title>
+    <title>Atles de Catalunya — Mapa 3D dels 947 municipis</title>
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <meta name="description" content="Sant Cugat del Vallès i Collserola vistos des de dalt, reconstruïts a partir de dades obertes." />
+    <meta name="description" content="Explora els 947 municipis de Catalunya en un mapa 3D interactiu. Descobreix els carrers, els edificis i el relleu reconstruïts amb dades obertes." />
+    <link rel="canonical" href="https://catalunya.uriocallaghan.com/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="ca_ES" />
+    <meta property="og:site_name" content="Atles de Catalunya" />
+    <meta property="og:title" content="Atles de Catalunya — Mapa 3D dels 947 municipis" />
+    <meta property="og:description" content="Explora els 947 municipis de Catalunya en un mapa 3D interactiu. Descobreix els carrers, els edificis i el relleu reconstruïts amb dades obertes." />
+    <meta property="og:url" content="https://catalunya.uriocallaghan.com/" />
+    <meta property="og:image" content="https://catalunya.uriocallaghan.com/og-image.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Vista zenital de Barcelona, amb les illes de l’Eixample i els carrers del centre, al mapa 3D de l’Atles de Catalunya." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Atles de Catalunya — Mapa 3D dels 947 municipis" />
+    <meta name="twitter:description" content="Explora els 947 municipis de Catalunya en un mapa 3D interactiu. Descobreix els carrers, els edificis i el relleu reconstruïts amb dades obertes." />
+    <meta name="twitter:image" content="https://catalunya.uriocallaghan.com/og-image.jpg" />
+    <meta name="twitter:image:alt" content="Vista zenital de Barcelona, amb les illes de l’Eixample i els carrers del centre, al mapa 3D de l’Atles de Catalunya." />
     <script>
-      const mapId = new URLSearchParams(location.search).get('map');
+      const query = new URLSearchParams(location.search);
+      const mapId = query.get('map');
+      const boot = /* START_CONFIG */ null;
+      // Algunes connexions HTTP/2 lliuren tot el mapa abans del primer byte
+      // del visor si les dues peticions surten alhora. Donem avantatge al
+      // mòdul, limitat a una fracció del temps de resposta de l'HTML.
+      const nav = performance.getEntriesByType('navigation')[0];
+      const lead = nav ? Math.min(140, Math.max(0, (nav.responseStart - nav.requestStart) * .45)) : 0;
+      const headStart = new Promise(resolve => {
+        window.__atlasModuleReady = resolve;
+        setTimeout(resolve, lead);
+      });
+      const firstPack = (id, params, hash, cold = false) => {
+        const aspect = innerWidth / innerHeight;
+        const wide = aspect > .57;
+        if (!boot || (wide && (!boot.wide || aspect < 1.25 || aspect > 16/9)) || (hash && hash !== '#daurada') ||
+            !window.DecompressionStream || !window.ReadableStream || !window.AbortController ||
+            (id !== null && (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id) || id === 'home'))) return;
+        const axes = ['x','z','h'];
+        let key = id ?? 'home';
+        if (axes.some(k => params.has(k))) {
+          const view = boot.views.find(v => v.id === id && axes.every(k => params.has(k) && v[k] === Number(params.get(k))));
+          if (!view) return;
+          key = 'views/' + view.key;
+        } else if (id !== null && boot.direct && !boot.direct.includes(id)) return;
+        // Una captura del visor amb la mateixa projecció cobreix l'espera.
+        // La càrrega interactiva no en depèn i es mesura per separat.
+        const opening = boot.opening;
+        if (cold && opening && !navigator.connection?.saveData &&
+            (opening.frames.includes(key) || (wide && opening.desktopFrames.includes(key)))) {
+          const image = new Image();
+          const phone = !wide && opening.portraitFrames.includes(key);
+          image.alt = '';
+          image.fetchPriority = 'high';
+          image.src = '/opening/' + (phone ? 'phone/' : '') + key + '.webp?v=' + opening.revision;
+          window.__opening = image;
+        }
+        if (wide) key = 'wide/' + key;
+        const revision = wide ? boot.wide : boot.revision;
+        const controller = new AbortController();
+        const response = (cold ? headStart : Promise.resolve()).then(async () => {
+          const timer = setTimeout(() => controller.abort(), 3500);
+          try {
+            return await fetch(boot.base + '/' + key + '.bin?v=' + revision, {
+              signal: controller.signal, cache: 'force-cache', priority: cold ? 'low' : 'high',
+            });
+          } catch { return null; }
+          finally { clearTimeout(timer); }
+        });
+        return { id, controller, response };
+      };
+      window.__firstPack = firstPack;
+      const placePath = location.pathname?.startsWith('/catalunya/');
+      if (placePath && !mapId) {
+        window.__atlasIndex = fetch('/atlas/search.json', {priority:'high'}).then(r => r.ok ? r.json() : null).catch(() => null);
+      } else {
+      window.__mapRequest = firstPack(mapId, query, location.hash, true);
+      // A Pages la capçalera es pot llegir mentre baixa el motor 3D.
+      const readFirst = /* EARLY_READER */ null;
+      if (readFirst && window.__mapRequest) {
+        const request = window.__mapRequest;
+        request.mapController = new AbortController();
+        request.early = readFirst(request, mapId, request.mapController.signal, buffer =>
+          new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      }
       if (mapId !== null) {
-        if (/^[a-z0-9][a-z0-9_-]{0,79}$/.test(mapId)) {
-          const link = document.createElement('link');
-          Object.assign(link, { rel: 'preload', as: 'fetch', crossOrigin: 'anonymous', href: '/atlas/' + mapId + '/current.json' });
-          document.head.append(link);
+        if (!window.__mapRequest && /^[a-z0-9][a-z0-9_-]{0,79}$/.test(mapId)) {
+          // Solapa els dos JSON encadenats amb l'arrencada de Three.js.
+          const base = '/atlas/' + mapId + '/';
+          const ready = fetch(base + 'current.json', { cache: 'no-cache' })
+            .then(r => r.ok ? r.json() : null)
+            .then(async pointer => {
+              if (!/^[a-f0-9]{64}$/.test(pointer?.version)) return null;
+              let meta = pointer.meta;
+              if (meta?.atlas?.id !== mapId || meta.atlas.schema !== 1) {
+                const gz = pointer.gz && typeof DecompressionStream !== 'undefined';
+                const r = await fetch(base + pointer.version + (gz ? '/map.json.gz' : '/map.json'), { cache: 'force-cache' });
+                if (!r.ok) return null;
+                const data = await r.arrayBuffer();
+                const bytes = new Uint8Array(data);
+                const compressed = gz && bytes[0] === 31 && bytes[1] === 139;
+                meta = compressed
+                  ? await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).json()
+                  : JSON.parse(new TextDecoder().decode(data));
+              }
+              if (meta.atlas?.schema !== 1 || meta.atlas.id !== mapId) return null;
+              const textures = new Map();
+              // Només les tres textures necessàries independentment de la càmera i la làmina.
+              for (const name of ['mask.webp', meta.atlas.surface ? 'surface.webp' : 'cover.webp',
+                  meta.atlas.crowns ? 'crowns.webp' : 'fx_r.webp']) {
+                textures.set(name, fetch(base + pointer.version + '/' + name, { cache: 'force-cache' })
+                  .then(r => r.ok ? r.blob() : null).catch(() => null));
+              }
+              return { version: pointer.version, meta, textures };
+            }).catch(() => null);
+          window.__atlasStart = { base, ready };
         }
         document.title = 'Atles municipal';
         document.querySelector('meta[name="description"]').content = document.title;
         document.querySelector('meta[name="apple-mobile-web-app-title"]').content = document.title;
         document.querySelector('link[rel="manifest"]').remove();
-      } else {
+      } else if (!window.__mapRequest) {
         for (const name of ['fx_r', 'fx_gb']) {
           const link = document.createElement('link');
           Object.assign(link, { rel: 'preload', as: 'fetch', crossOrigin: 'anonymous', href: '/data/' + name + '.webp?v=__DATA_V__' });
           document.head.append(link);
         }
+      }
       }
     </script>
     
@@ -43,8 +151,16 @@
     <style>
       /* pantalla de càrrega: el terme en peces de 2 km. Tot el que es mou són transform/opacity (ho anima el compositor
          encara que el fil principal estigui ocupat descomprimint i compilant) */
-      #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .7s ease, visibility 0s linear .7s; }
+      #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .26s ease, visibility 0s linear .26s; }
       #loader .lt-bg { position: absolute; inset: 0; background: #f2f0ea; }
+      #loader .opening { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+      #loader.show-map .lt-map, #loader.show-map .lt-feed, #loader.show-map .lt-smp { display:none; }
+      #loader.show-map .lt-c { top:max(16px,env(safe-area-inset-top)); width:auto; transform:translateX(-50%); }
+      #loader.show-map .lt-meta { margin:0; padding:8px 14px; background:#fffef3ed; border-radius:20px; flex-direction:row-reverse; gap:6px; }
+      #loader.show-map .lt-pct, #loader.show-map .lt-msg { font:500 13px/1.3 Inter,system-ui,sans-serif; padding:0; margin:0; filter:none; color:#1b1a17; }
+      #loader.show-map .lt-msg:empty { display:block; }
+      #loader.show-map .lt-msg:empty::after { content:'Carregant el mapa'; }
+      .ready #loader.show-map { transition:opacity .13s ease, visibility 0s linear .13s; }
       .ready #loader { opacity: 0; visibility: hidden; pointer-events: none; }
       #loader .lt-c { position: absolute; left: 50%; top: 50%; width: min(290px, 70vw); transform: translate(-50%, -54%); }
       #loader .lt-map { position: relative; aspect-ratio: 39 / 42; }
@@ -86,26 +202,35 @@
   </head>
   <body>
     <canvas id="scene"></canvas>
+    <script>
+      // El mateix context que reutilitza WebGLRenderer quan arriba el mòdul.
+      if (window.__mapRequest) document.getElementById('scene').getContext('webgl2', {alpha:true, powerPreference:'high-performance'});
+    </script>
 
     <nav id="dock" class="dock" aria-label="Municipis i làmines">
-      <button id="search-toggle" class="plate" aria-label="Cerca un municipi" title="Cerca un municipi" aria-haspopup="dialog" aria-controls="map-search">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M10 1a9 9 0 1 0 5.2 16.35l5.65 5.65L23 20.85l-5.65-5.65A9 9 0 0 0 10 1m0 3a6 6 0 1 1 0 12 6 6 0 1 1 0-12"/></svg>
-      </button>
-      <span class="dock-divider" aria-hidden="true"></span>
-    </nav>
-
-    <dialog id="map-search" aria-label="Cerca un municipi">
-      <div class="search-field">
-        <input id="municipality" type="search" placeholder="Cerca un municipi" aria-label="Cerca un municipi"
-          role="combobox" aria-autocomplete="list" aria-controls="municipalities" aria-expanded="false"
-          autocomplete="off" spellcheck="false" enterkeyhint="go" autofocus />
-        <button id="search-close" aria-label="Tanca la cerca">
-          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+      <div class="dock-actions">
+        <button id="search-toggle" class="plate" aria-label="Cerca un municipi" title="Cerca un municipi" aria-expanded="false" aria-controls="map-search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M10 1a9 9 0 1 0 5.2 16.35l5.65 5.65L23 20.85l-5.65-5.65A9 9 0 0 0 10 1m0 3a6 6 0 1 1 0 12 6 6 0 1 1 0-12"/></svg>
         </button>
+        <span class="dock-divider" aria-hidden="true"></span>
       </div>
-      <div id="municipalities" role="listbox" aria-label="Municipis"></div>
-      <p role="status"></p>
-    </dialog>
+      <section id="map-search" inert aria-label="Cerca un municipi">
+        <div class="place-actions">
+          <button type="button" id="star-place" aria-pressed="false"></button>
+          <button type="button" id="share-place">Copia l’enllaç</button>
+        </div>
+        <div id="municipalities" role="listbox" aria-label="Municipis"></div>
+        <p role="status"></p>
+        <div class="search-field">
+          <input id="municipality" type="search" placeholder="Cerca un municipi" aria-label="Cerca un municipi"
+            role="combobox" aria-autocomplete="list" aria-controls="municipalities" aria-expanded="false"
+            autocomplete="off" spellcheck="false" enterkeyhint="go" />
+          <button id="search-close" aria-label="Tanca la cerca">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19" fill="none" stroke="currentColor" stroke-width="2.5"/></svg>
+          </button>
+        </div>
+      </section>
+    </nav>
 
     <nav class="styles" aria-label="Estils del mapa">
       <button id="prev" class="arrow" aria-label="Estil anterior">&#8249;</button>
@@ -161,7 +286,22 @@
       // 9 = 441 m), '.' és fora del terme. Es parteix en peces de 2 km, que s'encenen a mesura que avança la càrrega.
       (() => {
         const L = document.getElementById('loader'), map = L.querySelector('.lt-map'), cur = L.querySelector('.lt-cur');
-        if (new URLSearchParams(location.search).has('map')) {
+        window.__showOpening = () => {
+        const image = window.__opening;
+        if (image) {
+          delete window.__opening;
+          image.decode().then(() => {
+            if (document.body.classList.contains('ready')) return;
+            image.className = 'opening';
+            L.querySelector('.lt-bg').append(image);
+            L.classList.add('show-map');
+            performance.mark('map-preview');
+          }).catch(() => {});
+        }
+        };
+        const preview = window.__opening;
+        window.__showOpening();
+        if (location.pathname.startsWith('/catalunya/') || new URLSearchParams(location.search).has('map') || preview) {
           map.remove();
           L.querySelector('.lt-meta').setAttribute('aria-label', 'Carregant el mapa');
           window.__loader = { set(p) { L.querySelector('.lt-pct').textContent = Math.round(p * 100) + ' %'; } };

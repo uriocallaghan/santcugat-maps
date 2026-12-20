@@ -8,6 +8,7 @@ export default {
   sub: 'El sol surt per llevant i la rosada encara brilla a l\'ombra',
   ui: 'light',
   bg: '#e6e6df',
+  sea: ['#c0c6b8', '#314046'], // arran de costa i mar endins
   sun: [80, 12, '#ffdfae', 2.2],
   amb: ['#8ca2c8', 0.64],
   cls: {

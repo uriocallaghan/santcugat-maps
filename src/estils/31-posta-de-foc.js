@@ -17,6 +17,7 @@ export default {
   sub: 'L\'últim sol de juny encén les teulades i la resta s\'enfonsa en violeta',
   ui: 'dark',
   bg: '#2a2436',
+  sea: ['#aaa7a4', '#30343f'], // arran de costa i mar endins
   sun: SUN,
   amb: AMB,
   shadow: 1,

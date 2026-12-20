@@ -23,8 +23,8 @@ function roofMesh(bytes) {
 }
 
 // La capa plana i els volums antics també poden venir directament com a malla.
-export async function decodeTile({ buf, qmax }) {
-  if (isCmdTile(buf)) return decodeCmds(buf, qmax);
+export async function decodeTile({ buf, qmax, water }, emit) {
+  if (isCmdTile(buf)) return decodeCmds(buf, qmax, null, water);
   await MeshoptDecoder.ready;
   const magic = new DataView(buf).getUint32(0, true);
   if (magic === 0x31445243) return roofMesh(new Uint8Array(buf, 4)); // CRD1
@@ -32,7 +32,7 @@ export async function decodeTile({ buf, qmax }) {
     // CBL1 i CRD2 combinen ordres i una malla opcional.
     const [, commandLength, meshLength] = new Uint32Array(buf, 0, 3);
     const mesh = meshLength ? roofMesh(new Uint8Array(buf, 12 + commandLength, meshLength)) : null;
-    return magic === 0x32445243 ? rdTile(buf, mesh) : buildTile(buf, mesh);
+    return magic === 0x32445243 ? rdTile(buf, mesh) : buildTile(buf, mesh, emit);
   }
   return unpack(new Uint8Array(buf));
 }

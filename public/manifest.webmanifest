@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Sant Cugat des de dalt",
-  "short_name": "Sant Cugat",
-  "description": "Sant Cugat del Vallès i Collserola vistos des de dalt, reconstruïts a partir de dades obertes.",
+  "name": "Atles de Catalunya",
+  "short_name": "Atles Catalunya",
+  "description": "Explora els 947 municipis de Catalunya en un mapa 3D interactiu. Descobreix els carrers, els edificis i el relleu reconstruïts amb dades obertes.",
   "lang": "ca",
   "start_url": "/",
   "scope": "/",

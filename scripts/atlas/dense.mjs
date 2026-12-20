@@ -9,7 +9,7 @@ import { QX } from '../../src/flatgen.js';
 import { unpack, decodeTile } from '../../src/decode.js';
 import { packMesh } from '../pack-mesh.mjs';
 
-function components({ v, idx }, cell) {
+function components({ v, idx }, cell, partition) {
   const count = v.length / 12;
   const parent = Uint32Array.from({ length: count }, (_, i) => i);
   function root(i) {
@@ -32,6 +32,18 @@ function components({ v, idx }, cell) {
     parent[root(idx[i + 1])] = a;
     parent[root(idx[i + 2])] = a;
   }
+  const boxes = new Map();
+  if (partition) {
+    for (const vertex of idx) {
+      const id = root(vertex), k = vertex * 12;
+      const x = data.getUint16(k, true) + v[k + 10] * 65536;
+      const z = data.getUint16(k + 4, true) + v[k + 11] * 65536;
+      if (!boxes.has(id)) boxes.set(id, [x, z, x, z]);
+      const box = boxes.get(id);
+      box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], z);
+      box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], z);
+    }
+  }
   const groups = new Map();
   for (let i = 0; i < idx.length; i += 3) {
     const id = root(idx[i]);
@@ -40,7 +52,7 @@ function components({ v, idx }, cell) {
       const k = id * 12;
       const x = data.getUint16(k, true) + v[k + 10] * 65536;
       const z = data.getUint16(k + 4, true) + v[k + 11] * 65536;
-      group = cell(x, z);
+      group = partition ? cell(...boxes.get(id)) : cell(x, z);
       groups.set(id, group);
     }
     for (let j = i; j < i + 3; j++) {
@@ -51,8 +63,8 @@ function components({ v, idx }, cell) {
   }
 }
 
-export async function splitDense(tile, bytes) {
-  if (tile.n < 210000) return;
+export async function splitDense(tile, bytes, partition, force = false) {
+  if (!partition && !force && tile.n < 210000) return;
   const raw = gunzipSync(bytes);
   const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
   if (!isBldTile(buf)) return;
@@ -60,16 +72,20 @@ export async function splitDense(tile, bytes) {
   const [, length, meshLength] = new Uint32Array(buf, 0, 3);
   const step = tile.n > 900000 ? 350 : 600;
   const cells = new Map();
-  function cell(x, z) {
-    const key = Math.floor(x / QX / step) + ':' + Math.floor(z / QX / step);
+  function cell(x, z, right, bottom) {
+    const key = partition ? partition(x, z, right, bottom) : Math.floor(x / QX / step) + ':' + Math.floor(z / QX / step);
     if (!cells.has(key)) cells.set(key, { commands: [], local: new Map(), indices: [] });
     return cells.get(key);
   }
   decodeBld(new Uint8Array(buf, 12, length), null, (_, R, yTop, col, mode, yCap) => {
-    cell(...R[0][0]).commands.push({ R, yTop, col, mode, yCap });
+    let [l, t] = R[0][0], r = l, b = t;
+    if (partition) for (const ring of R) for (const [x, z] of ring) {
+      l = Math.min(l, x); t = Math.min(t, z); r = Math.max(r, x); b = Math.max(b, z);
+    }
+    cell(l, t, r, b).commands.push({ R, yTop, col, mode, yCap });
   });
   const mesh = meshLength && unpack(new Uint8Array(buf, 12 + length, meshLength));
-  if (mesh) components(mesh, cell);
+  if (mesh) components(mesh, cell, partition);
   if (cells.size < 2) return;
 
   const parts = [];
@@ -92,7 +108,7 @@ export async function splitDense(tile, bytes) {
       height = Math.max(height, data.getUint16(k + 2, true) * 400 / 65535);
     }
     const meta = {
-      f: tile.f.slice(0, -4) + '_' + parts.length + '.bin',
+      f: tile.f.slice(0, -4) + (partition ? '_v' : '_') + parts.length + '.bin',
       x: Math.round((x0 + x1) / 2), z: Math.round((z0 + z1) / 2),
       r: Math.ceil(Math.hypot(x1 - x0, z1 - z0) / 2) + 1,
       h: Math.ceil(height), n: idx.length,

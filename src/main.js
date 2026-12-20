@@ -1,23 +1,55 @@
+import { createRivers } from './rivers.js';
+import FlatWorker from './flat-worker.js?worker&inline';
+import { focusCovers, covers } from './focus.js';
 import * as THREE from 'three';
 import { createPost, OPT } from './post.js';
-import { createTraffic } from './traffic.js';
+import { slug } from './places.js';
 import { setupMapSearch, mapUrl } from './map-search.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
 import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
 
-import { redChannel } from './red-channel.js';
+import { redChannel, supportsRedBitmap } from './red-channel.js';
+import { tileQueue } from './tile-queue.js';
 import { batchBuildings } from './building-batches.js';
 import { openMap, atlasRoot } from './map-data.js';
+import { seesSea, loadCoast, paintSea } from './mar.js';
 import { halfH, tileWindow, initialCamera, clampCamera, maxHeight, DETAIL_SHOW } from './tile-window.js';
 
-const initialId = new URLSearchParams(location.search).get('map');
+window.__atlasModuleReady?.();
+delete window.__atlasModuleReady;
+performance.mark('map-module');
+let initialId = new URLSearchParams(location.search).get('map');
+if (window.__atlasIndex) {
+  const path = location.pathname.split('/')[2];
+  const map = (await window.__atlasIndex)?.find(m => slug(m.name) === path);
+  if (!map) {
+    document.querySelector('#loader .lt-msg').textContent = 'No s’ha trobat el municipi. Torna a la portada.';
+    const home = document.createElement('a');
+    home.href = '/'; home.textContent = 'Obre l’atles';
+    document.querySelector('#loader .lt-meta').append(home);
+    throw Error('Municipi desconegut');
+  }
+  initialId = map.id;
+  window.__mapRequest = window.__firstPack?.(initialId,new URLSearchParams(location.search),location.hash,true);
+  window.__showOpening?.();
+}
+history.replaceState({map:initialId},'');
 let running = false;
-setupMapSearch(atlasRoot, () => running ? active.id : initialId, url => {
-  if (running) navigate(url, true);
-  else location.assign(url);
-});
+let anticipated;
+function anticipateMap(url) {
+  anticipated?.request.controller.abort();
+  anticipated = null;
+  if (!running || !url || navigator.connection?.saveData || document.hidden) return;
+  const request = window.__firstPack?.(url.searchParams.get('map'), url.searchParams, url.hash);
+  if (request) anticipated = { href: url.href, aspect: innerWidth / innerHeight, request };
+}
+setupMapSearch(atlasRoot, () => running ? active.id : initialId, (url, permanent) => {
+  if (running) navigate(url, true, permanent);
+  else location.assign(permanent);
+}, anticipateMap, () => running ? view : null);
 document.body.classList.add('search-enabled');
-let firstMap = openMap(initialId);
+let firstMap = openMap(initialId, window.__mapRequest?.mapController, window.__mapRequest);
+delete window.__mapRequest;
 const canvas = document.getElementById('scene');
 // mida del llenç (o finestra), mai zero: una pestanya que es carrega amagada o una finestra minimitzada donen 0 × 0, i la
 // relació d'aspecte (0 / 0 = NaN) deixava la càmera i el zoom en NaN per sempre
@@ -26,6 +58,7 @@ const isMobile = matchMedia('(pointer: coarse)').matches || VW() < 700;
 
 // ---------- Renderer i càmera zenital ----------
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
+const directRed = supportsRedBitmap(renderer.getContext());
 // resolució per pressupost de píxels: nítid en pantalles petites, lleuger en les grans
 // (en un portàtil Retina, 2,1 M de píxels feien dibuixar a ~1,2× i el navegador ho estirava a 2×: d'aquí el desenfocament)
 // Al mòbil, la resolució real de la pantalla (un iPhone és 3×: abans es limitava a 2× i el navegador ho estirava, i
@@ -79,6 +112,58 @@ setSun(238, 40);
 const loadFailed = () => { if (!document.body.classList.contains('ready')) document.querySelector('#loader .lt-msg').textContent = "No s'ha pogut carregar el mapa. Torna a carregar la pàgina."; };
 addEventListener('unhandledrejection', loadFailed);
 addEventListener('error', loadFailed);
+const flatWorkers = [], flatWait = new Map();
+let flatSeq = 0;
+function decoder(index) {
+  if (!flatWorkers[index]) {
+    const worker = new FlatWorker();
+    worker.onmessage = ({ data }) => {
+      const job = flatWait.get(data.id);
+      if (!job) return;
+      job.cleanup();
+      if (data.err) job.reject(new Error(data.err));
+      else job.resolve(data);
+    };
+    worker.onerror = worker.onmessageerror = event => {
+      worker.terminate();
+      flatWorkers[index] = null;
+      for (const job of flatWait.values()) {
+        if (job.worker !== worker) continue;
+        job.cleanup();
+        job.reject(new Error(event.message));
+      }
+    };
+    flatWorkers[index] = worker;
+  }
+  return flatWorkers[index];
+}
+function workerDecode(source, buf, options) {
+  const id = ++flatSeq;
+  const worker = decoder(id % (isMobile ? 2 : 3));
+  const { signal } = source;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      flatWait.delete(id);
+      signal.removeEventListener('abort', cancel);
+    };
+    const cancel = () => {
+      cleanup();
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    flatWait.set(id, { resolve, reject, worker, cleanup });
+    try {
+      worker.postMessage({ id, buf, ...options }, [buf]);
+    } catch (err) {
+      cleanup();
+      reject(err);
+    }
+  });
+}
+
+// Escalfa el primer descodificador mentre arriben les dades.
+decoder(1);
 let active = await firstMap;
 performance.mark('map-metadata');
 firstMap = null;
@@ -131,6 +216,9 @@ function paletteTexture() {
   meta.palette.forEach(([role, value], i) => {
     data[i * 4] = role;
     data[i * 4 + 1] = value ?? 1;
+    // Desempat de coplanars, independent de l'ordre d'arribada de les peces.
+    const name = meta.roles[role];
+    data[i * 4 + 2] = name?.startsWith('marking') ? 2 : name === 'cycleway' ? 1 : 0;
   });
   const texture = new THREE.DataTexture(data, data.length / 4, 1, THREE.RGBAFormat, THREE.FloatType);
   texture.needsUpdate = true;
@@ -157,7 +245,7 @@ const shared = {
   uShadowMap: { value: shadowRT.depthTexture },
   uShadowM: { value: shadowM },
   uShadowSoft: { value: new THREE.Vector2(1 / SM, 1 / SM) },
-  uShadowBias: { value: 0.0002 },
+  uShadowBias: { value: 0.0002 }, uShadowTexel: { value: 1 },
   uShadowFade: { value: 1 },
   uShadowWin: { value: new THREE.Vector4(0, 0, 1, 1) },
   uLightVP: { value: lightVP },
@@ -170,7 +258,7 @@ const shared = {
   uGrain: { value: 1 }, uLush: { value: 0 }, uHill: { value: 1 }, uAO: { value: 0.7 },
   uContour: { value: 0 }, uContourStep: { value: 10 }, uContourCol: { value: new THREE.Color() },
   uClassEdge: { value: 0 }, uClassEdgeCol: { value: new THREE.Color() },
-  uCoverPx: { value: meta.px }, uHeightPx: { value: 1 },
+  uCrowns: { value: !!meta.atlas?.crowns }, uCoverPx: { value: meta.px }, uHeightPx: { value: 1 },
   // arbres
   uTreeA: { value: new THREE.Color() }, uTreeB: { value: new THREE.Color() }, uTreeC: { value: new THREE.Color() },
   uTreeFlat: { value: 0 }, uTreeShadow: { value: 1 }, uTreeOn: { value: 1 }, uTreeScale: { value: 1 },
@@ -307,27 +395,52 @@ async function loadTexture(source, name, exact = false) {
 async function loadTextureR(source, name, exact = false) {
   const img = await source.bitmap(name);
   const W = img.width, H = img.height;
-  let r;
-  if (typeof OffscreenCanvas !== 'undefined' && !source.canvasFallback) {
-    try {
-      const result = await workerDecode(source, img, { red: true });
-      r = result.pixels;
-    } catch (error) {
+  let t;
+  const direct = await directRed;
+  if (source.signal.aborted) { img.close(); throw source.signal.reason; }
+  if (direct) {
+    t = new THREE.Texture(img);
+    t.format = THREE.RedFormat;
+    t.flipY = false;
+    t.generateMipmaps = false;
+    // Si es cancel·la el canvi de municipi abans del primer dibuix, també cal tancar el bitmap.
+    const release = () => {
+      source.signal.removeEventListener('abort', release);
+      t.removeEventListener('dispose', release);
+      t.onUpdate = null;
       img.close();
-      if (source.signal.aborted) throw error;
-      source.canvasFallback = true;
-      return loadTextureR(source, name, exact);
-    }
+    };
+    source.signal.addEventListener('abort', release, { once: true });
+    t.addEventListener('dispose', release);
+    t.onUpdate = release;
   } else {
-    r = redChannel(img, document.createElement('canvas'));
+    let r;
+    if (typeof OffscreenCanvas !== 'undefined' && !source.canvasFallback) {
+      try {
+        const result = await workerDecode(source, img, { red: true });
+        r = result.pixels;
+      } catch (error) {
+        img.close();
+        if (source.signal.aborted) throw error;
+        source.canvasFallback = true;
+        return loadTextureR(source, name, exact);
+      }
+    } else {
+      r = redChannel(img, document.createElement('canvas'));
+    }
+    t = new THREE.DataTexture(r, W, H, THREE.RedFormat, THREE.UnsignedByteType);
   }
-  const t = new THREE.DataTexture(r, W, H, THREE.RedFormat, THREE.UnsignedByteType);
   t.unpackAlignment = 1;
+  t.userData.width = W; t.userData.height = H; // el bitmap es tanca en pujar-lo
   t.colorSpace = THREE.NoColorSpace;
   if (exact) t.minFilter = t.magFilter = THREE.NearestFilter;
   else { t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); }
   t.needsUpdate = true;
-  if (source === active) bump(0.12);
+  if (source === active) {
+    // Solapa la pujada inicial amb la descodificació de les peces visibles.
+    if (direct && !running) renderer.initTexture(t);
+    bump(0.12);
+  }
   return t;
 }
 // un cop a la GPU, la còpia a la memòria de JavaScript ja no serveix (si es perd el context es torna a carregar la
@@ -386,36 +499,36 @@ function loadLamps(source) {
   }).catch(() => { source.lampsRequested = false; });
 }
 // fx en dues parts: R (densitat d'arbres, sense pèrdua) i G/B (relleu i oclusió, amb pèrdua). Es combinen a la GPU.
-function focusCovers(source, cameraView, aspect) {
-  const { size, px, atlas } = source.meta;
-  if (!atlas?.focus) return false;
-  const { left, top, width, height } = atlas.focus;
-  const scale = px / size;
-  const x = cameraView.x * scale, y = cameraView.z * scale;
-  const hh = halfH * cameraView.h * scale;
-  const margin = Math.max(48, 240 * scale);
-  return (left === 0 || x - hh * aspect >= left + margin) &&
-    (top === 0 || y - hh >= top + margin) &&
-    (left + width === px || x + hh * aspect <= left + width - margin) &&
-    (top + height === px || y + hh <= top + height - margin);
-}
-
 async function loadFx(source, focus = false) {
-  let r, gb;
-  try {
-    [r, gb] = await Promise.all([loadTexture(source, 'fx_r.webp', true), loadTexture(source, focus ? 'focus.webp' : 'fx_gb.webp', true)]);
-  } catch (error) {
-    if (focus && !source.signal.aborted) return loadFx(source);
-    if (source.meta.atlas?.compact || source.signal.aborted) throw error;
+  // Si només el relleu era parcial, R i A ja contenen els dos canals
+  // complets de vegetació. Una finestra de ràster sí que obliga a renovar-los.
+  const reuse = !focus && source.focused && !source.rasterWindow && source.fxTarget;
+  const [trees, relief] = await Promise.allSettled([
+    reuse ? null : loadTexture(source, source.meta.atlas?.crowns ? 'crowns.webp' : 'fx_r.webp', true),
+    loadTexture(source, focus ? 'focus.webp' : 'fx_gb.webp', true),
+  ]);
+  const r = trees.value, gb = relief.value;
+  function releaseInputs() {
+    for (const t of [r, gb]) {
+      if (!t) continue;
+      t.dispose();
+      t.image.close();
+    }
+  }
+  if (trees.status === 'rejected' || relief.status === 'rejected' || source.signal.aborted) {
+    releaseInputs();
+    source.signal.throwIfAborted();
+    if (focus) return loadFx(source);
+    if (source.meta.atlas?.compact) throw trees.reason ?? relief.reason;
     return loadTexture(source, 'fx.webp');
   }
-  const w = r.image.width, h = r.image.height;
+  const { width: w, height: h } = reuse || r.image;
   const rt = new THREE.WebGLRenderTarget(w, h, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
   rt.texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
   const rect = source.meta.atlas?.focus;
   const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
     uniforms: {
-      a: { value: r }, b: { value: gb },
+      a: { value: r }, b: { value: gb }, oldFx: { value: source.fxTarget?.texture },
       crop: { value: rect && new THREE.Vector4(rect.left, rect.top, rect.width, rect.height) },
       small: { value: rect?.small },
     }, depthTest: false, depthWrite: false,
@@ -431,69 +544,42 @@ async function loadFx(source, focus = false) {
         bool inside = all(greaterThanEqual(p, vec2(0.))) && all(lessThan(p, crop.zw));
         vec2 at = inside ? vec2(p.x, float(textureSize(b, 0).y - 1) - p.y)
                          : floor(gl_FragCoord.xy * small / vec2(size));
-        gl_FragColor = vec4(texelFetch(a, pixel, 0).r, texelFetch(b, ivec2(at), 0).gb, 1.);
-      }` : 'uniform sampler2D a, b; varying vec2 u; void main(){ gl_FragColor = vec4(texture2D(a, u).r, texture2D(b, u).gb, 1.); }',
+        gl_FragColor = vec4(texelFetch(a, pixel, 0).r, texelFetch(b, ivec2(at), 0).gb, texelFetch(a, pixel, 0).g);
+      }` : source.focused ? `
+      uniform sampler2D a, b, oldFx;
+      uniform vec4 crop;
+      varying vec2 u;
+      void main() {
+        vec2 p = vec2(gl_FragCoord.x, float(textureSize(oldFx, 0).y) - gl_FragCoord.y) - crop.xy;
+        vec2 edge = min(p, crop.zw - p);
+        float keep = smoothstep(0., 32., min(edge.x, edge.y));
+        vec2 trees = ${reuse ? 'texelFetch(oldFx, ivec2(gl_FragCoord.xy), 0).ra' : 'texture2D(a, u).rg'};
+        gl_FragColor = vec4(trees.r, mix(texture2D(b, u).gb, texture2D(oldFx, u).gb, keep), trees.g);
+      }` : 'uniform sampler2D a, b; varying vec2 u; void main(){ gl_FragColor = vec4(texture2D(a, u).r, texture2D(b, u).gb, texture2D(a, u).g); }',
   }));
   const sc = new THREE.Scene(); sc.add(q);
-  renderer.setRenderTarget(rt); renderer.render(sc, new THREE.Camera()); renderer.setRenderTarget(null);
-  r.dispose(); gb.dispose(); q.geometry.dispose(); q.material.dispose();
-  r.image.close(); gb.image.close();
+  try {
+    renderer.setRenderTarget(rt);
+    renderer.render(sc, new THREE.Camera());
+  } catch (error) {
+    rt.dispose();
+    throw error;
+  } finally {
+    renderer.setRenderTarget(null);
+    releaseInputs();
+    q.geometry.dispose();
+    q.material.dispose();
+  }
   if (source.signal.aborted) rt.dispose();
   else {
-    source.signal.addEventListener('abort', () => rt.dispose(), { once: true });
+    const dispose = () => rt.dispose();
+    source.signal.addEventListener('abort', dispose, { once: true });
+    rt.addEventListener('dispose', () => source.signal.removeEventListener('abort', dispose));
     source.fxTarget = rt;
     source.focused = focus;
   }
   return rt.texture;
 }
-const flatWorkers = [], flatWait = new Map();
-let flatSeq = 0;
-function workerDecode(source, buf, options) {
-  const id = ++flatSeq;
-  const index = id % (isMobile ? 2 : 3);
-  if (!flatWorkers[index]) {
-    const worker = new Worker(new URL('./flat-worker.js', import.meta.url), { type: 'module' });
-    worker.onmessage = ({ data }) => {
-      const job = flatWait.get(data.id);
-      if (!job) return;
-      job.cleanup();
-      if (data.err) job.reject(new Error(data.err));
-      else job.resolve(data);
-    };
-    worker.onerror = worker.onmessageerror = event => {
-      worker.terminate();
-      flatWorkers[index] = null;
-      for (const job of flatWait.values()) {
-        if (job.worker !== worker) continue;
-        job.cleanup();
-        job.reject(new Error(event.message));
-      }
-    };
-    flatWorkers[index] = worker;
-  }
-  const worker = flatWorkers[index];
-  const { signal } = source;
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      flatWait.delete(id);
-      signal.removeEventListener('abort', cancel);
-    };
-    const cancel = () => {
-      cleanup();
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', cancel, { once: true });
-    flatWait.set(id, { resolve, reject, worker, cleanup });
-    try {
-      worker.postMessage({ id, buf, ...options }, [buf]);
-    } catch (err) {
-      cleanup();
-      reject(err);
-    }
-  });
-}
-
 function styleIndex(hash) {
   const idx = STYLES.findIndex(st => st.id === hash.slice(1));
   return idx >= 0 ? idx : Math.max(0, STYLES.findIndex(st => st.id === 'daurada'));
@@ -504,13 +590,15 @@ async function decode(source, tile) {
   if (source.signal.aborted) throw source.signal.reason;
   const qmax = Math.ceil(source.meta.size / 500) * 65536 - 1;
   const stride = source.blocks.has(tile) || source.roofs.has(tile) ? 12 : 8;
-  const result = await workerDecode(source, buf, { qmax, stride });
+  const water = stride === 8 && !tile.d ? source.water : null;
+  const result = await workerDecode(source, buf, { qmax, stride, water });
   source.decodeMs += result.decodeMs;
   return result;
 }
 
 // Cada petició i cada descodificació pertanyen a un únic paquet immutable.
 async function prepare(source, url) {
+  source.water = source.meta.palette.flatMap(([role], i) => source.meta.roles[role] === 'water' ? [i] : []);
   const { flatTiles = [], chunks, roofChunks = [] } = source.meta;
   const aspect = VW() / VH();
   const start = initialCamera(source.meta, url.searchParams, aspect);
@@ -525,16 +613,33 @@ async function prepare(source, url) {
   source.decodeMs = source.uploadMs = 0;
   source.resident = new Map();
   source.bytes = 0;
-  source.busy = source.failures = 0;
+  source.failures = 0;
   const tiles = visible(start.h < detailHeight() ? source.withDetail : source.base);
   // Descodifiquem mentre es baixen les textures. Les cobertes fines es demanen en apropar-se.
   async function firstTiles() {
     const meshes = [];
     let next = 0;
+    // Diversos descodificadors poden esperar el mateix fitxer. Solapa les
+    // descàrregues dels grups que ja sabem que calen a la primera vista.
+    const groups = [...new Set(tiles.filter(t => t.pack && !source.hasStart(t.f)).map(t => t.pack[0]))];
+    // El paquet inicial pot haver ocupat els primers descodificadors.
+    // En pantalles més amples, inicia també els grups laterals necessaris.
+    for (const group of groups.slice(0, 4)) source.prefetchGroup(group);
+    let upcoming = 0;
+    function anticipate(tile) {
+      if (tile.pack && tile.pack[0] === groups[upcoming]) {
+        upcoming++;
+        for (let i = upcoming; i < Math.min(groups.length, upcoming + 3); i++) {
+          source.prefetchGroup(groups[i]);
+        }
+      }
+    }
     async function worker() {
       while (next < tiles.length) {
         const tile = tiles[next++];
-        const geometry = await decode(source, tile);
+        const loading = decode(source, tile);
+        anticipate(tile);
+        const geometry = await loading;
         meshes.push({ tile, geometry });
         source.asked.add(tile.f);
         if (source === active) bump(0.42 / tiles.length);
@@ -543,15 +648,26 @@ async function prepare(source, url) {
     await Promise.all(Array.from({ length: isMobile ? 4 : 6 }, worker));
     return batchBuildings(meshes, source.blocks);
   }
+  // La costa es demana de seguida, en paral·lel amb el paquet. Si fa tard, el mapa no l'espera.
+  const sea = seesSea(source.meta) ? loadCoast().catch(() => null) : null;
   const [cover, fx, mask, meshes] = await Promise.all([
-    loadTextureR(source, 'cover.webp', true), loadFx(source, focusCovers(source, start, aspect)), loadTextureR(source, 'mask.webp'), firstTiles(),
+    loadTextureR(source, source.meta.atlas?.surface ? 'surface.webp' : 'cover.webp', true), loadFx(source, focusCovers(source, start, aspect)), loadTextureR(source, 'mask.webp'), firstTiles(),
   ]);
+  if (sea) {
+    const fill = (rings) => {
+      if (rings && !source.signal.aborted && !source.sea) source.sea = paintSea(renderer, mask, rings, source.meta);
+      return source.sea;
+    };
+    const late = Symbol(), rings = await Promise.race([sea, new Promise((r) => setTimeout(r, 400, late))]);
+    if (rings !== late) fill(rings);
+    else sea.then((r) => { if (fill(r) && source === active) { post.uniforms.uSea.value = 1; post.resetHistory(); touch(); } });
+  }
+  source.signal.throwIfAborted();
   return { cover, fx, mask, meshes, start };
 }
 
-let first = await prepare(active, new URL(location.href));
-performance.mark('map-data', { detail: { decodeMs: active.decodeMs, inflateMs: active.inflateMs, packedBytes: active.packedBytes } });
-let { cover, fx, mask } = first;
+let preparing = prepare(active, new URL(location.href));
+const post = createPost(renderer, shared);
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
 function makePlane() {
@@ -589,7 +705,7 @@ function ensureHeight() {
     touch();
   }).catch(() => { if (source === active) heightLoading = false; });
 }
-const groundUniforms = { ...shared, uCover: { value: cover }, uFx: { value: fx }, uHeight: heightTex, uMask: { value: mask } };
+const groundUniforms = { ...shared, uWaterAlpha: { value: false }, uCover: { value: null }, uFx: { value: null }, uHeight: heightTex, uMask: { value: null } };
 treeHMat.uniforms = groundUniforms; // la passada prèvia necessita la densitat d'arbres (uFx), com el shader dels arbres
 // escena paral·lela per a la passada d'informació (mateixes geometries, materials que escriuen dades)
 const infoScene = new THREE.Scene();
@@ -639,20 +755,28 @@ const flatInfoMat = new THREE.ShaderMaterial({ vertexShader: flatInfoVert, fragm
 const detailMeshes = [];
 let detailShown = false;
 
-// Pujades a la GPU repartides: les peces que arriben (edificis, cobertes, capa plana) s'afegeixen i es pugen d'una en
-// una per fotograma (tres si el mapa és quiet). Abans en podien arribar tres alhora al mateix fotograma i, amb el mapa
-// d'ombres sencer que es tornava a dibuixar per cadascuna, eren salts de 50 a 380 ms en fer zoom.
-// Mentre es toca el mapa només es puja (com a molt una per fotograma) la que ja és a la vista i es veu (el detall de
-// cobertes, si és encès); la resta (peces de fora de la vista, cobertes per a més endavant) espera una pausa.
+// En moviment, una pujada visible per fotograma. En repòs, un pressupost de temps.
+// Limitem també la geometria descodificada que espera la GPU.
+let queuedBytes = 0;
 const uploadQ = [];
 let loopOn = false; // (abans de començar el bucle, durant la càrrega, es fa tot de seguida)
-// fn: afegeix i puja la peça; x, z, r: on és; layer: 'roof' / 'detail' (capes que només es veuen de prop)
-const enqueue = (fn, x, z, r, layer = '') => { if (loopOn) { uploadQ.push({ fn, x, z, r, layer }); dirty = true; } else fn(); };
+function enqueue(tile, bytes, fn, layer = '') {
+  if (!loopOn) return fn();
+  queuedBytes += bytes;
+  uploadQ.push({ tile, bytes, fn, layer });
+}
+function takeUpload(index) {
+  const [item] = uploadQ.splice(index, 1);
+  queuedBytes -= item.bytes;
+  return item;
+}
 function drainUploads(busy) {
-  if (!busy) { uploadQ.shift().fn(); return; }
+  if (!busy) { takeUpload(0).fn(); return; }
   const hw = halfH * view.h * camera.aspect * 1.2, hh = halfH * view.h * 1.2;
-  const k = uploadQ.findIndex((u) => (u.layer === 'roof' ? roofOn : u.layer === 'detail' ? detailShown : true) && Math.abs(u.x - view.x) < hw + u.r && Math.abs(u.z - view.z) < hh + u.r);
-  if (k >= 0) uploadQ.splice(k, 1)[0].fn();
+  const k = uploadQ.findIndex(({ tile, layer }) =>
+    (layer !== 'detail' || detailShown) &&
+    Math.abs(tile.x - view.x) < hw + tile.r && Math.abs(tile.z - view.z) < hh + tile.r);
+  if (k >= 0) takeUpload(k).fn();
 }
 // Pressupost tou: les peces visibles i els seus projectors d'ombra
 // tenen prioritat sobre el límit, encara que un sol enquadrament el superi.
@@ -681,7 +805,8 @@ function trimGeometry(source, layers, select) {
     touch();
   }
 }
-function addFlatTile(t, { v, idx }) {
+const rivers = createRivers(renderer);
+function addFlatTile(t, { v, idx, flow, triangles }) {
   ev(t.d ? 'flatD' : 'flat');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 8);
@@ -697,17 +822,20 @@ function addFlatTile(t, { v, idx }) {
   // informació del que té a sota, sigui carrer o sòl (el sòl no s'ombreja a sota de les vies de la capa base)
   m.renderOrder = t.d ? 1.5 : 0; im.renderOrder = 2;
   m.layers.set(PLANAR); im.layers.set(PLANAR);
-  enqueue(() => {
-    retain(t, v.byteLength + idx.byteLength, m, im);
+  const bytes = v.byteLength + idx.byteLength + (flow ? flow.byteLength + triangles.byteLength : 0);
+  enqueue(t, bytes, () => {
+    rivers.add(geo, flow, triangles);
+    retain(t, bytes, m, im);
     scene.add(m); infoScene.add(im);
     if (t.d) { m.visible = im.visible = detailShown; detailMeshes.push({ t, m, im }); }
     // puja la geometria a la GPU ara (i no al primer fotograma que es veu, que s'aturava)
     // (les primeres peces arriben abans que existeixi la textura d'escalfament: aquelles no cal escalfar-les)
     if (loopOn) { const v = m.visible; m.visible = true; warm(m); m.visible = v; }
     touch();
-  }, t.x, t.z, t.r, t.d ? 'detail' : '');
+  }, t.d ? 'detail' : '');
 }
 // arbres per sobre dels carrers (els de carrer tapen la calçada)
+let treeColorMat;
 {
   // (just per davant de la capa plana: els arbres de carrer tapen la calçada)
   const m = new THREE.ShaderMaterial({ vertexShader: groundVert.replace('gl_Position.w * .99999', 'gl_Position.w * .99993'), fragmentShader: treesFrag, uniforms: groundUniforms, transparent: true,
@@ -715,6 +843,7 @@ function addFlatTile(t, { v, idx }) {
     // substitueix) i 0 on no (la deixa). L'alfa desat es queda el de sota a totes dues: 1 al color, 0 a la informació,
     // com si no hi hagués mescla (sota un arbre mai no hi ha un edifici)
     blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
+  treeColorMat = m;
   flatLayer(new THREE.Mesh(plane, m), 2);
   infoLayer(plane, new THREE.ShaderMaterial({ vertexShader: groundVert.replace('gl_Position.w * .99999', 'gl_Position.w * .99993'), fragmentShader: treesInfoFrag, uniforms: infoUniforms }), 1);
 }
@@ -724,7 +853,10 @@ const buildInfoMat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmen
 const depthMat = new THREE.ShaderMaterial({ vertexShader: depthVert, fragmentShader: depthFrag, uniforms: shared, side: THREE.DoubleSide });
 const buildings = [];
 let shadowDirty = true;
-const shadowRegions = []; // zones del món [x0, z0, x1, z1, alçada] amb volums nous: es tornen a dibuixar al mapa d'ombres
+// En afegir volums, la prova de profunditat conserva els oclusors anteriors.
+// Una capa temporal permet pintar tots els nous junts sense esborrar el mapa.
+const NEW_CASTERS = 2;
+const newCasters = [];
 // detall de cobertes (r_*: careners, ràfecs, xemeneies, aparells dels terrats): una capa a part que només es dibuixa
 // de prop; els tres grups (color, ombres, informació) s'encenen i s'apaguen alhora
 const roofLayer = [new THREE.Group(), new THREE.Group(), new THREE.Group()];
@@ -742,7 +874,14 @@ function roofLod() {
   const hOn = roofH();
   const on = roofOn ? view.h < hOn * 1.08 : view.h < hOn;
   if (on === roofOn) return;
+  // Canvi conjunt de color, profunditat i ombra. Cap espera per peces de fora de la vista.
+  if (on && !active.failures) {
+    const select = tileWindow(view, camera.aspect, STYLES[current].sun);
+    if (select(active.roofs).some(tile => !active.resident.has(tile))) return;
+  }
   roofOn = on;
+  post.resetHistory();
+  touch();
   ev('roofLod');
   for (const g of roofLayer) g.visible = on;
   shadowDirty = true;
@@ -784,14 +923,13 @@ function addChunk(ch, { v, idx }, roof = false) {
   const d = new THREE.Mesh(geo, depthMat);
   const im = new THREE.Mesh(geo, buildInfoMat);
   im.renderOrder = -1; // (es retalla a la vista com les altres: abans la passada d'informació dibuixava sempre les 21 peces)
-  enqueue(() => {
+  enqueue(ch, v.byteLength + idx.byteLength, () => {
     retain(ch, v.byteLength + idx.byteLength, mesh, d, im);
     if (roof) { roofLayer[0].add(mesh); roofLayer[1].add(d); roofLayer[2].add(im); warm(mesh, d); }
     else { scene.add(mesh); shadowScene.add(d); infoScene.add(im); buildings.push(mesh); if (loopOn) warm(mesh, d); }
-    // al mapa d'ombres només cal tornar a dibuixar la zona d'aquesta peça (abans es refeia sencer, 4096², per cada peça)
-    if (!roof || roofOn) shadowRegions.push([ch.x - ch.r, ch.z - ch.r, ch.x + ch.r, ch.z + ch.r, ch.h]);
+    if (!roof || roofOn) newCasters.push(d);
     touch();
-  }, ch.x, ch.z, ch.r, roof ? 'roof' : '');
+  }, roof ? 'roof' : '');
 }
 function attach(tile, geometry) {
   if (tile.parts || active.blocks.has(tile)) addChunk(tile, geometry);
@@ -815,15 +953,60 @@ function trackAhead(now) {
 // Recalcula la cua després de moure la càmera. Només es reserven les peces que
 // ja s'estan baixant, de manera que un canvi de direcció descarta la cua antiga.
 let pending;
-let lastRequest = -Infinity;
+const streamLimit = isMobile ? 4 : 6;
+const uploadsFull = () => uploadQ.length >= streamLimit * 5 || queuedBytes >= geometryBudget / 8;
+function streamQueue(source) {
+  return tileQueue(streamLimit,
+    () => active === source && !pending && !document.hidden && !uploadsFull(),
+    async tile => {
+      source.asked.add(tile.f);
+      const geometry = await decode(source, tile);
+      if (source === active) attach(tile, geometry);
+    },
+    (tile, error) => {
+      if (source !== active) return;
+      source.failures++;
+      console.warn('Peça no carregada', tile.f, error);
+      setTimeout(() => {
+        source.failures--;
+        source.asked.delete(tile.f);
+        source.settled = null;
+      }, 8000);
+    });
+}
+// El paquet de mòbil reté els píxels exactes fins més enllà del marc.
+// Quan el marge es redueix, recuperem les capes completes una sola vegada.
+function terrainReady(source) {
+  return (!source.rasterWindow || covers(source.meta, source.rasterWindow, view, camera.aspect)) &&
+    (!source.focused || focusCovers(source, view, camera.aspect));
+}
 function expandTerrain(source, now) {
-  if (!source.focused || source.expanding || now < source.retryAt || focusCovers(source, view, camera.aspect)) return;
+  if (source.expanding || now < source.retryAt || terrainReady(source)) return;
   source.expanding = true;
   source.settled = null;
   const previous = source.fxTarget;
-  loadFx(source).then(texture => {
-    if (active !== source) return;
-    groundUniforms.uFx.value = post.uniforms.tFx.value = fx = texture;
+  if (source.rasterWindow) {
+    source.prefetchTexture(source.meta.atlas?.crowns ? 'crowns.webp' : 'fx_r.webp');
+    source.prefetchTexture('fx_gb.webp');
+  }
+  const complete = source.rasterWindow
+    ? loadTextureR(source, source.meta.atlas?.surface ? 'surface.webp' : 'cover.webp', true)
+    : Promise.resolve(null);
+  // La textura anterior continua activa fins que les dues noves estan llestes.
+  complete.then(async nextCover => {
+    try {
+      const texture = await loadFx(source);
+      if (active !== source) return;
+      if (nextCover) {
+        cover.dispose();
+        groundUniforms.uCover.value = cover = nextCover;
+        nextCover = null;
+      }
+      source.rasterWindow = null;
+      groundUniforms.uFx.value = post.uniforms.tFx.value = fx = texture;
+    } finally {
+      nextCover?.dispose();
+    }
     previous.dispose();
     post.resetHistory();
     touch();
@@ -841,45 +1024,58 @@ function streamTiles(now) {
     for (const d of detailMeshes) d.m.visible = d.im.visible = show;
     touch();
   }
-  if (now - lastRequest < 75 || document.hidden) return;
-  lastRequest = now;
+  if (document.hidden || pending) return;
   const source = active;
   expandTerrain(source, now);
-  if (source.expanding) window.__ready = false;
-  const capacity = (isMobile ? 4 : 6) - source.busy;
-  if (capacity <= 0 || uploadQ.length >= 8) return;
   const approaching = zoomAnim.on ? Math.min(view.h, zoomAnim.h1) : view.h;
   const loadRoofs = roofOn || approaching < roofH();
   let layers = loadRoofs ? source.baseWithRoofs : source.base;
   const loadDetail = approaching < detailHeight();
   if (loadDetail) layers = loadRoofs ? source.withRoofs : source.withDetail;
   const key = [view.x, view.z, view.h, camera.aspect, current, loadRoofs, loadDetail].join(':');
-  if (source.settled === key && !pending && !source.expanding) {
+  if (source.settled === key && !source.expanding) {
     window.__ready = true;
     return;
   }
   const select = tileWindow(view, camera.aspect, STYLES[current].sun, ahead);
-  const candidates = select(layers, source.asked);
-  window.__ready = !pending && !source.expanding && (!source.focused || focusCovers(source, view, camera.aspect)) && !source.failures && !candidates.length && !source.busy && !uploadQ.length;
-  source.settled = window.__ready ? key : null;
-  for (const tile of candidates.slice(0, capacity)) {
-    source.asked.add(tile.f);
-    source.busy++;
-    decode(source, tile).then(geometry => {
-      if (source === active) attach(tile, geometry);
-    }).catch(error => {
-      if (source !== active) return;
-      source.failures++;
-      console.warn('Peça no carregada', tile.f, error);
-      setTimeout(() => {
-        source.failures--;
-        source.asked.delete(tile.f);
-        source.settled = null;
-      }, 8000);
-    }).finally(() => { source.busy--; });
+  // En girar mentre s'arrossega el mapa, una cua plena de peces de fora
+  // de la vista no pot impedir que arribin les de la direcció nova.
+  if (moving && uploadsFull()) {
+    const wanted = new Set(select(layers));
+    for (let i = uploadQ.length - 1; i >= 0; i--) {
+      if (!wanted.has(uploadQ[i].tile)) source.asked.delete(takeUpload(i).tile.f);
+    }
   }
+  source.queue ??= streamQueue(source);
+  source.queue.replace(select(layers, source.asked));
   trimGeometry(source, layers, select);
+  window.__ready = source.queue.idle && !source.expanding && terrainReady(source) &&
+    !source.failures && !uploadQ.length;
+  source.settled = window.__ready ? key : null;
 }
+
+// Amb la xarxa en curs ja sabem quins programes calen. Les malles temporals
+// només descriuen els materials. No es dibuixen ni pugen geometria a la GPU.
+{
+  const mode = STYLES[styleIndex(location.hash)].mode;
+  renderer.setRenderTarget(post.colorTarget);
+  if (post.MODES[mode].color) {
+    const flat = new THREE.Mesh(plane, flatMat), building = new THREE.Mesh(plane, buildMat);
+    scene.add(flat, building);
+    renderer.compile(scene, camera);
+    scene.remove(flat, building);
+  }
+  post.precompile(mode);
+  renderer.setRenderTarget(null);
+}
+let first = await preparing;
+preparing = null;
+performance.mark('map-data', { detail: { decodeMs: active.decodeMs, inflateMs: active.inflateMs, packedBytes: active.packedBytes } });
+let { cover, fx, mask } = first;
+
+groundUniforms.uCover.value = cover;
+groundUniforms.uFx.value = fx;
+groundUniforms.uMask.value = mask;
 
 // ---------- Controls: només desplaçar i fer zoom ----------
 const view = { ...first.start };
@@ -974,17 +1170,17 @@ const right = new THREE.Vector3(), upv = new THREE.Vector3(), tmpC = new THREE.V
 const step2 = (x) => Math.pow(2, Math.ceil(Math.log2(x) * 2) / 2);
 // Alçada del volum més alt que pot fer ombra dins la vista: la caixa del sol ha d'arribar fins allà. (Abans eren 45 m
 // fixos: una torre de 92 m perdia la punta de l'ombra, i a la resta del terme — volums de 15 a 30 m — la caixa era més
-// gran del que calia i les ombres menys nítides.) Peces d'1 km on n'hi ha (més fines); si no, les de 2 km.
+// gran del que calia i les ombres menys nítides.) Incloem també les torres sense peça de coberta.
 function shadowBounds() {
   const roofs = meta.roofChunks || [];
-  const boxes = roofs.length ? roofs.map(c => [c, 500]) : meta.chunks.map(c => [c, 1000]);
+  const boxes = [...roofs, ...meta.chunks].map(c => [c, c.r]).sort(([a], [b]) => b.h - a.h);
   return { boxes, height: Math.max(10, ...meta.chunks.map(c => c.h), ...roofs.map(c => c.h)) };
 }
 let casters = shadowBounds();
 function casterHeight(hw, hh, cot) {
   let H = 8;
   for (const [c, half] of casters.boxes) {
-    if (c.h <= H) continue;
+    if (c.h <= H) break;
     const reach = half + c.h * cot + 60;
     if (Math.abs(c.x - view.x) < hw + reach && Math.abs(c.z - view.z) < hh + reach) H = c.h;
   }
@@ -1009,7 +1205,7 @@ function shadowCovers(x0, z0, x1, z1) {
 const S_DFIX = 30000, S_NEAR = 1000, S_FAR = 60000;
 shadowRT.depthTexture.wrapS = shadowRT.depthTexture.wrapT = THREE.RepeatWrapping;
 const sWin = { ok: false, i0: 0, j0: 0 };
-function shadowPaint(i0, i1, j0, j1, tu, tv) {
+function shadowPaint(i0, i1, j0, j1, tu, tv, append = false) {
   if (i1 <= i0 || j1 <= j0) return;
   for (let a = i0; a < i1;) {
     const ka = ((a % SM) + SM) % SM, n = Math.min(i1 - a, SM - ka);
@@ -1023,7 +1219,7 @@ function shadowPaint(i0, i1, j0, j1, tu, tv) {
       lightVP.multiplyMatrices(lightCam.projectionMatrix, lightCam.matrixWorldInverse); // (el shader de profunditat la fa servir)
       shadowRT.viewport.set(ka, kb, n, m); shadowRT.scissor.copy(shadowRT.viewport); shadowRT.scissorTest = true;
       renderer.setRenderTarget(shadowRT);
-      renderer.clear();
+      if (!append && !renderer.autoClear) renderer.clear();
       renderer.render(shadowScene, lightCam);
       b += m;
     }
@@ -1054,20 +1250,29 @@ function updateShadow() {
   // zona necessària, en texels (amb 2 de marge per a la penombra)
   const ni0 = Math.floor(u0 / tu) - 2, ni1 = Math.ceil(u1 / tu) + 2, nj0 = Math.floor(v0 / tv) - 2, nj1 = Math.ceil(v1 / tv) + 2;
   const full = !sWin.ok || shadowDirty || SU !== lastShadow.SU || SV !== lastShadow.SV;
-  if (full) shadowRegions.length = 0;
-  // peces noves: només la seva zona (amb l'alçada dels volums, vista des del sol), dins la finestra actual
-  while (shadowRegions.length) {
-    const [x0, z0, x1, z1, hh] = shadowRegions.pop();
-    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
-    for (const x of [x0, x1]) for (const z of [z0, z1]) for (const y of [0, hh]) {
-      corner.set(x, y, z);
-      const u = corner.dot(right), v = corner.dot(upv);
-      a0 = Math.min(a0, u); a1 = Math.max(a1, u); b0 = Math.min(b0, v); b1 = Math.max(b1, v);
+  if (!full && newCasters.length) {
+    ev('shadowAppend');
+    const autoClear = renderer.autoClear, mask = lightCam.layers.mask;
+    try {
+      for (const mesh of newCasters) mesh.layers.enable(NEW_CASTERS);
+      lightCam.layers.set(NEW_CASTERS);
+      renderer.autoClear = false;
+      shadowPaint(sWin.i0, sWin.i0 + SM, sWin.j0, sWin.j0 + SM, tu, tv, true);
+    } finally {
+      renderer.autoClear = autoClear;
+      lightCam.layers.mask = mask;
+      for (const mesh of newCasters) mesh.layers.disable(NEW_CASTERS);
     }
-    ev('shadowRegion');
-    shadowPaint(Math.max(sWin.i0, Math.floor(a0 / tu) - 2), Math.min(sWin.i0 + SM, Math.ceil(a1 / tu) + 2),
-      Math.max(sWin.j0, Math.floor(b0 / tv) - 2), Math.min(sWin.j0 + SM, Math.ceil(b1 / tv) + 2), tu, tv);
   }
+  newCasters.length = 0;
+  // El zoom pot canviar sense canviar la graella. La penombra i el biaix
+  // han de dependre de la vista actual i no del darrer redibuixat complet.
+  const texel = Math.max(tu, tv);
+  // penombra: 3×3 lectures separades com a molt ~1,3 texels (si no, la vora de l'ombra es veu repetida en bandes)
+  const soft = THREE.MathUtils.clamp(view.h * 0.0013, texel * 1.65, texel * 2.6);
+  shared.uShadowSoft.value.set(soft / SU, soft / SV);
+  shared.uShadowTexel.value = THREE.MathUtils.clamp(texel, .12, 1.2);
+  shared.uShadowBias.value = (0.7 + Math.max(soft, texel) * 1.2) / (S_FAR - S_NEAR);
   if (!full && ni0 >= sWin.i0 && ni1 <= sWin.i0 + SM && nj0 >= sWin.j0 && nj1 <= sWin.j0 + SM) return;
   if (full) {
     // contingut nou o una altra escala: la memòria cau del pla ja no hi coincideix
@@ -1075,13 +1280,8 @@ function updateShadow() {
     sWin.i0 = Math.floor((ni0 + ni1) / 2) - SM / 2; sWin.j0 = Math.floor((nj0 + nj1) / 2) - SM / 2; sWin.ok = true;
     ev(shadowDirty ? 'shadowFullDirty' : 'shadowFullScale');
     shadowPaint(sWin.i0, sWin.i0 + SM, sWin.j0, sWin.j0 + SM, tu, tv);
-    const texel = Math.max(tu, tv);
     // si un texel és massa gran, les ombres de les cases no es resolen: s'esvaeixen una mica, però no del tot
     shared.uShadowFade.value = 1 - THREE.MathUtils.smoothstep(texel, 3, 8) * 0.5;
-    // penombra: 3×3 lectures separades com a molt ~1,3 texels (si no, la vora de l'ombra es veu repetida en bandes)
-    const soft = THREE.MathUtils.clamp(view.h * 0.0013, texel * 2.2, texel * 2.6);
-    shared.uShadowSoft.value.set(soft / SU, soft / SV);
-    shared.uShadowBias.value = (0.7 + Math.max(soft, texel) * 1.2) / (S_FAR - S_NEAR);
     // per llegir: coordenada de textura = u / SU (l'anell fa la resta), profunditat amb el mateix origen fix
     lightCam.position.copy(toSun).multiplyScalar(S_DFIX); lightCam.lookAt(0, 0, 0);
     lightCam.near = S_NEAR; lightCam.far = S_FAR;
@@ -1545,6 +1745,7 @@ function frameInner(now) {
   // sense balanceig d'helicòpter: la vista és exactament l'objectiu (imatge quieta, nítida i sense despesa en repòs)
   view.x = goal.x; view.z = goal.z; view.h = goal.h;
   trackAhead(now);
+  roofLod();
   streamTiles(now);
   // En repòs només es redibuixa per les ombres dels núvols (uns 8 px per segon: n'hi ha prou amb 6 fotogrames per
   // segon, passos d'un píxel i escaig amb vores suaus) o pels estils animats (30 fps). Al mòbil i a les captures, mai.
@@ -1552,8 +1753,9 @@ function frameInner(now) {
   // (i si la pestanya és amagada, res)
   // (amb cotxes a la vista, les ombres dels núvols s'aturen: cada fotograma complet costa ~25 ms i feia anar els cotxes a
   // batzegades; de tan a prop, el núvol gairebé no es mou)
+  const waterShown = TAA && rivers.update(view, halfH * view.h * camera.aspect, halfH * view.h, cssMpp());
   const carsShown = carsVisible() && traffic.ready; // (carsVisible també demana lanes.bin en acostar-s'hi)
-  const idleEvery = !quiet && document.hidden ? 0 : st0.animate ? 31 : !quiet && !isMobile && usesClouds(st0) && !carsShown ? 166 : 0;
+  const idleEvery = !quiet && document.hidden ? 0 : st0.animate ? 31 : !quiet && !isMobile && usesClouds(st0) && !carsShown && !waterShown ? 166 : 0;
   // en parar de moure's, uns quants fotogrames més perquè l'antiparpelleig i l'oclusió convergeixin; després, res
   // (també després de cada canvi: una peça que arriba, un canvi d'estil)
   let force = false;
@@ -1568,7 +1770,13 @@ function frameInner(now) {
   // (també amb el dit o el ratolí a sobre sense moure'l: l'antiparpelleig sempre deixa una imatge acabada de la vista
   // actual, així que mai no s'aturen)
   const carsIdle = () => {
-    if (!carsOn) return;
+    if (!carsOn) {
+      if (!quiet && !document.hidden && waterShown && rivers.animate && post.hasFinal && rivers.due(now)) {
+        post.present();
+        drawWater(now);
+      }
+      return;
+    }
     if (!post.hasFinal) { dirty = true; return; }
     if (now < lastCars) lastCars = now;
     if (now - lastCars >= carsEvery) carsFrame(now);
@@ -1600,7 +1808,6 @@ function frameInner(now) {
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld();
   shared.uH.value = view.h;
-  roofLod();
 
   // la cobertura genèrica de núvols només es recalcula si l'estil la fa servir (estalvia una passada de 512² per fotograma)
   const st = STYLES[current];
@@ -1679,7 +1886,9 @@ function frameInner(now) {
   }
   camZ.set(camera.near, camera.far, view.h);
   const withCars = carsVisible() && traffic.ready;
+  post.uniforms.uGrainPx.value = Math.max(1, renderer.domElement.height / VH());
   post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA, !withCars); // antiparpelleig sempre (amb reprojecció): la imatge és la mateixa quieta o en moviment
+  if (waterShown && !withCars) drawWater(now);
   if (withCars) carsFrame(now, false, true); // (també mentre es mou el mapa: els cotxes no s'aturen; la imatge la posa a la pantalla carsFrame)
 }
 // ---------- trànsit ----------
@@ -1692,12 +1901,18 @@ let carsQuiet = false; // (proves A/B)
 function carsVisible() {
   if (carsQuiet || !carsWanted || quiet || STYLES[current].cars === false) return false; // (a les captures automàtiques, mai)
   const m = cssMpp();
-  if (m < CAR_MPP * 1.25) traffic.ensure();
-  return m < CAR_MPP;
+  if (m < CAR_MPP * 1.25) {
+    if (!traffic) loadTraffic();
+    traffic?.ensure();
+  }
+  return !!traffic && m < CAR_MPP;
 }
 const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
 // Al mòbil, si el dispositiu no arriba a fer els fotogrames dels cotxes a 60 per segon (en salta algun de tant en tant),
 // es passa a 30 regulars: els cotxes es mouen igual de llisos (la simulació s'interpola) i la imatge no va a batzegades.
+function drawWater(now) {
+  rivers.draw(camera, post, mask, SIZE, now);
+}
 let carsEvery = 4, carsEma = 16.7, carsN = 0;
 function carsFrame(now, frozen = false, afterFull = false) {
   const gap = now - lastCars;
@@ -1712,6 +1927,7 @@ function carsFrame(now, frozen = false, afterFull = false) {
   // la imatge acabada es posa a la pantalla amb un dibuix (no amb el blit de l'antiparpelleig, que alguns navegadors
   // esborren en dibuixar-hi a sobre); en moviment (sense antiparpelleig) ja s'hi ha dibuixat directament
   if (!afterFull || post.hasFinal) post.present();
+  drawWater(now);
   const st = STYLES[current], mode = post.MODES[st.mode];
   renderer.getDrawingBufferSize(_res);
   // cada estil pot ajustar els cotxes: cars: false (cap), o { sat, tint, night }; de nit (fanals o «nit» al nom), llums
@@ -1734,7 +1950,7 @@ function setCars(on) {
   carsWanted = on;
   try { localStorage.setItem('cotxes', on ? '1' : '0'); } catch {}
   carsBtn?.classList.toggle('is', on);
-  if (!on) traffic.reset();
+  if (!on) traffic?.reset();
   dirty = true;
 }
 addEventListener('resize', applySize);
@@ -1750,14 +1966,31 @@ canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
 canvas.addEventListener('webglcontextrestored', () => location.reload());
 
 // ---------- Estils ----------
-const post = createPost(renderer, shared);
-function mapTraffic() {
-  return createTraffic({ renderer, fetchBin: active.binary, fgc: !meta.atlas, signal: active.signal });
+// Carrega la simulació fora del camí crític. Si es canvia de municipi
+// durant la importació, crea la simulació amb les dades del mapa vigent.
+let traffic, createTraffic, importingTraffic = false;
+function loadTraffic() {
+  if (traffic || importingTraffic) return;
+  if (createTraffic) {
+    traffic = createTraffic({ renderer, fetchBin: active.binary, fgc: !meta.atlas, signal: active.signal });
+    return;
+  }
+  importingTraffic = true;
+  import('./traffic.js').then(module => {
+    importingTraffic = false;
+    createTraffic = module.createTraffic;
+    loadTraffic();
+    if (carsVisible()) touch();
+    whenIdle(() => traffic?.precompile(camera));
+  }).catch(error => {
+    console.warn('Trànsit pendent', error);
+    setTimeout(() => { importingTraffic = false; }, 10000);
+  });
 }
-let traffic = mapTraffic();
 const carsBtn = document.getElementById('cars');
 post.uniforms.tFx.value = fx;
 post.uniforms.tMask.value = mask;
+post.uniforms.uSea.value = active.sea ? 1 : 0;
 post.uniforms.tHeight = heightTex;
 const _c = new THREE.Color(), _rgb = {};
 const srgb = (v, hex) => { _c.set(hex).getRGB(_rgb, THREE.SRGBColorSpace); v.set(_rgb.r, _rgb.g, _rgb.b); };
@@ -1766,6 +1999,12 @@ function applyStyle(i) {
   current = (i + STYLES.length) % STYLES.length;
   const st = STYLES[current];
   const U = shared;
+  // Sense tInfo, guardem la llera al mateix color de la capa plana.
+  // Una capçada hi suma la seva opacitat i un pont la tapa del tot.
+  const alpha = !post.MODES[st.mode].info;
+  groundUniforms.uWaterAlpha.value = alpha;
+  flatMat.blending = alpha ? THREE.NoBlending : THREE.CustomBlending;
+  treeColorMat.blending = alpha ? THREE.NormalBlending : THREE.CustomBlending;
   BG.set(BG_HEX); U.uBg.value = BG;
   setSun(st.sun[0], st.sun[1]);
   U.uSunCol.value.set(st.sun[2]).multiplyScalar(st.sun[3]);
@@ -1782,7 +2021,7 @@ function applyStyle(i) {
   const t = st.tree;
   U.uTreeOn.value = t.on; U.uTreeA.value.set(t.a); U.uTreeB.value.set(t.b); U.uTreeC.value.set(t.c);
   U.uTreeFlat.value = t.flat; U.uTreeShadow.value = t.shadow; U.uTreeScale.value = t.scale;
-  meta.roles.forEach((name, j) => { U.uRole.value[j].set(st.roles[name] || '#808080'); U.uRoleEx.value[j].x = st.emit[name] || 0; });
+  meta.roles.forEach((name, j) => { U.uRole.value[j].set(name === 'water' ? st.cls.water : st.roles[name] || '#808080'); U.uRoleEx.value[j].x = st.emit[name] || 0; });
   U.uLamps.value = st.lamps[0]; U.uLampCol.value.set(st.lamps[1]);
   st.roof.forEach((h, j) => U.uRoof.value[j].set(h));
   U.uRoofVar.value = st.roofVar; U.uWall.value.set(st.wall); U.uWallMix.value = st.wallMix;
@@ -1794,6 +2033,7 @@ function applyStyle(i) {
   P.uExposure.value = p.exposure; P.uContrast.value = p.contrast; P.uSat.value = p.sat; srgb(P.uTint.value, p.tint);
   P.uGrain.value = p.grain; P.uVignette.value = p.vignette;
   srgb(P.uBgD.value, BG_HEX);
+  st.sea.forEach((hex, j) => srgb(P.uSeaC.value[j], hex));
   for (let j = 0; j < 12; j++) srgb(P.uC.value[j], st.colors[j] || '#000000');
   for (let j = 0; j < 8; j++) P.uP.value[j] = st.params[j] ?? 0;
   P.uLight.value.set(toSun.x, -toSun.z).normalize();
@@ -1806,7 +2046,7 @@ function applyStyle(i) {
   for (const [j, b] of styleButtons.entries()) b.classList.toggle('active', j === current);
   for (const p of plates) p.el.classList.toggle('on', p.j === current);
   refreshMarks();
-  history.replaceState(null, '', '#' + st.id);
+  history.replaceState({map:active.id}, '', '#' + st.id);
   try { localStorage.setItem('estil', st.id); } catch {}
   shadowDirty = true;
   thLast.x = NaN; // les capçades depenen de l'estil (escala, pins)
@@ -1879,21 +2119,18 @@ const styleButtons = STYLES.map((st, j) => {
   styleItems.appendChild(it);
   return it;
 });
-// ---------- Dock de làmines: els cinc estils públics, cadascun amb una icona (sense nom) ----------
-// Cada làmina és una rajola negra amb la seva icona blanca (el «Classic dock» en fosc).
-// (Alba rosada, amagada del dock; Hora daurada passa al primer lloc)
-const PLATES = ['daurada', 'campanya', 'daurada-mati', 'posta-de-foc'];
+// Mateix ordre que el catàleg públic.
+const PLATES = STYLES.map(style => style.id);
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
 // una icona geomètrica per estil (blanca, 24 × 24): sol que surt amb halo; camps; sol de llevant a la cantonada;
 // sol de ponent (el mateix, a l'altra banda); sol que es pon i el seu reflex
 const ICONS = {
-  'alba-rosada': '<path d="M4 17a8 8 0 0 1 16 0z"/><path d="M1 17a11 11 0 0 1 22 0h-1.6a9.4 9.4 0 0 0-18.8 0z"/><rect x="1" y="19.4" width="22" height="1.6"/>',
   campanya: '<circle cx="7" cy="7" r="4.6"/><circle cx="17" cy="7" r="4.6"/><circle cx="7" cy="17" r="4.6"/><circle cx="17" cy="17" r="4.6"/>',
   'daurada-mati': '<path d="M2 22V5a17 17 0 0 1 17 17z"/><circle cx="19.5" cy="4.5" r="2.5"/>',
   daurada: '<path d="M22 22H5A17 17 0 0 1 22 5z"/><circle cx="4.5" cy="4.5" r="2.5"/>',
   'posta-de-foc': '<path d="M3 11a9 9 0 0 1 18 0z"/><path d="M3 13.2a9 9 0 0 0 18 0z"/>',
 };
-const dock = document.getElementById('dock');
+const dock = document.querySelector('.dock-actions');
 const plates = PLATES.map((id) => STYLES.findIndex((st) => st.id === id)).filter((j) => j >= 0).map((j, k) => {
   const st = STYLES[j], el = document.createElement('button');
   el.className = 'plate';
@@ -2061,19 +2298,24 @@ await new Promise(requestAnimationFrame);
 document.body.classList.add('ready');
 performance.mark('map-ready');
 running = true;
-addEventListener('popstate', () => navigate(new URL(location.href), false));
+window.dispatchEvent(new Event('atlas-ready'));
+addEventListener('popstate', e => {
+  const url = new URL(location.href);
+  if (e.state?.map) url.searchParams.set('map', e.state.map);
+  navigate(url, false);
+});
 document.querySelector('meta[name="theme-color"]')?.setAttribute('content', BG_HEX);
 // es treu del DOM un cop esvaït: a Safari d'iOS 26 un fixed invisible encara tenyia les barres del seu color de fons
-setTimeout(() => document.getElementById('loader')?.remove(), 750);
+setTimeout(() => document.getElementById('loader')?.remove(), 310);
 // (el programa dels vehicles, compilat ara que la pantalla de càrrega ja no hi és i no hi ha res a fer)
 if (!separateInfo) whenIdle(() => renderer.compile(infoScene, camera));
-whenIdle(() => traffic.precompile(camera));
-whenIdle(() => post.precompile(STYLES[current].mode));
+if (carsWanted && !quiet) whenIdle(loadTraffic);
+
 // al mòbil, la resolució es tria mesurant aquest telèfon (i es torna a mirar en repòs quan canvien la vista o l'estil)
 if (isMobile && !FIXRES) setTimeout(() => setInterval(tuneMobile, 700), 1200);
 // El mapa anterior continua visible mentre es prepara la primera vista del següent.
 // Si es fan dues cerques seguides, només la darrera pot canviar l'escena i l'URL.
-async function navigate(url, push) {
+async function navigate(url, push, permanent = url) {
   pending?.abort();
   const controller = new AbortController();
   pending = controller;
@@ -2091,7 +2333,11 @@ async function navigate(url, push) {
   clearTimeout(toastT);
   let source, next;
   try {
-    source = await openMap(id, controller);
+    const hit = anticipated?.href === url.href && anticipated.aspect === innerWidth / innerHeight;
+    if (!hit) anticipateMap(null);
+    const request = anticipated?.request ?? window.__firstPack?.(id, url.searchParams, url.hash);
+    anticipated = null;
+    source = await openMap(id, controller, request);
     next = await prepare(source, url);
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -2105,10 +2351,11 @@ async function navigate(url, push) {
   if (controller.signal.aborted) return;
   pending = null;
   if (push) {
-    url.hash = location.hash;
-    history.pushState(null, '', url);
+    permanent.hash = location.hash;
+    history.pushState({map:id}, '', permanent);
   }
   activate(source, next, styleIndex(url.hash));
+  window.dispatchEvent(new Event('atlas-switch'));
   toastEl.classList.remove('on');
 }
 
@@ -2116,10 +2363,10 @@ function activate(source, next, style) {
   active.controller.abort();
   closeCompare();
   freeCaches();
-  uploadQ.length = 0;
+  uploadQ.length = queuedBytes = 0;
   buildings.length = 0;
   detailMeshes.length = 0;
-  shadowRegions.length = 0;
+  newCasters.length = 0;
   lastShadow.SU = lastShadow.SV = 0;
   sWin.ok = false;
   for (const texture of [cover, mask, shared.uPal.value, shared.uLampTex.value, shared.uLampList.value, heightTex.value]) {
@@ -2150,10 +2397,12 @@ function activate(source, next, style) {
   groundUniforms.uCover.value = cover;
   groundUniforms.uFx.value = post.uniforms.tFx.value = fx;
   groundUniforms.uMask.value = post.uniforms.tMask.value = mask;
+  post.uniforms.uSea.value = active.sea ? 1 : 0;
   shared.uPal.value = paletteTexture();
   shared.uSize.value = SIZE;
   shared.uYR.value = meta.yRange;
   shared.uCoverPx.value = meta.px;
+  shared.uCrowns.value = !!meta.atlas?.crowns;
   shared.uRoofAz.value = meta.roofAz ? 1 : 0;
   shared.uGardenRole.value = meta.roles.indexOf('garden');
   shared.uRailFx.value.set(...['sleeper', 'railsteel', 'railtrack', 'rail'].map(n => meta.roles.indexOf(n)));
@@ -2163,13 +2412,13 @@ function activate(source, next, style) {
   heightLoading = false;
   heightTex.value = emptyTex;
   shared.uHeightPx.value = 1;
-  traffic = mapTraffic();
+  traffic = null;
+  if (createTraffic) loadTraffic();
   pointers.clear();
   zoomAnim.on = false;
   Object.assign(view, next.start);
   Object.assign(goal, view);
   Object.assign(ahead, { x: 0, z: 0, px: NaN, pz: NaN, t: 0 });
-  lastRequest = -Infinity;
   roofOn = false;
   for (const group of roofLayer) group.visible = false;
   detailShown = view.h < detailHeight();
@@ -2200,4 +2449,4 @@ function bench(n = 30, full = false) {
   for (let i = 0; i < n; i++) go();
   return (performance.now() - t0) / n;
 }
-if (import.meta.env.DEV) window.__app = { navigate, get active() { return active; }, bench, cur: () => current, touch, setCarsQuiet(q) { carsQuiet = q; }, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, get traffic() { return traffic; } };
+if (import.meta.env.DEV) window.__app = { rivers, drawWater, navigate, get active() { return active; }, bench, cur: () => current, touch, setCarsQuiet(q) { carsQuiet = q; }, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, get traffic() { return traffic; } };

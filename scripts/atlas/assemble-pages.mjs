@@ -1,0 +1,37 @@
+// node scripts/atlas/assemble-pages.mjs SITE UI [DEST]
+// Els manifests de construcció queden a l'origen de treball. El navegador
+// només necessita current.json, les peces versionades i la primera vista.
+import {cpSync,readFileSync,writeFileSync,readdirSync,statSync,existsSync} from 'node:fs';
+import {constants} from 'node:fs';
+import {resolve,relative,sep} from 'node:path';
+
+const [source,ui,site=source]=process.argv.slice(2).map(p=>resolve(p));
+const html=readFileSync(ui+'/index.html','utf8');
+const entry=html.match(/<script[^>]+type="module"[^>]+src="(\/assets\/index-[\w-]+\.js)"/)?.[1];
+if (!entry || !statSync(ui+entry).isFile()) throw Error('Entrada ESM absent');
+// Manté intacte la carpeta de treball. El visor tria surface.webp
+// en lloc de cover.webp quan el punter anuncia la capa combinada.
+if (site !== source) {
+  if (existsSync(site) || site.startsWith(source+sep)) throw Error('Cal una destinació nova i separada');
+  cpSync(source,site,{recursive:true,mode:constants.COPYFILE_FICLONE,filter(path) {
+    const file = relative(source,path);
+    if (file === 'start') return false; // paquets intermedis amb hash
+    const match = /^atlas\/([a-z0-9_-]+)\/([a-f0-9]{64})\/cover\.webp$/.exec(file);
+    if (!match) return true;
+    const pointer = JSON.parse(readFileSync(source+'/atlas/'+match[1]+'/current.json'));
+    return pointer.version !== match[2] || !pointer.meta?.atlas?.surface ||
+      !existsSync(resolve(path,'../surface.webp'));
+  }});
+}
+cpSync(ui,site,{recursive:true});
+const headers=readFileSync(new URL('./_headers',import.meta.url),'utf8');
+writeFileSync(site+'/_headers',headers.trimEnd()+'\n/\n  Link: <'+entry+'>; rel=modulepreload; crossorigin; fetchpriority=high\n');
+let count=0;
+for(const file of readdirSync(site,{recursive:true,withFileTypes:true})){
+  if(!file.isFile()||file.name==='_headers')continue;
+  const path=file.parentPath+'/'+file.name;
+  if(statSync(path).size>25*1024*1024)throw Error('Fitxer massa gran '+relative(site,path));
+  count++;
+}
+if(count>20000)throw Error('Superat el pressupost de Pages. Separa atlas/ i first/ del visor estàtic.');
+console.log({count,entry});

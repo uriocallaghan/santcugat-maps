@@ -8,6 +8,7 @@ export default {
   sub: 'Mapa de campanya: blat daurat, boscos densos i la boira de guerra més enllà del terme',
   ui: 'dark',
   bg: '#262521',
+  sea: ['#a3aa9b', '#263233'], // arran de costa i mar endins
   sun: [248, 15, '#ffc27e', 2.25],
   amb: ['#5a6fa6', 0.62],
   shadow: 0.95,

@@ -1,4 +1,5 @@
-import { defineConfig, loadEnv } from 'vite';
+import { readFileSync } from 'node:fs';
+import { defineConfig, loadEnv, minifySync } from 'vite';
 const V = Date.now().toString(36);
 
 // service worker (PWA): es genera a cada build amb la versió de les dades i la llista de fitxers de l'app.
@@ -35,7 +36,7 @@ self.addEventListener('fetch', (e) => {
   if (u.origin === location.origin) {
     if (u.pathname.startsWith('/api/')) return;
     // El punter també es revalida si VITE_ATLAS_URL tria una altra ruta del mateix domini.
-    if (u.pathname.startsWith('/atlas/') || u.pathname.endsWith('/current.json') || u.pathname.endsWith('/search.json')) return;
+    if (u.pathname.startsWith('/opening/') || u.pathname.startsWith('/first/') || u.pathname.startsWith('/start/') || u.pathname.startsWith('/atlas/') || u.pathname.endsWith('/current.json') || u.pathname.endsWith('/search.json')) return;
     if (req.mode === 'navigate') {
       e.respondWith(fetch(req).then((r) => { if (r.ok) { const copy = r.clone(); caches.open(SHELL).then((c) => c.put('/', copy)); } return r; })
         .catch(() => caches.match('/', { ignoreVary: true })));
@@ -55,13 +56,86 @@ export default defineConfig(({ mode }) => ({
   // versió de les dades: va a la URL de cada fitxer de /data/, així una publicació nova mai no llegeix dades velles de la memòria cau
   define: { __DATA_V__: JSON.stringify(V) },
   plugins: [
+    {
+      name: 'initial-modules',
+      apply: 'build',
+      enforce: 'pre',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html, ctx) {
+          const entry = html.match(/<script type="module" crossorigin src="([^"]+)"/)?.[1];
+          if (!entry) return html;
+          // La precàrrega i l'execució comparteixen la mateixa entrada ESM.
+          html = html.replace('</title>', '</title><link rel="modulepreload" crossorigin fetchpriority="high" href="' + entry + '">');
+          html = html.replace('<script type="module" crossorigin src=', '<script type="module" fetchpriority="high" crossorigin src=');
+          return html.replace(/<link rel="stylesheet" crossorigin href="\/(assets\/index-[\w-]+\.css)">/, (link, path) => {
+            const css = ctx.bundle?.[path]?.source;
+            return typeof css === 'string' && css.length < 24000 && !/<\/style/i.test(css)
+              ? '<style>' + css + '</style>' : link;
+          });
+        },
+      },
+    },
+    // Els comentaris dins de les cadenes GLSL arriben sencers fins al mòbil.
+    // Conservem els salts de línia (directives i diagnòstics) i les interpolacions.
+    {
+      name: 'compact-glsl',
+      apply: 'build',
+      enforce: 'pre',
+      transform(code, id) {
+        if (!/\/src\/(?:shaders|post|estils\/[^/]+)\.js$/.test(id)) return;
+        const edits = [];
+        function visit(node) {
+          if (!node || typeof node !== 'object') return;
+          if (node.type === 'TemplateLiteral' && node.quasis.some(q =>
+            /\b(?:vec[234]|float|uniform|sampler2D|void)\s+\w+/.test(q.value.raw))) {
+            for (const q of node.quasis) {
+              const raw = code.slice(q.start, q.end);
+              if (raw !== q.value.raw || !raw.includes('\n')) continue;
+              const text = raw.replace(/\/\/[^\n]*/g, '').replace(/^[ \t]+|[ \t]+$/gm, '');
+              if (text !== raw) edits.push({ start: q.start, end: q.end, text });
+            }
+            return;
+          }
+          for (const child of Object.values(node)) if (typeof child === 'object') visit(child);
+        }
+        visit(this.parse(code));
+        for (const e of edits.sort((a, b) => b.start - a.start)) code = code.slice(0, e.start) + e.text + code.slice(e.end);
+        if (edits.length) return { code, map: null };
+      },
+    },
     // les precàrregues de l'index.html porten la mateixa versió que les peticions del visor: sense, el navegador baixava
     // flat.bin.gz (13 MB) i les textures fx dues vegades (una per la precàrrega, sense versió, i una pel visor)
     { name: 'data-version', transformIndexHtml: (html) => {
       const root = loadEnv(mode, process.cwd()).VITE_ATLAS_URL;
+      const remote = loadEnv(mode, process.cwd()).VITE_START_URL;
+      if ((!root || remote) && mode === 'pages' && process.env.ATLAS_START_CONFIG) {
+        const { revision, views, direct, wide, opening } = JSON.parse(readFileSync(process.env.ATLAS_START_CONFIG));
+        if (!/^[a-f0-9]{16}$/.test(revision) || !Array.isArray(views)) throw Error('Índex invàlid');
+        if (wide !== undefined && !/^[a-f0-9]{16}$/.test(wide)) throw Error('Revisió panoràmica invàlida');
+        const base = remote?.replace(/\/$/, '') || '/first';
+        if (direct && (!Array.isArray(direct) || direct.length > 256 || direct.some(id => !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id)))) throw Error('Revisió parcial invàlida');
+        const config = JSON.stringify({ revision, views, base, direct, wide, opening }).replaceAll('<', '\\u003c');
+        html = html.replace('/* START_CONFIG */ null', () => config);
+        const reader = readFileSync(new URL('./src/start-pack.js', import.meta.url), 'utf8')
+          .replace('export async function startPack', 'async function startPack');
+        html = html.replace('/* EARLY_READER */ null', () => '(' + reader + ')');
+      }
       if (root) html = html.replace("'/atlas/' + mapId", JSON.stringify(root.replace(/\/$/, '') + '/') + " + mapId");
       return html.replaceAll('__DATA_V__', V);
     } },
+    // Els dos scripts de càrrega de l'HTML no passen pel minificador de mòduls.
+    {
+      name: 'compact-loader',
+      apply: 'build',
+      transformIndexHtml(html) {
+        return html.replace(/<script>([\s\S]*?)<\/script>/g, (_, source) => {
+          const { code, errors } = minifySync('loader.js', source, { module: false });
+          if (errors.length || /<\/script/i.test(code)) throw Error('Script de càrrega invàlid');
+          return '<script>' + code + '</script>';
+        });
+      },
+    },
     // en desenvolupament local (`npm run dev`), serveix /api/trens directament des de netlify/functions/trens.mjs
     // amb memòria cau de 20 s en memòria (equivalent a la CDN de Netlify en producció)
     {
@@ -100,7 +174,7 @@ export default defineConfig(({ mode }) => ({
       apply: 'build',
       transformIndexHtml: () => [{
         tag: 'script', injectTo: 'body',
-        children: "if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('/sw.js'));",
+        children: "if ('serviceWorker' in navigator) addEventListener('atlas-ready', () => navigator.serviceWorker.register('/sw.js').catch(() => {}), {once:true});",
       }],
       generateBundle(_, bundle) {
         const files = Object.keys(bundle).filter((f) => f.startsWith('assets/')).map((f) => '/' + f);

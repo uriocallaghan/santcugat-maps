@@ -1,4 +1,5 @@
 """Prova de tot el compilador sense xarxa ni dades municipals. python3 tests/test_atlas.py"""
+import gzip
 import json
 import subprocess
 import sys
@@ -162,6 +163,14 @@ class AtlasTest(unittest.TestCase):
                 group, start, length = tile["pack"]
                 data = (bundle / f"{group}.pack").read_bytes()
                 self.assertEqual(data[start:start + length], (exported / (tile["f"] + ".gz")).read_bytes())
+            subprocess.run(cli + ["bundle", "--source", "pages", "--output", "mobile", "--all"],
+                           cwd=folder, check=True)
+            subprocess.run(cli + ["verify", "--output", "mobile", "--all"], cwd=folder, check=True)
+            mobile = folder / "mobile/sud"
+            copied = mobile / json.loads((mobile / "current.json").read_bytes())["version"]
+            self.assertEqual((copied / "map.json").read_bytes(), (bundle / "map.json").read_bytes())
+            self.assertTrue(json.loads((mobile / "current.json").read_bytes())["gz"])
+            self.assertEqual(gzip.decompress((copied / "map.json.gz").read_bytes()), (copied / "map.json").read_bytes())
             original = pointer.stat().st_mtime_ns
             subprocess.run(build, cwd=folder, check=True)
             self.assertEqual(pointer.stat().st_mtime_ns, original)

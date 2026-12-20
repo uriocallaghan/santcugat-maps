@@ -5,6 +5,7 @@ export default {
   sub: 'Sol arran de les teulades, ombres de cent metres',
   ui: 'light',
   bg: '#ece2d5',
+  sea: ['#bcbcac', '#2b373d'], // arran de costa i mar endins
   sun: [252, 15, '#ffc98a', 2.2],
   amb: ['#6d7cae', 0.66],
   cls: {

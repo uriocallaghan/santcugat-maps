@@ -7,6 +7,7 @@
 //
 // Coordenades: enters en passos de 500 m / 65536 (7,6 mm), com sempre. Cada vèrtex de sortida fa 8 bytes: x i z dins
 // la peça de 500 m (16 bits), color (paleta), peça de 500 m en x i z, nivell de pintat (0–63).
+import { riverPath, makeFlow } from './river-path.js';
 import earcut from 'earcut';
 
 export const QTILE = 500, QX = 65536 / QTILE;
@@ -61,7 +62,7 @@ export function createGen(out, qmax) {
   }
   // línia ja simplificada: franja amb unions en mitra suaus; als girs tancats (> 40°) es talla i s'hi posa una unió
   // rodona; tans: direccions forçades als extrems (o null)
-  function line(pts, width, ci, dash, cap0, cap1, tans) {
+  function line(pts, width, ci, dash, cap0, cap1, tans, writeFlow) {
     if (pts.length < 2) return;
     const hw = width / 2, thin = width < 0.5;
     const jseg = Math.max(6, Math.min(14, Math.ceil(hw * 1.4)));
@@ -94,6 +95,12 @@ export function createGen(out, qmax) {
             // línies primes: la quantització no les pot deixar sense gruix
             const pw = ((qa[0] - qb[0]) * nx + (qa[1] - qb[1]) * nz) / QX;
             if (pw < width * 0.6) { const ax = Math.abs(nx) > Math.abs(nz) ? 0 : 1, sg = Math.sign(ax ? nz : nx) || 1; qa[ax] = Math.min(qmax, Math.max(0, qa[ax] + sg)); }
+          }
+          if (writeFlow) {
+            // Relació entre amplada i radi del revolt. No depèn del nombre de subdivisions.
+            const turn = Math.abs(d1[0] * d2[1] - d1[1] * d2[0]);
+            const bend = Math.min(1, width * 2 * turn / Math.max(1, l1 + l2));
+            writeFlow(qa, qb, b, i === 0, i === L.length - 1 && pi === parts.length - 1, bend);
           }
           out.pos.push(qa[0], qa[1], qb[0], qb[1]);
           out.col.push(ci, ci);
@@ -160,13 +167,15 @@ export const isCmdTile = (buf) => buf.byteLength >= 16 && new Uint32Array(buf, 0
 export const angQ = (d) => ((Math.round((Math.atan2(d[1], d[0]) / (2 * Math.PI)) * 4096) % 4096) + 4096) % 4096;
 const angD = (a) => { const t = (a / 4096) * 2 * Math.PI; return [Math.cos(t), Math.sin(t)]; };
 // executa les ordres d'una peça: tornen els vèrtexs de 8 bytes i els índexs, com les peces d'abans
-export function decodeCmds(buf, qmax) {
+export function decodeCmds(buf, qmax, visit, water) {
+  let flow;
   const [, hl, nl, cl] = new Uint32Array(buf, 0, 4);
   const H = new R(new Uint8Array(buf, 16, hl)), N = new R(new Uint8Array(buf, 16 + hl, nl)), C = new R(new Uint8Array(buf, 16 + hl + nl, cl));
   const out = { pos: [], col: [], idx: [] }, lv = [];
   const g = createGen(out, qmax);
   let px = 0, pz = 0, pl = 0;
   const pt = () => { px += C.s(); pz += C.s(); return [(px * STEP) / QX, (pz * STEP) / QX]; };
+  const quantized = p => [Math.round(p[0] * QX), Math.round(p[1] * QX)];
   const n = H.u();
   for (let k = 0; k < n; k++) {
     const flags = H.u(), ci = H.u(), lvl = (pl += H.s()), t = flags & 3;
@@ -175,14 +184,23 @@ export function decodeCmds(buf, qmax) {
       const rings = []; const nr = N.u();
       for (let r = 0; r < nr; r++) { const m = N.u(), ring = []; for (let q = 0; q < m; q++) ring.push(pt()); rings.push(ring); }
       g.poly(rings, ci);
+      if (visit) visit({ t, ci, lvl, rings: rings.map(r => r.map(quantized)) }, out.pos, v0);
     } else if (t === T_LINE) {
       const w = N.u() / 1000;
       const dash = flags & 32 ? [N.u() / 1000, N.u() / 1000] : 0;
       let tans = null;
       if (flags & 16) { const a = N.u(), b = N.u(); tans = [a ? angD(a - 1) : null, b ? angD(b - 1) : null]; }
       const m = N.u(), pts = []; for (let q = 0; q < m; q++) pts.push(pt());
-      g.line(pts, w, ci, dash, !!(flags & 4), !!(flags & 8), tans);
-    } else { const r = N.u() / 1000, seg = N.u(); g.disc(pt(), r, ci, seg); }
+      const river = !dash && water?.includes(ci);
+      g.line(river ? riverPath(pts, w) : pts, w, ci, dash, !!(flags & 4), !!(flags & 8), tans,
+        river ? (flow ??= makeFlow()).line(w, lvl) : null);
+      if (visit) visit({ t, ci, lvl, pts: pts.map(quantized), w, dash,
+        caps: [flags & 4, flags & 8], tans: tans?.map(d => d && angQ(d)) }, out.pos, v0);
+    } else {
+      const r = N.u() / 1000, seg = N.u(), p = pt();
+      g.disc(p, r, ci, seg);
+      if (visit) visit({ t, ci, lvl, p: quantized(p), r, seg }, out.pos, v0);
+    }
     for (let q = v0; q < out.pos.length / 2; q++) lv.push(lvl);
   }
   const nv = out.pos.length / 2, v = new Uint8Array(nv * 8), dv = new DataView(v.buffer);
@@ -191,6 +209,8 @@ export function decodeCmds(buf, qmax) {
     dv.setUint16(i * 8, x & 0xffff, true); dv.setUint16(i * 8 + 2, z & 0xffff, true);
     v[i * 8 + 4] = out.col[i]; v[i * 8 + 5] = x >> 16; v[i * 8 + 6] = z >> 16; v[i * 8 + 7] = lv[i];
   }
-  return { v, idx: Uint32Array.from(out.idx) };
+  const result = { v, idx: Uint32Array.from(out.idx) };
+  flow?.finish(result);
+  return result;
 }
 export { LEVELS };

@@ -1,4 +1,5 @@
-import { measureRoofs } from './lidar.mjs';
+import { downhillCorners, partyWalls, railGauge, portWidth } from './urban.mjs';
+import { measurePlanes, measureRoofs } from './lidar.mjs';
 import { packMesh } from './pack-mesh.mjs';
 // Reconstrucció zenital estilitzada a partir de dades (sense fotografia):
 //   public/data/cover.webp   color base del sòl (usos del sòl d'OSM), 4 m/px
@@ -351,9 +352,41 @@ for (const el of elements) {
   }
 }
 BLD = BLD.filter((b) => inMuni(...centroid(b.outer)));
+// Assignació conservadora del material a plantes cadastrals o d'OSM.
+// Cap extrapolació per altitud, municipi o tipus de carrer.
+const materials = new Map();
+for (const el of elements) {
+  const material = el.tags?.['roof:material'];
+  if (!['slate', 'metal', 'zinc', 'steel', 'roof_tiles', 'tiles'].includes(material) || el.type === 'node') continue;
+  for (const poly of polygons(el) || []) {
+    const r = openRing(poly.outer);
+    if (r.length < 3) continue;
+    const [x0,z0,x1,z1] = bbOf(r);
+    for (let x = Math.floor(x0/50); x <= Math.floor(x1/50); x++)
+      for (let z = Math.floor(z0/50); z <= Math.floor(z1/50); z++) {
+        const k = x + z * 4096;
+        if (!materials.has(k)) materials.set(k, []);
+        materials.get(k).push({ material, r, holes: poly.inners });
+      }
+  }
+}
+if (materials.size) for (const b of BLD) {
+  const c = centroid(b.outer);
+  const local = materials.get(Math.floor(c[0]/50) + Math.floor(c[1]/50)*4096);
+  if (!local) continue;
+  const match = local.filter(({r, holes}) => b.outer.every(([x,z]) => {
+    const p = [.95*x + .05*c[0], .95*z + .05*c[1]];
+    return inside(p,r) && !holes.some(h => inside(p,h));
+  }));
+  if (match.length === 1) b.material = match[0].material;
+}
 if (JOB?.sources.lidar) {
   JOB.measuredRoofs = await measureRoofs(RAW, BLD, bbOf);
   console.log(`  ${JOB.measuredRoofs} volums amb mesures LiDAR`);
+}
+if (JOB?.heightData) {
+  JOB.heightData.planes = await measurePlanes(RAW, BLD, bbOf);
+  console.log('  Models LiDAR', JSON.stringify(JOB.heightData));
 }
 console.log(`  ${nCat} volums del cadastre + ${BLD.length - nCat} edificis d'OSM`);
 await writeMask();
@@ -418,8 +451,9 @@ const SHORT_TUN = new Set();
   for (const e of tw) if (tlen.get(find('w' + e.id)) < 26) SHORT_TUN.add(e.id);
   console.log(`  ${SHORT_TUN.size} trams en túnel curt (passos sota pont), dibuixats a cel obert`);
 }
-const roads = elements.filter((e) => e.type === 'way' && ROAD[e.tags?.highway] && (!e.tags.tunnel || SHORT_TUN.has(e.id)) && e.tags.area !== 'yes' && e.tags.highway !== 'bus_stop');
-const rails = elements.filter((e) => e.type === 'way' && e.tags?.railway === 'rail' && (!e.tags.tunnel || SHORT_TUN.has(e.id)));
+const surfaceWay = t => (!t.tunnel || t.tunnel === 'no' || t.tunnel === 'building_passage') && t.location !== 'underground';
+const roads = elements.filter((e) => e.type === 'way' && ROAD[e.tags?.highway] && (surfaceWay(e.tags) || SHORT_TUN.has(e.id)) && e.tags.area !== 'yes' && e.tags.highway !== 'bus_stop');
+const rails = elements.filter((e) => e.type === 'way' && e.tags?.railway === 'rail' && (surfaceWay(e.tags) || SHORT_TUN.has(e.id)));
 // boques de túnel: extrem d'un tram en túnel que toca una via a cel obert. d: direcció cap a dins, hw: mitja amplada
 const PORTALS = [];
 {
@@ -864,6 +898,7 @@ const COVER = [
   [(t) => t.leisure === 'track', '#cf9c8a', 0, 9],
   [(t) => t.natural === 'water' || t.landuse === 'reservoir' || t.landuse === 'basin', '#6aa9a8', 0, 10],
 ];
+let terrainAt;
 // SKIP_RASTER=1: no refà els ràsters (cover, fx, height), per iterar ràpid sobre la geometria
 if (!process.env.SKIP_RASTER) {
 const s = 1 / RES;
@@ -1063,6 +1098,7 @@ const H = (x, z) => {
   const ix = fx | 0, iz = fz | 0, tx = fx - ix, tz = fz - iz;
   return (dem[iz * nc + ix] * (1 - tx) + dem[iz * nc + ix + 1] * tx) * (1 - tz) + (dem[(iz + 1) * nc + ix] * (1 - tx) + dem[(iz + 1) * nc + ix + 1] * tx) * tz;
 };
+terrainAt = H;
 // llum del nord-oest (convenció cartogràfica) combinada amb una mica de llum zenital
 const fx = Buffer.alloc(PX * PX * 3);
 const L1 = [-0.5, 0.7, -0.5], n1l = Math.hypot(...L1);
@@ -1102,7 +1138,7 @@ await sharp(fx, raw3).webp({ lossless: true, effort: 6 }).toFile(OUT + 'fx.webp'
 console.log('Carrers…');
 const flat = { pos: [], col: [], idx: [] };
 // Cada entrada de la paleta és [rol, modulació]. Els estils del visor donen un color a cada rol.
-const ROLES = ['water', 'path', 'track', 'footway', 'cycleway', 'sidewalk', 'rail', 'railtrack', 'road', 'marking', 'poolrim', 'pool', 'parking', 'parkingdirt', 'pitch', 'pitchhard', 'pitchclay', 'pitchline', 'plaza', 'kerb', 'gutter', 'garden', 'sleeper', 'railsteel', 'platform', 'manhole', 'markingy', 'markingg', 'markingb'];
+const ROLES = ['water', 'path', 'track', 'footway', 'cycleway', 'sidewalk', 'rail', 'railtrack', 'road', 'marking', 'poolrim', 'pool', 'parking', 'parkingdirt', 'pitch', 'pitchhard', 'pitchclay', 'pitchline', 'plaza', 'kerb', 'gutter', 'garden', 'sleeper', 'railsteel', 'platform', 'manhole', 'markingy', 'markingg', 'markingb', 'drybed'];
 const PALETTE = [];
 const pal = (c) => { const k = c.join(','); let i = PALETTE.findIndex((q) => q.join(',') === k); if (i < 0) { i = PALETTE.length; PALETTE.push(c); } return i; };
 const role = (name, mod = 1) => { const r = ROLES.indexOf(name); if (r < 0) throw new Error('rol ' + name); return [r, +mod.toFixed(2)]; };
@@ -1209,7 +1245,7 @@ function dashed(pts, [on, offLen]) {
 const rank = Object.keys(ROAD);
 const ROAD_MOD = { pedestrian: 1, motorway: 0.8, trunk: 0.83, primary: 0.87, secondary: 0.9, tertiary: 0.94, residential: 1, unclassified: 1.03, living_street: 1.14, service: 1.06 };
 const MINOR_ROLE = { path: role('path'), track: role('track'), bridleway: role('path'), footway: role('footway'), cycleway: role('cycleway'), steps: role('footway') };
-const water = elements.filter((e) => e.type === 'way' && ['river', 'stream', 'canal'].includes(e.tags?.waterway) && !e.tags.tunnel);
+const water = elements.filter((e) => e.type === 'way' && ['river', 'stream', 'canal'].includes(e.tags?.waterway) && surfaceWay(e.tags));
 
 // jardins: parcel·les residencials amb vegetació (cadastre + ortofoto) i gespa i jardins mapats a OSM, sota de tot
 {
@@ -1280,8 +1316,24 @@ let triPrev = 0;
 const stage = (n) => { if (process.env.STAGES) console.log('   ', n, (flat.idx.length / 3 - triPrev) | 0); triPrev = flat.idx.length / 3; };
 stage('aparcaments i pistes');
 // ordre: rieres, camins, places, voreres, vies, carrers (de menors a majors), ponts, carrils bici, marques, piscines
-for (const w of water) for (const l of linesOf(w)) w.tags.waterway === 'river' ? pushLine(smoothAny(l), 8, role('water'), 0, false, 0.05) : pushLine(l, 2.2, role('water'));
+for (const w of water) {
+  const t = w.tags, river = t.waterway === 'river';
+  const width = +t.width >= .5 && +t.width <= 100 ? +t.width : river ? 8 : 2.2;
+  // Un curs estacional no es representa com a sec permanent.
+  const color = t.dry === 'yes' ? role('drybed') : role('water', t.intermittent === 'yes' || t.seasonal === 'yes' ? .82 : 1);
+  for (const l of linesOf(w)) river ? pushLine(smoothAny(l), width, color, 0, false, .05) : pushLine(l, width, color);
+}
 stage('rieres');
+// La màscara final del terme es manté. Respectem els buits dels molls.
+for (const el of elements) {
+  const t = el.tags || {}, w = portWidth(t);
+  if (!w || el.type === 'node' || t.highway) continue;
+  const color = t.man_made === 'pier' ? role('sidewalk') : role('track', .88);
+  if (el.type === 'relation' || (el.geometry?.length >= 4 &&
+      el.geometry[0].lon === el.geometry.at(-1).lon && el.geometry[0].lat === el.geometry.at(-1).lat && t.area !== 'no')) {
+    for (const poly of polygons(el) || []) if (poly.outer.length >= 4) pushPoly(openRing(poly.outer), poly.inners.map(openRing), color);
+  } else for (const line of linesOf(el)) if (line.length >= 2) pushLine(line, w, color, 0, false, .03);
+}
 for (const k of ['path', 'track', 'bridleway', 'footway', 'cycleway', 'steps'])
   for (const w of roads.filter((r) => r.tags.highway === k)) {
     // corriols i pistes: prims, com abans; voreres i carrils bici: suavitzats
@@ -1328,7 +1380,10 @@ const FILLETS = [];
         let j = i, acc = 0, dpt = null, len = 0;
         while (j + dir >= 0 && j + dir < l.length) {
           const a = l[j], b = l[j + dir]; acc += Math.hypot(b[0] - a[0], b[1] - a[1]); j += dir;
-          if (!dpt && acc >= 6) dpt = b;
+          if (!dpt && acc >= 6) {
+            const f = (acc - 6) / Math.max(1e-6, Math.hypot(b[0] - a[0], b[1] - a[1]));
+            dpt = [b[0] + f * (a[0] - b[0]), b[1] + f * (a[1] - b[1])];
+          }
           len = acc;
           if ((at.get(key(b))?.size || 0) >= 2) break;
         }
@@ -1522,18 +1577,18 @@ for (const l of railL) pushLine(l, 3.5, role('railtrack'), 0, false, 0.12);
   const SL = role('sleeper'), SL2 = role('sleeper', 0.93), ST = role('railsteel');
   let nS = 0, km = 0;
   for (const { w, lines } of railW) {
-    const hg = (/1668/.test(w.tags.gauge || '') ? 1.668 : 1.435) / 2 + 0.035;
+    const hg = railGauge(w.tags) / 2 + 0.035;
     for (const l of lines) {
       alongLine(l, 0.6, 0.3, (p, d) => {
         if (!inMuni(p[0], p[1], 30)) return;
-        const n = [-d[1], d[0]], a = 1.3, b = 0.13;
+        const n = [-d[1], d[0]], a = Math.max(.72, hg + .54), b = 0.13;
         pushPoly([[p[0] - n[0] * a - d[0] * b, p[1] - n[1] * a - d[1] * b], [p[0] + n[0] * a - d[0] * b, p[1] + n[1] * a - d[1] * b], [p[0] + n[0] * a + d[0] * b, p[1] + n[1] * a + d[1] * b], [p[0] - n[0] * a + d[0] * b, p[1] - n[1] * a + d[1] * b]], [], nS % 7 === 3 ? SL2 : SL);
         nS++; km += 0.0006;
       });
     }
   }
   for (const { w, lines } of railW) {
-    const hg = (/1668/.test(w.tags.gauge || '') ? 1.668 : 1.435) / 2 + 0.035;
+    const hg = railGauge(w.tags) / 2 + 0.035;
     for (const l of lines) for (const sd of [-1, 1]) pushLine(offsetPts(l, sd * hg), 0.15, ST, 0, false, 0.02);
   }
   console.log(`  via: ${nS} travesses (${km.toFixed(1)} km de via al terme)`);
@@ -1571,8 +1626,12 @@ for (const e of SURF.island) pushPoly(e.outer, e.holes, role('sidewalk'));
 console.log(`  ${FILLETS.length} cantonades arrodonides (${FILLETS.filter((f) => f.fs).length} amb la vorera arrodonida)`);
 stage('calçades');
 // els ponts, per sobre de tot el que passa per sota
-if (!STREETS) for (const k of carOrder)
-  for (const w of roads.filter((r) => r.tags.highway === k && isBridge(r.tags))) for (const l of centre(w)) pushLine(l, carWidth(w.tags), roadCol(k), 0, false, 0.12);
+if (!STREETS) {
+  const bridges = roads.filter(w => carOrder.includes(w.tags.highway) && isBridge(w.tags));
+  const level = w => Number.isFinite(+w.tags.layer) ? +w.tags.layer : 1;
+  bridges.sort((a, b) => level(a) - level(b) || carOrder.indexOf(a.tags.highway) - carOrder.indexOf(b.tags.highway));
+  for (const w of bridges) for (const l of centre(w)) pushLine(l, carWidth(w.tags), roadCol(w.tags.highway), 0, false, .12);
+}
 // dins del túnel: la calçada (o la via) continua uns 25 m, cada cop més fosca
 {
   const cut = (L, s0, s1) => {
@@ -2153,7 +2212,7 @@ console.log('Marques vials…');
     pushLine(l, 6.2, role('rail'), 0, false, 0.12);
     pushLine(l, 3.5, role('railtrack'), 0, false, 0.12);
     alongLine(l, 0.6, 0.3, (p, d) => {
-      const n = [-d[1], d[0]], a = 1.3, b = 0.13;
+      const n = [-d[1], d[0]], a = Math.max(.72, hg + .54), b = 0.13;
       pushPoly([[p[0] - n[0] * a - d[0] * b, p[1] - n[1] * a - d[1] * b], [p[0] + n[0] * a - d[0] * b, p[1] + n[1] * a - d[1] * b], [p[0] + n[0] * a + d[0] * b, p[1] + n[1] * a + d[1] * b], [p[0] - n[0] * a + d[0] * b, p[1] - n[1] * a + d[1] * b]], [], SL);
     });
     for (const sd of [-1, 1]) pushLine(offsetPts(l, sd * hg), 0.15, ST, 0, false, 0.02);
@@ -2171,7 +2230,7 @@ console.log('Marques vials…');
   // carrers en pas sota la via (túnel curt): [a, b, mitja amplada]
   const under = roads.filter((w) => SHORT_TUN.has(w.id)).flatMap((w) => linesOf(w).flatMap((l) => l.slice(1).map((b, i) => [l[i], b, CAR.includes(w.tags.highway) ? carWidth(w.tags) / 2 : (ROAD[w.tags.highway]?.[0] || 3) / 2])));
   for (const { w, lines } of railW) {
-    const hg = (/1668/.test(w.tags.gauge || '') ? 1.668 : 1.435) / 2 + 0.035;
+    const hg = railGauge(w.tags) / 2 + 0.035;
     for (const l of lines) {
       if (!inMuni(l[0][0], l[0][1], 60) && !inMuni(l[l.length - 1][0], l[l.length - 1][1], 60)) continue;
       if (isBridge(w.tags)) { drawTrack(l, hg); nRB++; continue; }
@@ -2289,6 +2348,16 @@ const METAL = ['#e3e6e8', '#d6dbde', '#cbd1d6', '#eaebea', '#c1c9cf', '#dadfe0']
 // tipus de coberta: 0 teula, 1 terrat de rajola, 2 terrat clar, 3 metall, 4 volum de coberta
 function roofStyle(b, a) {
   if (b.forceStyle) return b.forceStyle;
+  if (b.material) {
+    const metal = ['metal','zinc','steel'].includes(b.material);
+    const kind = metal ? 'metal' : b.rise < .55 ? 'flat' : 'tile';
+    return { col: [metal ? 3 : 0, Math.floor(hash(b.id) * 255), b.use | (b.material === 'slate' ? 128 : 0)],
+      hip: b.gable != null || (kind === 'tile' && a > 22), kind };
+  }
+  if (b.gable != null) {
+    const metal = b.use === 3;
+    return { col: [metal ? 3 : 0, Math.floor(hash(b.id) * 255), b.use], hip: true, kind: metal ? 'metal' : 'tile' };
+  }
   if (b.rise < 0.55) {
     const metal = b.use === 3;
     return { col: [metal ? 3 : 2, Math.floor(hash(b.id) * 255), b.use], hip: false, kind: metal ? 'metal' : 'flat' };
@@ -2321,7 +2390,7 @@ let nMerged = 0, nMergedParts = 0, nTall = 0;
   const ar = (b) => Math.abs(area(b.outer)) - b.holes.reduce((t, hh) => t + Math.abs(area(hh)), 0);
   const modeH = (set) => { const fa = new Map(); for (const b of set) fa.set(b.floors, (fa.get(b.floors) || 0) + ar(b)); return [...fa.entries()].reduce((x, y) => (y[1] > x[1] ? y : x))[0]; };
   for (const parts of byRef.values()) {
-    if (parts.length < 2 || parts.length > 60) continue;
+    if (parts.length < 2 || parts.length > 60 || parts.some(b => b.material !== parts[0].material)) continue;
     const tot = parts.reduce((t, b) => t + ar(b), 0);
     // de teula si ho és la major part de la superfície (cada volum amb el seu tipus)
     const aTile = parts.filter((b) => roofStyle(b, ar(b)).kind === 'tile').reduce((t, b) => t + ar(b), 0);
@@ -2329,7 +2398,7 @@ let nMerged = 0, nMergedParts = 0, nTall = 0;
     const U = unionPolys(parts.map((b) => ({ outer: b.outer, holes: b.holes })));
     if (!U) continue;
     const lead = parts.reduce((x, y) => (ar(y) > ar(x) ? y : x));
-    const st0 = roofStyle(lead, ar(lead)), st = { col: [0, st0.col[1], lead.use], hip: false, kind: 'tile' };
+    const st0 = roofStyle(lead, ar(lead)), st = { col: [0, st0.col[1], st0.col[2]], hip: false, kind: 'tile' };
     for (const piece of U) {
       const set = parts.filter((b) => insideRing(centroid(b.outer), piece.outer) && !piece.holes.some((hh) => insideRing(centroid(b.outer), hh)));
       if (!set.length) continue;
@@ -2423,13 +2492,15 @@ for (const b of BLD) {
   // resta (teulades inclinades, quatre aigües, caixes d'escala) va com a triangles a bp/bc/bi
   const RQ = all.map((r) => r.map(qi));
   const BC = { R: RQ, yTop: qy(h + PH), col: col.slice(0, 3), mode: 0, yCap: 0 };
+  BC.col[2] += 256 * downhillCorners(outer, terrainAt);
   ch.cmds.push(BC);
   void off;
   if (ruin) nruin++;
   else if (quad) {
-    // teulada a quatre aigües amb carener al llarg del costat llarg
+    // Dues aigües si hi ha dos plans mesurats. Per defecte, quatre aigües.
     let [v0, v1, v2, v3] = quad.pts, ids = quad.ids;
-    if (Math.hypot(v1[0] - v0[0], v1[1] - v0[1]) < Math.hypot(v2[0] - v1[0], v2[1] - v1[1])) { [v0, v1, v2, v3] = [v1, v2, v3, v0]; ids = [ids[1], ids[2], ids[3], ids[0]]; }
+    const gable = b.forceStyle ? null : b.gable;
+    if (gable != null ? gable === 1 : Math.hypot(v1[0] - v0[0], v1[1] - v0[1]) < Math.hypot(v2[0] - v1[0], v2[1] - v1[1])) { [v0, v1, v2, v3] = [v1, v2, v3, v0]; ids = [ids[1], ids[2], ids[3], ids[0]]; }
     const L = (Math.hypot(v1[0] - v0[0], v1[1] - v0[1]) + Math.hypot(v2[0] - v3[0], v2[1] - v3[1])) / 2;
     const W = (Math.hypot(v2[0] - v1[0], v2[1] - v1[1]) + Math.hypot(v3[0] - v0[0], v3[1] - v0[1])) / 2;
     const cx = (v0[0] + v1[0] + v2[0] + v3[0]) / 4, cz = (v0[1] + v1[1] + v2[1] + v3[1]) / 4;
@@ -2439,14 +2510,20 @@ for (const b of BLD) {
     const tq = bp.length / 3;
     for (let k = 0; k < 4; k++) { const q = RQ[0][ids[k]]; bp.push(q[0], qy(h + PH), q[1]); bc.push(...col, 255); }
     const r0 = bp.length / 3;
-    bp.push(qv(cx - (ax / al) * half), qy((h + rh)), qv(cz - (az2 / al) * half));
-    bp.push(qv(cx + (ax / al) * half), qy((h + rh)), qv(cz + (az2 / al) * half));
+    if (gable != null) {
+      // Els extrems cauen exactament sobre les parets dels frontons.
+      for (const [a0, a1] of [[v0, v3], [v1, v2]]) bp.push(qv((a0[0] + a1[0]) / 2), qy(h + rh), qv((a0[1] + a1[1]) / 2));
+    } else {
+      bp.push(qv(cx - (ax / al) * half), qy(h + rh), qv(cz - (az2 / al) * half));
+      bp.push(qv(cx + (ax / al) * half), qy(h + rh), qv(cz + (az2 / al) * half));
+    }
     bc.push(...col, 255, ...col, 255);
     const T = (k) => tq + k, R0 = r0, R1 = r0 + 1;
     bi.push(T(0), T(1), R1, T(0), R1, R0, T(1), T(2), R1, T(2), T(3), R0, T(2), R0, R1, T(3), T(0), R0);
     // ràfec de 35 cm amb cantell: la teulada surt de la paret i hi deixa una ratlla d'ombra
     // (només als costats on a fora no hi ha cap altre edifici ni una altra parcel·la)
     const eOffs = RD.eaveOffsets(b, [v0, v1, v2, v3], 0.35);
+    if (gable != null) eOffs[1] = eOffs[3] = 0;
     const eave = eOffs.some(Boolean) && insetRing([v0, v1, v2, v3], eOffs.map((d) => -d));
     if (eave) {
       const yE = h - 0.35 * (rh / Math.max(W / 2, 0.5)), e0 = bp.length / 3;
@@ -2463,7 +2540,7 @@ for (const b of BLD) {
     const tl = [T(0), T(1), R1, T(0), R1, R0, T(1), T(2), R1, T(2), T(3), R0, T(2), R0, R1, T(3), T(0), R0];
     const tris = [];
     for (let k = 0; k < tl.length; k += 3) tris.push([dq(tl[k]), dq(tl[k + 1]), dq(tl[k + 2])]);
-    RD.quadRoof(b, [0, 1, 2, 3].map((k) => dq(T(k))), dq(R0), dq(R1), tris, col, key, a);
+    if (gable == null) RD.quadRoof(b, [0, 1, 2, 3].map((k) => dq(T(k))), dq(R0), dq(R1), tris, col, key, a);
   } else if (false) {
     const rh = Math.min(Math.sqrt(a) * 0.24, 4);
     const apex = bp.length / 3;
@@ -2547,6 +2624,7 @@ for (let k = 0; k < chunks.length; k++) {
   const v = new Uint8Array(nv * 12), dv = new DataView(v.buffer);
   let maxY = 0;
   for (const c of cmds) maxY = Math.max(maxY, c.yTop / QY);
+  partyWalls(cmds);
   const og = { p: [], c: [], i: [] };
   for (const c of cmds) building(og, c.R, c.yTop, c.col, c.mode, c.yCap);
   for (let i = 0; i < nv; i++) {

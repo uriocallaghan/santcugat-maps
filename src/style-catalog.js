@@ -1,3 +1,7 @@
-// El visor necessita els colors i els shaders de totes les làmines abans de dibuixar.
-const files = import.meta.glob('./estils/*.js', { import: 'default', eager: true });
-export default Object.keys(files).sort().map(key => files[key]).filter(style => style?.id);
+// Només les làmines del dock. La resta es conserva al repositori.
+import golden from './estils/26-daurada.js';
+import fields from './estils/04-campanya.js';
+import dawn from './estils/18-daurada-mati.js';
+import sunset from './estils/31-posta-de-foc.js';
+
+export default [golden, fields, dawn, sunset];
