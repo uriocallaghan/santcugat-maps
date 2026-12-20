@@ -324,16 +324,6 @@ body:not(.ready).search-enabled .dock-actions > :not(#search-toggle) { display: 
 #map-search p { color: var(--ink-soft); }
 #map-search p:empty { display: none; }
 
-/* marc negre arrodonit a tota la vora de la finestra (per sobre del mapa, per sota dels controls) */
-/* (es mesura des de dalt i amb l'alçada visible, 100dvh: a l'iPhone, «inset» compta també la zona de sota les barres
-   de Safari i la vora de baix sortia d'un altre gruix; així les quatre fan el mateix) */
-body::after {
-  --f: 5px;
-  content: ''; position: fixed; top: var(--f); left: var(--f); width: calc(100vw - 2 * var(--f)); height: calc(100vh - 2 * var(--f));
-  height: calc(100dvh - 2 * var(--f)); border-radius: 12px; pointer-events: none; z-index: 4;
-  box-shadow: 0 0 0 100vmax #000;
-}
-@media (max-width: 640px) { body::after { --f: 4px; border-radius: 10px; } }
 .credits, .scalebar { z-index: 5; }
 /* (amb el marc, crèdits, escala i dock entren una mica cap a dins) */
 @media (min-width: 761px) { .credits { left: 28px !important; bottom: 20px !important; } .scalebar { left: 34px !important; bottom: 44px !important; } .dock { bottom: max(40px, env(safe-area-inset-bottom)); } }
@@ -369,3 +359,13 @@ body::after {
 .place-actions button:disabled { opacity:.5; }
 .saved-place, #star-place[aria-pressed=true] { color:#ffd879; }
 .saved-place { margin-right:8px; }
+
+#region { pointer-events:none; }
+#region { position:fixed; inset:0; width:100%; height:100lvh; background:radial-gradient(ellipse at 38% 36%,#456365,#223f47 68%,#18333d); }
+#scene { background:transparent; }
+#map-controls { position:fixed; right:max(16px,env(safe-area-inset-right)); top:max(16px,env(safe-area-inset-top)); z-index:6; display:grid; border-radius:17px; overflow:hidden; background:#172225da; box-shadow:0 2px 10px #0002; }
+#map-controls button { display:grid; place-items:center; width:44px; height:44px; color:white; background:none; border:none; font:400 25px system-ui; cursor:pointer; touch-action:manipulation; }
+#map-controls button:hover { background:#ffffff18; }
+.regional .dock-actions > :not(#search-toggle), .regional .place-actions {display:none}
+.regional .dock:not(.searching) #search-toggle { width:auto; padding:0 16px; gap:10px; display:flex; font:500 14px system-ui; }
+.regional #search-toggle::after { content:'Cerca un municipi'; white-space:nowrap; }

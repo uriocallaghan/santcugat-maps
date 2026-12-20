@@ -87,7 +87,7 @@
       const placePath = location.pathname?.startsWith('/catalunya/');
       if (placePath && !mapId) {
         window.__atlasIndex = fetch('/atlas/search.json', {priority:'high'}).then(r => r.ok ? r.json() : null).catch(() => null);
-      } else {
+      } else if (mapId || query.has("x") || query.has("original")) {
       window.__mapRequest = firstPack(mapId, query, location.hash, true);
       // A Pages la capçalera es pot llegir mentre baixa el motor 3D.
       const readFirst = /* EARLY_READER */ null;
@@ -201,6 +201,12 @@
     </style>
   </head>
   <body>
+    <canvas id="region" aria-hidden="true"></canvas>
+    <div id="map-controls">
+      <button id="whole" aria-label="Veure tot Catalunya" title="Veure tot Catalunya"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></svg></button>
+      <button id="closer" aria-label="Apropa">+</button>
+      <button id="further" aria-label="Allunya">−</button>
+    </div>
     <canvas id="scene"></canvas>
     <script>
       // El mateix context que reutilitza WebGLRenderer quan arriba el mòdul.
@@ -253,7 +259,7 @@
     </div>
 
     <footer class="credits">
-      © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://www.icgc.cat" target="_blank" rel="noopener">ICGC</a> · <a href="https://geociutat.santcugat.cat" target="_blank" rel="noopener">Ajuntament de Sant Cugat</a>
+      © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://www.icgc.cat" target="_blank" rel="noopener">ICGC</a> · Copernicus DEM · DLR/Airbus
     </footer>
 
     <div id="loader">
@@ -301,7 +307,7 @@
         };
         const preview = window.__opening;
         window.__showOpening();
-        if (location.pathname.startsWith('/catalunya/') || new URLSearchParams(location.search).has('map') || preview) {
+        if (!window.__mapRequest || location.pathname.startsWith('/catalunya/') || new URLSearchParams(location.search).has('map') || preview) {
           map.remove();
           L.querySelector('.lt-meta').setAttribute('aria-label', 'Carregant el mapa');
           window.__loader = { set(p) { L.querySelector('.lt-pct').textContent = Math.round(p * 100) + ' %'; } };
@@ -359,6 +365,6 @@
         };
       })();
     </script>
-    <script type="module" src="/src/main.js"></script>
+    <script type="module" src="/src/atlas.js"></script>
   </body>
 </html>

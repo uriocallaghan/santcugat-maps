@@ -217,3 +217,20 @@ Cotxes, furgonetes, autobusos, motos i bicicletes que circulen pels carrils real
   - **Posicions reals** (`netlify/functions/trens.mjs` → `/api/trens`): les dades obertes d'FGC (`posicionament-dels-trens`) no són contínues: FGC publica una captura cada ~2 min (de vegades se'n salta una), així que quan arriba una posició pot tenir de 0 a 2-4 min. La funció retorna l'hora de la captura (`ts`, del `data_processed` del conjunt menys ~4 s), l'hora del servidor (`now`) i quan n'espera una de nova (`next`); la CDN la guarda fins aleshores. El navegador no dibuixa la posició vella: per a cada tren fa córrer un tren «previst» des de la posició d'FGC durant l'antiguitat de la dada (corbes, parades i estades a les andanes) i el tren visible hi convergeix sense salts. Comprovat amb dues captures reals separades 2 min: error mitjà de ~1.260 m (abans) a ~90 m. Límit: si un tren s'està més estona de l'habitual a una estació (p. ex. esperant l'enllaç S1/S2 a Sant Cugat), el previst l'haurà fet arrencar fins a la captura següent.
     El previst avança amb el rellotge real, no amb els fotogrames: en tornar d'estar en segon pla (mòbil bloquejat) o d'un zoom llunyà, els trens apareixen on toca i es torna a preguntar de seguida (abans, després d'uns 40 s sense dibuixar trens el sondeig es quedava aturat per sempre). Si les dades tenen més de 6 min (FGC encallat), no es mostra cap tren. Silenci nocturn (cap crida a FGC) només de 03:10 a 04:20, l'única franja sense trens cap nit segons el GTFS d'FGC (feiners: darrer ~00:35, primer 04:32; caps de setmana i festius: darrer 02:46, primer 05:19).
 - **Càrrega**: la pantalla de càrrega no es treu fins que hi ha els edificis de la vista i s'han dibuixat els primers fotogrames sencers (res d'aparèixer primer el pla i després, de cop, els edificis). `lanes.bin` es llegeix en un treballador (`src/lanes-worker.js`) i el programa dels vehicles es compila abans que calgui: cap batzegada en acostar-s'hi.
+
+## Mapa continu de Catalunya
+
+La portada obre la vista conjunta. Els enllaços de municipis continuen admetent les coordenades locals. Per obrir la cartografia original de Sant Cugat, fes servir `/?original=1`.
+
+La base regional es genera amb els 947 paquets de producció que contenen les cobertes, màscares i cotes. Calen NumPy, Pillow i SciPy. A partir d’una còpia del lloc estàtic a `SITE`, amb la configuració de primera vista corresponent a `ATLAS_START_CONFIG`, executa
+
+```sh
+python3 scripts/atlas/continuous.py "$SITE/atlas" "$SITE/regio-v1"
+ATLAS_START_CONFIG="$ATLAS_START_CONFIG" npx vite build --mode pages --outDir data-raw/ui-continu
+node scripts/atlas/assemble-pages.mjs "$SITE" data-raw/ui-continu
+node --test tests/*.test.mjs
+```
+
+Per desenvolupar en local, serveix també `regio-v1` des de l’arrel pública del visor. La piràmide fa servir coordenades UTM 31N, sis nivells, peces de 512 px i paquets de 2 × 2 peces. Si es regeneren les dades amb una altra versió, canvia també el nom de la carpeta a region.js, les capçaleres i l’exclusió de la memòria cau del service worker.
+
+La versió prèvia és l’etiqueta `abans-mapa-continu-20261220` i el desplegament de Pages `a494ee8f-4238-4ad3-b82a-22da6988958e`. Els paquets geogràfics es conserven fora de Git.

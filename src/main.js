@@ -1,24 +1,27 @@
+import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home} from './controls.js';
+import {extendSurface,linkTiles,padTexture} from './neighbours.js';
+import {region,paintRegion} from './region.js';
 import { createRivers } from './rivers.js';
 import FlatWorker from './flat-worker.js?worker&inline';
 import { focusCovers, covers } from './focus.js';
 import * as THREE from 'three';
 import { createPost, OPT } from './post.js';
 import { slug } from './places.js';
-import { setupMapSearch, mapUrl } from './map-search.js';
+import { mapUrl } from './map-search.js';
 import { STYLES, CLS, OWN_MODES } from './styles.js';
 import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVert, flatFrag, buildVert, buildFrag, depthVert, depthFrag, groundInfoFrag, flatInfoVert, flatInfoFrag, treesInfoFrag, buildInfoFrag, treeHVert, treeHFrag } from './shaders.js';
 
 import { redChannel, supportsRedBitmap } from './red-channel.js';
 import { tileQueue } from './tile-queue.js';
 import { batchBuildings } from './building-batches.js';
-import { openMap, atlasRoot } from './map-data.js';
+import { openMap } from './map-data.js';
 import { seesSea, loadCoast, paintSea } from './mar.js';
-import { halfH, tileWindow, initialCamera, clampCamera, maxHeight, DETAIL_SHOW } from './tile-window.js';
+import { halfH, tileWindow, initialCamera, DETAIL_SHOW } from './tile-window.js';
 
 window.__atlasModuleReady?.();
 delete window.__atlasModuleReady;
 performance.mark('map-module');
-let initialId = new URLSearchParams(location.search).get('map');
+let initialId = region.initial?.id ?? new URLSearchParams(location.search).get('map');
 if (window.__atlasIndex) {
   const path = location.pathname.split('/')[2];
   const map = (await window.__atlasIndex)?.find(m => slug(m.name) === path);
@@ -43,10 +46,10 @@ function anticipateMap(url) {
   const request = window.__firstPack?.(url.searchParams.get('map'), url.searchParams, url.hash);
   if (request) anticipated = { href: url.href, aspect: innerWidth / innerHeight, request };
 }
-setupMapSearch(atlasRoot, () => running ? active.id : initialId, (url, permanent) => {
+region.search = {current: () => running ? active.id : initialId, go: (url, permanent) => {
   if (running) navigate(url, true, permanent);
   else location.assign(permanent);
-}, anticipateMap, () => running ? view : null);
+}, anticipateMap, view: () => running ? view : null};
 document.body.classList.add('search-enabled');
 let firstMap = openMap(initialId, window.__mapRequest?.mapController, window.__mapRequest);
 delete window.__mapRequest;
@@ -57,7 +60,7 @@ const VW = () => Math.max(1, canvas.clientWidth || innerWidth), VH = () => Math.
 const isMobile = matchMedia('(pointer: coarse)').matches || VW() < 700;
 
 // ---------- Renderer i càmera zenital ----------
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
+const renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
 const directRed = supportsRedBitmap(renderer.getContext());
 // resolució per pressupost de píxels: nítid en pantalles petites, lleuger en les grans
 // (en un portàtil Retina, 2,1 M de píxels feien dibuixar a ~1,2× i el navegador ho estirava a 2×: d'aquí el desenfocament)
@@ -232,7 +235,7 @@ const FADE_BASE_ROLES = ['path', 'footway', 'cycleway', 'track', 'sidewalk'];
 const FADE = { sleeper: 230, railsteel: 520, marking: 1100, markingy: 1100, markingg: 1100, markingb: 1100, kerb: 1400, gutter: 1400, path: 2600, footway: 2600, cycleway: 2800, track: 3400, sidewalk: 5200 };
 const FADE_BASE = Math.min(...FADE_BASE_ROLES.map((r) => FADE[r])) * 1.7;
 const shared = {
-  uSize: { value: SIZE },
+  uSize: { value: SIZE }, uBorder: {value:0},
   uSun: { value: toSun },
   uShadow: { value: shadowVec },
   uBg: { value: BG },
@@ -586,12 +589,12 @@ function styleIndex(hash) {
 }
 
 async function decode(source, tile) {
-  const buf = await source.binary(tile.f, tile.pack);
+  const buf = await (tile.other||source).binary(tile.local||tile.f, tile.pack);
   if (source.signal.aborted) throw source.signal.reason;
-  const qmax = Math.ceil(source.meta.size / 500) * 65536 - 1;
+  const qmax = Math.ceil((tile.other||source).meta.size / 500) * 65536 - 1;
   const stride = source.blocks.has(tile) || source.roofs.has(tile) ? 12 : 8;
   const water = stride === 8 && !tile.d ? source.water : null;
-  const result = await workerDecode(source, buf, { qmax, stride, water });
+  const result = await workerDecode(source, buf, { qmax, stride, water, offset:tile.offset });
   source.decodeMs += result.decodeMs;
   return result;
 }
@@ -666,12 +669,12 @@ async function prepare(source, url) {
   return { cover, fx, mask, meshes, start };
 }
 
-let preparing = prepare(active, new URL(location.href));
+let preparing = prepare(active, region.initial?.url ?? new URL(location.href));
 const post = createPost(renderer, shared);
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
 function makePlane() {
-  const ground = new THREE.PlaneGeometry(SIZE * 1.3, SIZE * 1.3);
+  const ground = new THREE.PlaneGeometry(SIZE + 5000, SIZE + 5000);
   ground.rotateX(-Math.PI / 2);
   ground.translate(SIZE / 2, 0, SIZE / 2);
   return ground;
@@ -1017,6 +1020,53 @@ function expandTerrain(source, now) {
   }).finally(() => { source.expanding = false; });
 }
 
+async function neighbours(source,now) {
+  if (!source.id || source.linking || source.expanding || source.rasterWindow ||
+      moving || pending || view.h>9500 || now<source.checkAfter || navigator.connection?.saveData) return;
+  source.checkAfter=now+350;
+  const links=source.links??=new Set([source.id]);
+  if(links.size>(isMobile?2:4))return;
+  const id=region.adjacent(links);
+  if(!id)return;
+  source.linking=true;
+  const controller=new AbortController();
+  const stop=()=>controller.abort();
+  source.signal.addEventListener('abort',stop,{once:true});
+  let land,outline;
+  try {
+    const other=await openMap(id,controller);
+    const m=other.meta;
+    const dx=m.bbox.minE-meta.bbox.minE,dz=meta.bbox.maxN-m.bbox.maxN;
+    const offset={dx,dz,size:SIZE,side:m.size,yr:m.yRange/meta.yRange};
+    outline=await loadTextureR(other,'mask.webp');
+    land=await loadTextureR(other,m.atlas.surface?'surface.webp':'cover.webp',true);
+    if(source!==active)return;
+    if(!source.originalMask){
+      const border=Math.min(Math.floor((renderer.capabilities.maxTextureSize-meta.px)/4)*2,2*Math.ceil(1000*meta.px/SIZE));
+      if(border>0){
+        source.originalMask=mask;
+        const oldCover=cover;
+        groundUniforms.uCover.value=cover=padTexture(THREE,renderer,cover,border);
+        oldCover.dispose();
+        groundUniforms.uMask.value=post.uniforms.tMask.value=mask=padTexture(THREE,renderer,mask,border/2);
+        shared.uBorder.value=border*SIZE/meta.px;
+      }
+    }
+    const pad=shared.uBorder.value;
+    extendSurface(renderer,cover,mask,land,outline,{...offset,dx:dx+pad,dz:dz+pad,size:SIZE+2*pad});
+    linkTiles(source,other,offset);
+    links.add(id);
+    performance.mark('atlas-neighbour',{detail:id});
+    post.resetHistory(); touch();
+  } catch(error) {
+    if(!source.signal.aborted)console.warn('Municipi adjacent',id,error);
+    source.checkAfter=now+8000;
+    controller.abort();
+    source.signal.removeEventListener('abort',stop);
+  } finally {
+    land?.dispose();outline?.dispose();source.linking=false;
+  }
+}
 function streamTiles(now) {
   const show = view.h < detailHeight();
   if (show !== detailShown) {
@@ -1027,6 +1077,7 @@ function streamTiles(now) {
   if (document.hidden || pending) return;
   const source = active;
   expandTerrain(source, now);
+  neighbours(source,now);
   const approaching = zoomAnim.on ? Math.min(view.h, zoomAnim.h1) : view.h;
   const loadRoofs = roofOn || approaching < roofH();
   let layers = loadRoofs ? source.baseWithRoofs : source.base;
@@ -1079,15 +1130,7 @@ groundUniforms.uMask.value = mask;
 
 // ---------- Controls: només desplaçar i fer zoom ----------
 const view = { ...first.start };
-const goal = { ...view };
-const H_MIN = 140;
-const maxH = () => maxHeight(meta.muni, camera.aspect);
-const clampView = v => clampCamera(v, meta.muni, camera.aspect);
-function screenToGround(sx, sy, v) {
-  const nx = (sx / VW()) * 2 - 1, ny = -(sy / VH()) * 2 + 1;
-  return { x: v.x + nx * halfH * v.h * camera.aspect, z: v.z - ny * halfH * v.h };
-}
-const pointers = new Map();
+rebase(meta.bbox, region.initial ? world() : {e:meta.bbox.minE+view.x,n:meta.bbox.maxN-view.z,h:view.h});
 // darrera interacció: mentre se'n produeixen (i un moment després) el mapa compta com a «en moviment» (sense antiparpelleig)
 let lastInput = -1e9;
 const markInput = () => {
@@ -1097,71 +1140,6 @@ const markInput = () => {
     performance.mark('map-input');
   }
 };
-// La resposta ha de ser immediata: cada esdeveniment mou l'objectiu i el fotograma següent ja el mostra tal qual
-// (cap suavitzat ni inèrcia: era la sensació de retard).
-canvas.addEventListener('pointerdown', (e) => {
-  markInput();
-  canvas.setPointerCapture(e.pointerId);
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  zoomAnim.on = false;
-});
-canvas.addEventListener('pointermove', (e) => {
-  const p = pointers.get(e.pointerId);
-  if (!p) return;
-  markInput();
-  if (pointers.size === 1) {
-    const k = (2 * halfH * goal.h) / VH();
-    goal.x -= (e.clientX - p.x) * k; goal.z -= (e.clientY - p.y) * k;
-  } else if (pointers.size === 2) {
-    const [a, b] = [...pointers.values()];
-    const d0 = Math.hypot(a.x - b.x, a.y - b.y), mx0 = (a.x + b.x) / 2, my0 = (a.y + b.y) / 2;
-    p.x = e.clientX; p.y = e.clientY;
-    const d1 = Math.hypot(a.x - b.x, a.y - b.y), mx1 = (a.x + b.x) / 2, my1 = (a.y + b.y) / 2;
-    // dos dits: el punt del mig arrossega el mapa i la distància fa zoom
-    const k = (2 * halfH * goal.h) / VH();
-    goal.x -= (mx1 - mx0) * k; goal.z -= (my1 - my0) * k;
-    if (d1 > 0 && d0 > 0) zoomAt(mx1, my1, d0 / d1);
-  }
-  p.x = e.clientX; p.y = e.clientY;
-});
-const up = (e) => pointers.delete(e.pointerId);
-canvas.addEventListener('pointerup', up);
-canvas.addEventListener('pointercancel', up);
-canvas.addEventListener('lostpointercapture', up);
-// si la finestra perd el focus a mig arrossegar, no queda cap dit «enganxat»
-addEventListener('blur', () => pointers.clear());
-function zoomAt(sx, sy, f) {
-  const before = screenToGround(sx, sy, goal);
-  goal.h = THREE.MathUtils.clamp(goal.h * f, H_MIN, maxH());
-  const after = screenToGround(sx, sy, goal);
-  goal.x += before.x - after.x; goal.z += before.z - after.z;
-}
-// roda i pessic del trackpad: zoom immediat, amb el punt sota el cursor fix
-canvas.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  markInput();
-  zoomAnim.on = false;
-  // (el pessic del trackpad arriba com a roda amb ctrl i valors molt petits: sense el factor, gairebé no feia zoom)
-  const d = (e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY) * (e.ctrlKey ? 4.5 : 1);
-  zoomAt(e.clientX, e.clientY, Math.exp(THREE.MathUtils.clamp(d, -120, 120) * 0.0022));
-}, { passive: false });
-// doble clic: l'únic zoom animat (un salt de 2,5× de cop desorienta), curt i que comença a moure's al fotograma següent
-const zoomAnim = { on: false, h0: 0, h1: 0, t0: 0, sx: 0, sy: 0 };
-const ZOOM_MS = 170;
-canvas.addEventListener('dblclick', (e) => {
-  const h1 = THREE.MathUtils.clamp(goal.h * 0.4, H_MIN, maxH());
-  Object.assign(zoomAnim, { on: true, h0: goal.h, h1, t0: performance.now() - 16, sx: e.clientX, sy: e.clientY });
-  markInput();
-});
-function stepZoom(now) {
-  if (!zoomAnim.on) return;
-  const p = Math.min(1, (now - zoomAnim.t0) / ZOOM_MS), e = 1 - Math.pow(1 - p, 3);
-  const h = zoomAnim.h0 * Math.pow(zoomAnim.h1 / zoomAnim.h0, e);
-  zoomAt(zoomAnim.sx, zoomAnim.sy, h / goal.h);
-  markInput();
-  if (p >= 1) zoomAnim.on = false;
-}
-
 // Ajusta la càmera del sol a la zona visible: caixa ajustada a la vista vista des del sol (amb el sol baix, la
 // vista s'escurça en aquella direcció i així no es perden texels). Mides en passos de √2 i posició enganxada a la
 // graella de texels: entre redibuixats les ombres no tremolen. Només es torna a dibuixar quan la vista surt de la caixa.
@@ -1744,6 +1722,10 @@ function frameInner(now) {
   const t = simT / 1000;
   // sense balanceig d'helicòpter: la vista és exactament l'objectiu (imatge quieta, nítida i sense despesa en repòs)
   view.x = goal.x; view.z = goal.z; view.h = goal.h;
+  if (paintRegion(active.id, busy, followTown)) {
+    if(!cachesFreed){freeCaches();cachesFreed=true;}
+    return;
+  }
   trackAhead(now);
   roofLod();
   streamTiles(now);
@@ -1911,7 +1893,7 @@ const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
 // Al mòbil, si el dispositiu no arriba a fer els fotogrames dels cotxes a 60 per segon (en salta algun de tant en tant),
 // es passa a 30 regulars: els cotxes es mouen igual de llisos (la simulació s'interpola) i la imatge no va a batzegades.
 function drawWater(now) {
-  rivers.draw(camera, post, mask, SIZE, now);
+  rivers.draw(camera, post, active.originalMask||mask, SIZE, now);
 }
 let carsEvery = 4, carsEma = 16.7, carsN = 0;
 function carsFrame(now, frozen = false, afterFull = false) {
@@ -1943,7 +1925,7 @@ function carsFrame(now, frozen = false, afterFull = false) {
     // les capçades dels arbres tapen els vehicles (si l'estil té arbres i n'hi ha l'alçada calculada)
     trees: shared.uTreeOn.value > 0.5 ? { tex: shared.uTreeH.value, rect: shared.uTHRect.value, uv: shared.uTHUV.value, scale: shared.uTreeScale.value } : null,
     // retall al terme municipal (la mateixa màscara que post.js)
-    mask, size: SIZE,
+    mask: active.originalMask||mask, size: SIZE,
   });
 }
 function setCars(on) {
@@ -2292,6 +2274,8 @@ bump(1);
 carsBtn?.classList.toggle('is', carsWanted);
 carsBtn?.addEventListener('click', () => setCars(!carsWanted));
 loopOn = true;
+region.connected = true;
+input.notify=markInput;
 renderer.setAnimationLoop(frame);
 // El primer fotograma ja té ombres. L'antiparpelleig convergeix durant l'esvaïment.
 await new Promise(requestAnimationFrame);
@@ -2302,7 +2286,8 @@ window.dispatchEvent(new Event('atlas-ready'));
 addEventListener('popstate', e => {
   const url = new URL(location.href);
   if (e.state?.map) url.searchParams.set('map', e.state.map);
-  navigate(url, false);
+  if (!url.searchParams.has('map') && !url.searchParams.has('x') && !url.searchParams.has('original')) home();
+  else navigate(url, false);
 });
 document.querySelector('meta[name="theme-color"]')?.setAttribute('content', BG_HEX);
 // es treu del DOM un cop esvaït: a Safari d'iOS 26 un fixed invisible encara tenyia les barres del seu color de fons
@@ -2315,7 +2300,12 @@ if (carsWanted && !quiet) whenIdle(loadTraffic);
 if (isMobile && !FIXRES) setTimeout(() => setInterval(tuneMobile, 700), 1200);
 // El mapa anterior continua visible mentre es prepara la primera vista del següent.
 // Si es fan dues cerques seguides, només la darrera pot canviar l'escena i l'URL.
-async function navigate(url, push, permanent = url) {
+async function followTown(town) {
+  if (pending) return;
+  const url=region.target(town);
+  await navigate(url,false,url,true);
+}
+async function navigate(url, push, permanent = url, follow=false) {
   pending?.abort();
   const controller = new AbortController();
   pending = controller;
@@ -2329,7 +2319,7 @@ async function navigate(url, push, permanent = url) {
     return;
   }
   window.__ready = false;
-  toast('Carregant el mapa…');
+  if (!follow) toast('Carregant el mapa…');
   clearTimeout(toastT);
   let source, next;
   try {
@@ -2338,13 +2328,14 @@ async function navigate(url, push, permanent = url) {
     const request = anticipated?.request ?? window.__firstPack?.(id, url.searchParams, url.hash);
     anticipated = null;
     source = await openMap(id, controller, request);
+    if(follow&&(region.town()?.[0]!==id||goal.h>=14000)){controller.abort();pending=null;return;}
     next = await prepare(source, url);
   } catch (error) {
     if (controller.signal.aborted) return;
     controller.abort();
     pending = null;
     console.warn('Canvi de mapa', error);
-    if (!push) history.replaceState(null, '', mapUrl(active.id, location.href));
+    if (!push && !follow) history.replaceState(null, '', mapUrl(active.id, location.href));
     toast("No s'ha pogut carregar el mapa. Torna-ho a provar.");
     return;
   }
@@ -2354,9 +2345,15 @@ async function navigate(url, push, permanent = url) {
     permanent.hash = location.hash;
     history.pushState({map:id}, '', permanent);
   }
+  if (follow) {
+    if (region.town()?.[0] !== id || goal.h>=14000) { controller.abort(); return; }
+    const {e,n,h}=world();
+    next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
+    history.replaceState({map:id},'',mapUrl(id,location.href));
+  }
   activate(source, next, styleIndex(url.hash));
   window.dispatchEvent(new Event('atlas-switch'));
-  toastEl.classList.remove('on');
+  toastEl?.classList.remove('on');
 }
 
 function activate(source, next, style) {
@@ -2369,6 +2366,8 @@ function activate(source, next, style) {
   newCasters.length = 0;
   lastShadow.SU = lastShadow.SV = 0;
   sWin.ok = false;
+  active.originalMask?.dispose();
+  shared.uBorder.value=0;
   for (const texture of [cover, mask, shared.uPal.value, shared.uLampTex.value, shared.uLampList.value, heightTex.value]) {
     if (texture === emptyTex) continue;
     texture.image?.close?.();
@@ -2416,6 +2415,7 @@ function activate(source, next, style) {
   if (createTraffic) loadTraffic();
   pointers.clear();
   zoomAnim.on = false;
+  rebase(meta.bbox);
   Object.assign(view, next.start);
   Object.assign(goal, view);
   Object.assign(ahead, { x: 0, z: 0, px: NaN, pz: NaN, t: 0 });
