@@ -6,7 +6,7 @@ import { isRegion, isMedium, regionGrid, windowId } from './region-grid.js';
 export { isRegion, isMedium };
 
 const path = '/territori-v2/';
-let index,
+let lastWater, index,
   lookup,
   requested = false;
 const available = new Set(document.documentElement.dataset.windows?.split(' '));
@@ -61,8 +61,27 @@ export const region = {
   connected: false,
   town() {
     if (!lookup || !index) return;
-    const { e, n } = world();
-    return index.towns[lookup(Math.floor((e - 246000) / 72), Math.floor((4766000 - n) / 72)) - 1];
+    const { e, n, h } = world();
+    const x = Math.floor((e - 246000) / 72), y = Math.floor((4766000 - n) / 72);
+    const center = lookup(x, y);
+    if (center) return index.towns[center - 1];
+    // The centre can be in the sea while much of the viewport is still land.
+    // Keep the nearest visible town instead of replacing its coast with 36 m cells.
+    const dy = halfH * Math.min(h, 10500) / 72, dx = dy * VW() / VH();
+    if (lastWater?.x === x && lastWater.y === y && lastWater.dx === dx && lastWater.dy === dy)
+      return lastWater.town;
+    let distance = Infinity, town;
+    for (let i = -6; i <= 6; i++) {
+      for (let j = -6; j <= 6; j++) {
+        const u = Math.round(i * dx / 6), v = Math.round(j * dy / 6);
+        const d = u * u + v * v;
+        if (!d || d >= distance) continue;
+        const id = lookup(x + u, y + v);
+        if (id) { distance = d; town = index.towns[id - 1]; }
+      }
+    }
+    lastWater = { x, y, dx, dy, town };
+    return town;
   },
   adjacent(skip) {
     if (!lookup || !index) return;
@@ -103,15 +122,23 @@ async function readLayer(url, signal) {
 }
 
 // Una sola descàrrega especulativa. No reservem textures GPU fins que calguin.
-let ahead;
-export function anticipateRegion(active) {
+let ahead, mediumPack;
+// A phone can keep the compressed intermediate pack (~2 MB) even when
+// the decoded layers exceed its graphics budget.
+addEventListener('pagehide', () => {
+  cancelRegionPreview();
+  mediumPack = null;
+});
+export function anticipateRegion(active, recent) {
   if (navigator.connection?.saveData || document.hidden) return;
   const { e, n, h } = world();
   const nextH = zoomAnim.on ? zoomAnim.h1 : h;
   const width = 2 * halfH * nextH * Math.max(1, VW() / VH());
   let id;
-  if (active === 'cat' && nextH < maxH() * 0.96) id = windowId(true, e, n, 154999, available);
+  if (active === 'cat' && nextH < maxH() * 0.96)
+    id = width < 35000 ? windowId(false, e, n, width, available) : windowId(true, e, n, 154999, available);
   if (isMedium(active) && width < 90000) id = windowId(false, e, n, 34999, available);
+  if (nextH < 8500 || recent.has(id) || id === mediumPack?.id) id = undefined;
   if (id === ahead?.id) return;
   ahead?.controller.abort();
   ahead = null;
@@ -123,7 +150,13 @@ export function anticipateRegion(active) {
   ahead = { id, controller, data };
 }
 
+export function cancelRegionPreview() {
+  ahead?.controller.abort();
+  ahead = null;
+}
+
 export async function openRegion(id, controller = new AbortController()) {
+  if (ahead && id !== ahead.id) cancelRegionPreview();
   const { signal } = controller;
   const { x, y, size, px } = regionGrid(id);
   const minE = 246000 + x, maxN = 4766000 - y;
@@ -133,6 +166,8 @@ export async function openRegion(id, controller = new AbortController()) {
   if (id === 'cat') {
     early = window.__country;
     delete window.__country;
+  } else if (id === mediumPack?.id) {
+    early = mediumPack.data;
   } else if (id === ahead?.id) {
     const request = ahead;
     ahead = null;
@@ -147,6 +182,8 @@ export async function openRegion(id, controller = new AbortController()) {
     packedBytes = data.size;
     const length = new DataView(await data.slice(0, 4).arrayBuffer()).getUint32(0, true);
     const parts = JSON.parse(await data.slice(4, 4 + length).text());
+    signal.throwIfAborted();
+    if (isMedium(id) && data.size <= 3 * 1024 * 1024) mediumPack = { id, data };
     return { data, length, parts };
   }
   const pack = unpack();

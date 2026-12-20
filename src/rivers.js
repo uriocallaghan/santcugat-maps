@@ -9,7 +9,7 @@ varying float remaining, bend;
 varying vec2 world;
 void main(){
   int hi=int(flow.x);
-  world=(position.xy+vec2(float(hi&31),float((hi>>5)&31))*65536.)/32.-128.;
+  world=(position.xy+vec2(float(hi&31),float((hi>>5)&31))*65536.)/32.-128.+modelMatrix[3].xz;
   float distanceM=(position.z+float(hi>>10)*65536.)/32.;
   int code=int(flow.y);
   float side=(gl_VertexID&1)==0 ? 1. : -1.;
@@ -22,7 +22,7 @@ const fragmentShader = `
 uniform sampler2D base, surface, mask;
 uniform bool hasInfo;
 uniform float cssPx;
-uniform float time, size, px;
+uniform float time, size, px, border;
 uniform int style;
 varying vec4 v;
 varying float remaining, bend;
@@ -123,7 +123,8 @@ void main(){
     coverage=(id==15 || id==32) ? 1. : 0.;
   }else coverage=smoothstep(.12,.95,1.-sampleAt.a);
   if(coverage<=.001) discard;
-  vec2 mapUV=vec2(world.x/size,1.-world.y/size);
+  vec2 local=(world+border)/(size+2.*border);
+  vec2 mapUV=vec2(local.x,1.-local.y);
   if(texture2D(mask,mapUV).r<.5) discard;
   float w=v.z+2.*min(14.,v.z*1.6);
   float x=v.y, s=v.x;
@@ -210,7 +211,7 @@ function release() { this.array = null; }
 export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-motion: reduce)'), choice = Number(new URLSearchParams(location.search).get('aigua'))) {
   const scene = new THREE.Scene();
   const uniforms = Object.fromEntries(
-    ['base', 'surface', 'hasInfo', 'cssPx', 'mask', 'time', 'size', 'px', 'style'].map((k) => [k, { value: null }]),
+    ['base', 'surface', 'hasInfo', 'cssPx', 'mask', 'time', 'size', 'border', 'px', 'style'].map((k) => [k, { value: null }]),
   );
   const material = new THREE.ShaderMaterial({
     vertexShader,
@@ -225,7 +226,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
   uniforms.style.value = Number.isInteger(choice) && choice >= 1 && choice <= 13 ? choice : 13;
   let visible = false,
     key = null;
-  function add(owner, flow, triangles) {
+  function add(owner, flow, triangles, offset) {
     if (!flow) return;
     const geo = new THREE.BufferGeometry(),
       ib = new THREE.InterleavedBuffer(flow, 6);
@@ -233,6 +234,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
     geo.setAttribute('flow', new THREE.InterleavedBufferAttribute(ib, 3, 3));
     geo.setIndex(new THREE.BufferAttribute(triangles, 1));
     const mesh = new THREE.Mesh(geo, material);
+    if (offset) mesh.position.set(offset.dx, 0, offset.dz);
     mesh.frustumCulled = false;
     geo.boundingSphere = owner.boundingSphere;
     const boxes = riverBounds(flow, triangles);
@@ -257,7 +259,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
       const boxes = mesh.userData.boxes;
       let first = -1, last = 0;
       if (mpp < 1.6) {
-        const x = view.x + 128, z = view.z + 128;
+        const x = view.x + 128 - mesh.position.x, z = view.z + 128 - mesh.position.z;
         for (let i = 0, offset = 0; i < boxes.length; i += 5) {
           const code = boxes[i+4], start = offset;
           offset += (code >> 10) * 6;
@@ -283,7 +285,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
     deadline = (now - deadline >= interval ? now : deadline) + interval;
     return true;
   }
-  function draw(camera, post, mask, size, now) {
+  function draw(camera, post, mask, size, now, border = 0) {
     if (!visible || !post.hasFinal) return;
     uniforms.base.value = post.finalTexture;
     const info = post.uniforms.tInfo.value;
@@ -293,6 +295,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
     uniforms.px.value = post.uniforms.uMpp.value;
     uniforms.mask.value = mask;
     uniforms.size.value = size;
+    uniforms.border.value = border;
     // En reprendre una pestanya, no recuperem de cop el temps que ha passat.
     if (!reduced.matches && lastTime != null)
       uniforms.time.value += Math.max(0, Math.min(100, now - lastTime)) * .001;

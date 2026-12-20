@@ -37,3 +37,17 @@ test('La zona seca entre dos trams independents no activa el corrent', () => {
   owner.dispose();
   assert.equal(r.update({x:1100,z:150},40,40,.8),false);
 });
+
+test('El riu veí es detecta només a les coordenades traslladades', () => {
+  const b = makeFlow(), out = {};
+  const write = b.line(8, 1);
+  for (const z of [100, 200])
+    write([96*131.072,z*131.072],[104*131.072,z*131.072],[100,z],z===100,z===200,0);
+  b.finish(out);
+  const owner = new THREE.BufferGeometry();
+  const r = createRivers({}, {matches:false}, 13);
+  r.add(owner, out.flow, out.triangles, {dx:-2200, dz:900});
+  assert.equal(r.update({x:100,z:150},40,40,.1), false);
+  assert.equal(r.update({x:-2100,z:1050},40,40,.1), true);
+  owner.dispose();
+});

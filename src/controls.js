@@ -24,7 +24,10 @@ export function home() {
   rebase(origin, { e: 393000, n: 4621000, h: maxH() });
   markInput();
 }
-document.getElementById('whole').onclick = home;
+document.getElementById('whole').onclick = () => {
+  input.cancelNavigation?.();
+  home();
+};
 for (const [id, factor] of [
   ['closer', 0.5],
   ['further', 2],
@@ -33,7 +36,8 @@ for (const [id, factor] of [
     Object.assign(zoomAnim, {
       on: true,
       h0: goal.h,
-      h1: clamp(goal.h * factor, H_MIN, maxH()),
+      // Repeated taps accumulate even if the previous frame is still rendering.
+      h1: clamp((zoomAnim.on ? zoomAnim.h1 : goal.h) * factor, H_MIN, maxH()),
       t0: performance.now(),
       sx: VW() / 2,
       sy: VH() / 2,
@@ -52,6 +56,7 @@ const pointers = new Map();
 // (cap suavitzat ni inèrcia: era la sensació de retard).
 canvas.addEventListener('pointerdown', (e) => {
   markInput();
+  if (pointers.size >= 2) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   zoomAnim.on = false;
@@ -130,7 +135,7 @@ canvas.addEventListener('dblclick', (e) => {
 });
 function stepZoom(now) {
   if (!zoomAnim.on) return;
-  const p = Math.min(1, (now - zoomAnim.t0) / ZOOM_MS),
+  const p = clamp((now - zoomAnim.t0) / ZOOM_MS, 0, 1),
     e = 1 - Math.pow(1 - p, 3);
   const h = zoomAnim.h0 * Math.pow(zoomAnim.h1 / zoomAnim.h0, e);
   zoomAt(zoomAnim.sx, zoomAnim.sy, h / goal.h);

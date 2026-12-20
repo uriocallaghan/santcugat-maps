@@ -1,6 +1,7 @@
+import { regionCache } from './region-cache.js';
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
-import {extendSurface,linkTiles,padTexture} from './neighbours.js';
-import {region,openRegion,isRegion,isMedium,targetId,anticipateRegion} from './region.js';
+import {extendSurface,linkTiles,padTexture,mergePalette} from './neighbours.js';
+import {region,openRegion,isRegion,targetId,anticipateRegion,cancelRegionPreview,isMedium} from './region.js';
 import { createRivers } from './rivers.js';
 import FlatWorker from './flat-worker.js?worker&inline';
 import { focusCovers, covers } from './focus.js';
@@ -602,7 +603,7 @@ async function decode(source, tile) {
   if (source.signal.aborted) throw source.signal.reason;
   const qmax = Math.ceil((tile.other||source).meta.size / 500) * 65536 - 1;
   const stride = source.blocks.has(tile) || source.roofs.has(tile) ? 12 : 8;
-  const water = stride === 8 && !tile.d ? source.water : null;
+  const water = stride === 8 && !tile.d ? (tile.other || source).water : null;
   const result = await workerDecode(source, buf, { qmax, stride, water, offset:tile.offset });
   source.decodeMs += result.decodeMs;
   return result;
@@ -687,7 +688,8 @@ function makePlane() {
   const extent = SIZE * 1.3;
   const ground = new THREE.PlaneGeometry(extent * 3, extent * 3, 3, 3);
   const position = ground.attributes.position;
-  const edge = Math.max(extent * 1.5, SIZE / 2 + 15000);
+  // The atlas must remain visible past the loaded window during a fast pan.
+  const edge = Math.max(extent * 1.5, 310000);
   for (let i=0;i<position.count;i++) {
     if (i%4===0) position.setX(i,-edge);
     if (i%4===3) position.setX(i,edge);
@@ -846,7 +848,7 @@ function addFlatTile(t, { v, idx, flow, triangles }) {
   m.layers.set(PLANAR); im.layers.set(PLANAR);
   const bytes = v.byteLength + idx.byteLength + (flow ? flow.byteLength + triangles.byteLength : 0);
   enqueue(t, bytes, () => {
-    rivers.add(geo, flow, triangles);
+    rivers.add(geo, flow, triangles, t.offset);
     retain(t, bytes, m, im);
     scene.add(m); infoScene.add(im);
     if (t.d) { m.visible = im.visible = detailShown; detailMeshes.push({ t, m, im }); }
@@ -1056,9 +1058,17 @@ async function neighbours(source,now) {
     const other=await openMap(id,controller);
     const m=other.meta;
     const dx=m.bbox.minE-meta.bbox.minE,dz=meta.bbox.maxN-m.bbox.maxN;
-    const offset={dx,dz,size:SIZE,side:m.size,yr:m.yRange/meta.yRange};
-    outline=await loadTextureR(other,'mask.webp');
-    land=await loadTextureR(other,m.atlas.surface?'surface.webp':'cover.webp',true);
+    if (source !== active) return;
+    const {palette,remap} = mergePalette(meta,m);
+    const offset={dx,dz,size:SIZE,side:m.size,yr:m.yRange/meta.yRange,remap};
+    other.water = m.palette.flatMap(([role], i) => m.roles[role] === 'water' ? [i] : []);
+    const results = await Promise.allSettled([
+      loadTextureR(other,'mask.webp'),
+      loadTextureR(other,m.atlas.surface?'surface.webp':'cover.webp',true),
+    ]);
+    [outline,land] = results.map(result => result.value);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
     if(source!==active)return;
     if(!source.originalMask){
       const border=Math.min(Math.floor((renderer.capabilities.maxTextureSize-meta.px)/4)*2,2*Math.ceil(1000*meta.px/SIZE));
@@ -1073,7 +1083,14 @@ async function neighbours(source,now) {
     }
     const pad=shared.uBorder.value;
     extendSurface(renderer,cover,mask,land,outline,{...offset,dx:dx+pad,dz:dz+pad,size:SIZE+2*pad});
+    if (palette.length !== meta.palette.length) {
+      meta.palette = palette;
+      shared.uPal.value.dispose();
+      shared.uPal.value = paletteTexture();
+    }
     linkTiles(source,other,offset);
+    casters = shadowBounds();
+    shadowDirty = true;
     links.add(id);
     performance.mark('atlas-neighbour',{detail:id});
     post.resetHistory(); touch();
@@ -1095,6 +1112,10 @@ function streamTiles(now) {
   }
   if (document.hidden || pending) return;
   const source = active;
+  if (source.regional) {
+    window.__ready = true;
+    return;
+  }
   expandTerrain(source, now);
   neighbours(source,now);
   const approaching = zoomAnim.on ? Math.min(view.h, zoomAnim.h1) : view.h;
@@ -1169,9 +1190,8 @@ const step2 = (x) => Math.pow(2, Math.ceil(Math.log2(x) * 2) / 2);
 // fixos: una torre de 92 m perdia la punta de l'ombra, i a la resta del terme — volums de 15 a 30 m — la caixa era més
 // gran del que calia i les ombres menys nítides.) Incloem també les torres sense peça de coberta.
 function shadowBounds() {
-  const roofs = meta.roofChunks || [];
-  const boxes = [...roofs, ...meta.chunks].map(c => [c, c.r]).sort(([a], [b]) => b.h - a.h);
-  return { boxes, height: Math.max(10, ...meta.chunks.map(c => c.h), ...roofs.map(c => c.h)) };
+  const boxes = [...active.roofs, ...active.blocks].map(c => [c, c.r]).sort(([a], [b]) => b.h - a.h);
+  return { boxes, height: Math.max(10, boxes[0]?.[0].h || 0) };
 }
 let casters = shadowBounds();
 function casterHeight(hw, hh, cot) {
@@ -1614,56 +1634,30 @@ function setRes() {
 // compta l'interval entre dos tics seguits que s'han dibuixat tots dos. Abans també comptaven els tics sense dibuix (el
 // dit quiet a sobre de la pantalla, un gest lent): semblava lentitud i la resolució baixava fins a 1× sense motiu.
 const tk = { prev: 0, cur: 0 };
-const mob = { dts: [], cap: 1, capT: -1e9, key: '', ms: 0, mean: 0 };
+const mob = { sum: 0, samples: 0, mean: 0 };
 { const f = (t) => { if (t !== tk.cur) { tk.prev = tk.cur; tk.cur = t; } requestAnimationFrame(f); }; requestAnimationFrame(f); } // (també a l'ordinador: adaptResolution)
 function adaptMobile(now, measure) {
   const prevTick = tk.cur === now ? tk.prev : tk.cur;
   if (!measure || !prevTick || lastDraw !== prevTick) return;
-  mob.dts.push(Math.min(50, now - prevTick));
-  if (mob.dts.length < 30) return;
-  mob.mean = mob.dts.reduce((a, b) => a + b, 0) / mob.dts.length;
-  mob.dts.length = 0;
-  // a 60 fps l'interval és de 16,7 ms; amb una mitjana de més de 21 ms es perden massa fotogrames movent el mapa
-  if (mob.mean > 21 && resScale > MIN_SCALE && now - perf.changed > 1000) {
-    mob.cap = resScale; mob.capT = now; // (la resolució que no ha aguantat el moviment: en repòs no s'hi torna de seguida)
-    resScale = Math.max(MIN_SCALE, resScale * 0.82); perf.changed = now;
-    setRes();
-  }
-}
-// cost real d'un fotograma sencer (escena + informació + passada final) a la resolució actual: es llegeix un píxel, que
-// obliga a esperar que la GPU acabi (la mediana de 3, després d'un d'escalfament)
-function frameMs(n = 3) {
-  const gl = renderer.getContext(), px = new Uint8Array(4), t = [];
-  for (let i = 0; i <= n; i++) {
-    const a = performance.now();
-    lastSceneKey = ''; dirty = true; frame(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    if (i) t.push(performance.now() - a);
-  }
-  t.sort((a, b) => a - b);
-  return t[t.length >> 1];
-}
-// En repòs, quan la vista o l'estil canvien prou, es mesura el fotograma sencer i es tria l'escala que hi cap (el cost va
-// amb els píxels). Els fotogrames sencers només es fan en repòs: en moviment el pla surt de la memòria cau i costen
-// la meitat o menys, així que 20 ms per fotograma sencer deixa el moviment per sota dels 16,7 ms.
-const TUNE_MS = 20;
-function tuneMobile() {
-  const now = performance.now();
-  if (pointers.size || zoomAnim.on || now - lastInput < 1500 || document.hidden) return;
-  const span = 2 * halfH * view.h;
-  const key = [current, Math.round(Math.log2(view.h) * 1.5), Math.round(view.x / span), Math.round(view.z / span), VW(), VH(), !!window.__ready].join(':');
-  if (key === mob.key) return;
-  mob.key = key;
-  const ms = (mob.ms = frameMs());
-  let want = THREE.MathUtils.clamp(resScale * Math.sqrt(TUNE_MS / ms), MIN_SCALE, 1);
-  if (now - mob.capT < 180000) want = Math.min(want, Math.max(MIN_SCALE, mob.cap * 0.82));
-  if (want < resScale * 0.93 || want > resScale * 1.1) { resScale = want; perf.changed = now; setRes(); }
+  // Reuse the draws requested by real gestures. Never synchronously drain
+  // the GPU with readPixels, or allocate a new framebuffer mid-gesture.
+  mob.sum += Math.min(50, now - prevTick);
+  if (++mob.samples < 20) return;
+  mob.mean = mob.sum / mob.samples;
+  mob.samples = mob.sum = 0;
+  if (now - perf.changed < 1100) return;
+  const next = mob.mean > 23 ? Math.max(MIN_SCALE, resScale * .82)
+    : mob.mean < 18 ? Math.min(1, resScale / .82) : resScale;
+  if (Math.abs(next - resScale) < .01) return;
+  resPending = next;
+  perf.changed = now;
 }
 // ?hud: resolució i temps reals (per provar-ho al telèfon)
 if (new URLSearchParams(location.search).has('hud')) {
   const el = document.createElement('div'), b = new THREE.Vector2();
   el.style.cssText = 'position:fixed;left:8px;top:calc(env(safe-area-inset-top) + 8px);z-index:99;font:11px/1.35 ui-monospace,monospace;color:#fff;background:#000b;padding:4px 7px;border-radius:5px;pointer-events:none;white-space:pre';
   document.body.append(el);
-  setInterval(() => { renderer.getDrawingBufferSize(b); el.textContent = `${dpr.toFixed(2)}× (pantalla ${devicePixelRatio}×) · ${b.x}×${b.y}\nsencer ${mob.ms.toFixed(1)} ms · movent ${mob.mean.toFixed(1)} ms`; }, 500);
+  setInterval(() => { renderer.getDrawingBufferSize(b); el.textContent = `${dpr.toFixed(2)}× (pantalla ${devicePixelRatio}×) · ${b.x}×${b.y}\nmovent ${mob.mean.toFixed(1)} ms`; }, 500);
 }
 function applySize() {
   const full = active.id==='cat' && goal.h >= Math.max(292000/camera.aspect,305000)/(2*halfH)-1;
@@ -1914,7 +1908,7 @@ const _res = new THREE.Vector2(), _tint = new THREE.Vector3(1, 1, 1);
 // Al mòbil, si el dispositiu no arriba a fer els fotogrames dels cotxes a 60 per segon (en salta algun de tant en tant),
 // es passa a 30 regulars: els cotxes es mouen igual de llisos (la simulació s'interpola) i la imatge no va a batzegades.
 function drawWater(now) {
-  rivers.draw(camera, post, active.originalMask||mask, SIZE, now);
+  rivers.draw(camera, post, mask, SIZE, now, shared.uBorder.value);
 }
 let carsEvery = 4, carsEma = 16.7, carsN = 0;
 function carsFrame(now, frozen = false, afterFull = false) {
@@ -1999,6 +1993,7 @@ const _c = new THREE.Color(), _rgb = {};
 const srgb = (v, hex) => { _c.set(hex).getRGB(_rgb, THREE.SRGBColorSpace); v.set(_rgb.r, _rgb.g, _rgb.b); };
 let current = 0;
 function applyStyle(i) {
+  const previousStyle = current;
   current = (i + STYLES.length) % STYLES.length;
   const st = STYLES[current];
   const U = shared;
@@ -2056,7 +2051,7 @@ function applyStyle(i) {
   post.bakeRelief(needsRelief(st)); // horitzó del relleu per a aquest sol
   touch();
   post.resetHistory();
-  prewarmStyles();
+  if (!running || previousStyle !== current) prewarmStyles();
 }
 // Les passades finals dels dos estils veïns es compilen quan el navegador no té feina: en passar d'estil amb les
 // fletxes ja no hi ha l'aturada de compilar el shader al primer fotograma.
@@ -2281,16 +2276,29 @@ addEventListener('hashchange', () => {
 for (const { tile, geometry } of first.meshes) attach(tile, geometry);
 // Keep the full-country shader inputs on the GPU for immediate zoom-out.
 let baseMap=active.id==='cat'?{source:active,next:first}:null;
+const recent = regionCache((isMobile || navigator.deviceMemory <= 4 ? 16 : 56) * 1024 * 1024);
 let retryAt=0,following,approachingTown;
+function clearRecent() {
+  recent.clear();
+  bindAtlas();
+}
+addEventListener('pagehide', clearRecent);
 function bindAtlas(){
   const rect=shared.uAtlasRect.value;
   rect.set(0,0,0);
-  if(!baseMap||active.id==='cat')return;
-  const {next}=baseMap;
+  if(!baseMap||active.id==='cat') {
+    shared.uAtlasMask.value = shared.uAtlasCover.value = shared.uAtlasFx.value = null;
+    return;
+  }
+  const b = meta.bbox;
+  const {next, source} = (!active.regional && recent.covering({
+    minE:b.minE-5000, minN:b.minN-5000, maxE:b.maxE+5000, maxN:b.maxN+5000,
+  })) || baseMap;
+  const box = source.meta.bbox;
   shared.uAtlasMask.value=next.mask;
   shared.uAtlasCover.value=next.cover;
   shared.uAtlasFx.value=next.fx;
-  rect.set(meta.bbox.minE-246000,4766000-meta.bbox.maxN,1/294912);
+  rect.set(meta.bbox.minE-box.minE,box.maxN-meta.bbox.maxN,1/source.meta.size);
   touch();
 }
 bindAtlas();
@@ -2320,6 +2328,17 @@ carsBtn?.addEventListener('click', () => setCars(!carsWanted));
 loopOn = true;
 region.connected = true;
 input.notify=markInput;
+input.cancelNavigation = () => {
+  pending?.abort();
+  pending = null;
+  following = null;
+  approachingTown?.controller.abort();
+  approachingTown = null;
+  cancelRegionPreview();
+  anticipateMap(null);
+  retryAt = 0;
+  toastEl?.classList.remove('on');
+};
 renderer.setAnimationLoop(frame);
 // El primer fotograma ja té ombres. L'antiparpelleig convergeix durant l'esvaïment.
 await new Promise(requestAnimationFrame);
@@ -2341,8 +2360,6 @@ setTimeout(() => document.getElementById('loader')?.remove(), 310);
 if (!separateInfo) whenIdle(() => renderer.compile(infoScene, camera));
 if (carsWanted && !quiet) whenIdle(loadTraffic);
 
-// al mòbil, la resolució es tria mesurant aquest telèfon (i es torna a mirar en repòs quan canvien la vista o l'estil)
-if (isMobile && !FIXRES) setTimeout(() => setInterval(tuneMobile, 700), 1200);
 // El mapa anterior continua visible mentre es prepara la primera vista del següent.
 // Si es fan dues cerques seguides, només la darrera pot canviar l'escena i l'URL.
 // En l'últim pas de zoom, anticipem només el municipi del centre. Les mateixes
@@ -2380,15 +2397,44 @@ function anticipateTown() {
   approachingTown = { id, controller, ready };
 }
 function followView(busy,now){
+  if (!busy && !pending && !following && !retryAt && active.regional &&
+      view.h >= 90000 && !dirty && view.h === prev.h && view.x === prev.x && view.z === prev.z) return;
   const id=targetId(active.id, following);
   if(following && following!==id){pending?.abort();pending=null;following=null;}
   if (!pending && busy) {
-    if (id === active.id && active.regional) anticipateRegion(active.id);
-    anticipateTown();
+    const outward = (zoomAnim.on ? zoomAnim.h1 : goal.h) > prev.h;
+    if (outward) cancelRegionPreview();
+    else if (id === active.id && active.regional && (zoomAnim.on || goal.h !== prev.h || pointers.size))
+      anticipateRegion(active.id, recent);
+    if (!outward) anticipateTown();
+    else if (approachingTown) {
+      approachingTown.controller.abort();
+      approachingTown = null;
+    }
   }
-  if(id===active.id||pending||now<retryAt)return false;
+  // Suppress intermediate requests when several taps cross more than one LOD.
+  if (zoomAnim.on && zoomAnim.h1 < goal.h && isRegion(id) && id !== active.id) {
+    const endWidth = 2 * halfH * zoomAnim.h1 * Math.max(1, camera.aspect);
+    if ((isMedium(id) && endWidth < 35000) || (zoomAnim.h1 < 8500 && region.town())) return;
+  }
+  if (retryAt && now >= retryAt) retryAt = 0;
+  if(id===active.id||pending||retryAt)return false;
   const wide=isRegion(id);
-  if(wide&&baseMap&&(!active.regional||id==='cat'||isMedium(id)&&!isMedium(active.id)&&active.id!=='cat')){
+  const cached = wide && (id === 'cat' ? baseMap : recent.take(id));
+  // Go straight back to the resident window instead of displaying the
+  // country overview for one frame and decoding the same pack again.
+  if (cached) {
+    cancelRegionPreview();
+    const {e,n,h}=world();
+    const {source,next}=cached;
+    next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
+    history.replaceState({map:id},'','/'+location.hash);
+    activate(source,next,current,true);
+    window.__ready = true;
+    window.dispatchEvent(new Event('atlas-switch'));
+    return false;
+  }
+  if (wide && baseMap && !active.regional) {
     const {e,n,h}=world();
     const {source,next}=baseMap;
     next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
@@ -2401,11 +2447,14 @@ function followView(busy,now){
   if (!wide && (zoomAnim.on || now - lastInput < 55)) return false;
   const url=wide?mapUrl(id,location.href):region.target(region.town());
   following=id;
-  navigate(url,false,url,true).finally(()=>{if(following===id)following=null;});
+  const change = navigate(url,false,url,true);
+  const started = pending;
+  change.finally(()=>{if(following===id && (!pending || pending===started))following=null;});
   return false;
 }
 async function navigate(url, push, permanent = url, follow=false) {
   if(!follow)following=null;
+  if (!follow || !isRegion(url.searchParams.get('map'))) cancelRegionPreview();
   pending?.abort();
   const id = url.searchParams.get('map');
   const warm = follow && approachingTown?.id === id ? approachingTown : null;
@@ -2432,7 +2481,7 @@ async function navigate(url, push, permanent = url, follow=false) {
     anticipated = null;
     source = warm ? await warm.ready : isRegion(id) ? await openRegion(id,controller) : await openMap(id, controller, request);
     if (controller.signal.aborted) return;
-    if(follow&&targetId(active.id, following)!==id){controller.abort();pending=null;return;}
+    if(follow&&targetId(active.id, following)!==id){controller.abort();if(pending===controller)pending=null;return;}
     next = await prepare(source, url);
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -2463,7 +2512,7 @@ async function navigate(url, push, permanent = url, follow=false) {
 }
 
 function activate(source, next, style, follow=false) {
-  const keep=active.id==='cat';
+  const keep=active.id==='cat' || (active.regional && recent.keep(active, cover, mask, fx));
   if(!keep)active.controller.abort();
   closeCompare();
   freeCaches();

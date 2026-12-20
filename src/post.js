@@ -69,9 +69,13 @@ vec2 texUV(vec2 w) { return vec2(w.x / uSize, 1. - w.y / uSize); }
 float maskAt(vec2 w) {
   vec2 edge = min(w, uSize-w)+uBorder;
   float m=texture2D(tMask, (texUV(w)*uSize+uBorder)/(uSize+2.*uBorder)).r * smoothstep(0., 25., min(edge.x,edge.y));
-  if(uAtlasRect.z>0. && m<.01){
+  if(uAtlasRect.z>0. && m<.999){
     vec2 q=(w+uAtlasRect.xy)*uAtlasRect.z;
-    m=texture2D(uAtlasMask,vec2(q.x,1.-q.y)).r;
+    vec2 uv=vec2(q.x,1.-q.y);
+    // Preserve coastal coverage. A partially filtered municipal edge on
+    // continuous inland ground is not an outer boundary of the atlas.
+    if(m<.01) m=texture2D(uAtlasMask,uv).r;
+    else if(uSea<.5 && textureLod(uAtlasMask,uv,1.).r>.999) m=1.;
   }
   return m;
 }

@@ -1,6 +1,21 @@
+// Palette indices are local to each pack. Keep the resident indices stable
+// and append missing role/value pairs before decoding any neighbouring mesh.
+export function mergePalette(meta, other) {
+  const palette = meta.palette.slice();
+  const remap = other.palette.map(([role, value]) => {
+    const local = meta.roles.indexOf(other.roles[role]);
+    if (local < 0) throw Error('Rol desconegut: ' + other.roles[role]);
+    const index = palette.findIndex(([r, v]) => r === local && v === value);
+    if (index >= 0) return index;
+    if (palette.length >= 256) throw Error('Paleta massa gran');
+    return palette.push([local, value]) - 1;
+  });
+  return { palette, remap: Uint8Array.from(remap) };
+}
+
 // Coordinates in each municipal mesh are quantised in 500 m cells.
 // Rebase them once in the decoder. No new vertex buffers or draw passes.
-export function translateVertices(v, stride, { dx, dz, yr }) {
+export function translateVertices(v, stride, { dx, dz, yr, remap }) {
   const cell = stride === 8 ? 5 : 10,
     z = stride === 8 ? 2 : 4;
   const ox = Math.round(dx * 131.072),
@@ -14,6 +29,7 @@ export function translateVertices(v, stride, { dx, dz, yr }) {
     v[i + z] = y;
     v[i + z + 1] = y >>> 8;
     v[i + cell + 1] = y >>> 16;
+    if (stride === 8 && remap) v[i + 4] = remap[v[i + 4]];
     if (stride === 12 && yr !== 1) {
       const h = Math.min(65535, Math.round((v[i + 2] + 256 * v[i + 3]) * yr));
       v[i + 2] = h;
@@ -141,6 +157,8 @@ export function padTexture(THREE, renderer, original, border) {
   padded.minFilter = original.minFilter;
   padded.magFilter = original.magFilter;
   padded.generateMipmaps = original.generateMipmaps;
+  // texStorage2D reserves zeroed R8 storage. copyTexSubImage2D fills it below.
+  padded.source.dataReady = false;
   padded.needsUpdate = true;
   renderer.initTexture(original);
   renderer.initTexture(padded);
