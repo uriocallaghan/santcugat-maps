@@ -191,14 +191,32 @@ uniform sampler2D uMask;   // terme municipal (passada d'informació)
 varying vec2 vP;
 
 vec2 uvOf(vec2 p) { return vec2(p.x / uSize, 1. - p.y / uSize); }
-// Beyond the active relief grid, keep land use and geometry with neutral lighting.
+// The same land classes and relief continue outside a streamed window.
+uniform vec3 uAtlasRect;
+uniform sampler2D uAtlasMask,uAtlasCover,uAtlasFx;
+vec2 atlasUV(vec2 p) {vec2 q=(p+uAtlasRect.xy)*uAtlasRect.z;return vec2(q.x,1.-q.y);}
+vec2 maskUV(vec2 p) { return (uvOf(p)*uSize+uBorder)/(uSize+2.*uBorder); }
+float localMask(vec2 p) {
+  vec2 uv=maskUV(p);
+  if(any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.))))return 0.;
+  return texture2D(uMask,uv).r;
+}
+float terrainMask(vec2 p){
+  float m=localMask(p);
+  if(uAtlasRect.z>0. && m<.01)return texture2D(uAtlasMask,atlasUV(p)).r;
+  return m;
+}
 vec4 sampleFx(vec2 p) {
   vec2 edge=min(p,uSize-p);
-  if(min(edge.x,edge.y)<0.)return vec4(0.,.654,0.,0.);
+  if(uAtlasRect.z>0. && min(edge.x,edge.y)<0.)return texture2D(uAtlasFx,atlasUV(p));
   return texture2D(uFx,uvOf(p));
 }
-vec2 maskUV(vec2 p) { return (uvOf(p)*uSize+uBorder)/(uSize+2.*uBorder); }
 int surfaceAt(ivec2 t) {
+  if(uAtlasRect.z>0.){
+    vec2 p=(vec2(t)+.5)*uSize/uCoverPx;
+    p.y=uSize-p.y;
+    if(localMask(p)<.01)return int(textureLod(uAtlasCover,atlasUV(p),0.).r*255.+.5);
+  }
   int width=textureSize(uCover,0).x;
   t+=ivec2((width-int(uCoverPx))/2);
   return int(texelFetch(uCover, clamp(t, ivec2(0), ivec2(width-1)), 0).r * 255. + .5);
@@ -208,7 +226,7 @@ int clsAt(ivec2 t) { return surfaceAt(t) & 15; }
 // informació del sòl: fora del terme, 0; si no, la classe amb més pes bilineal entre les quatre cel·les veïnes (les vores
 // entre classes surten en diagonals suaus en lloc dels quadrats de 4 m del ràster) i l'ombra sh
 vec4 groundInfo(vec2 p, float sh) {
-  if (texture2D(uMask, maskUV(p)).r < .5) return vec4(0.);
+  if (terrainMask(p) < .5) return vec4(0.);
   vec2 cu = uvOf(p) * uCoverPx - .5;
   ivec2 ci = ivec2(floor(cu)); vec2 cf = fract(cu);
   int k0 = clsAt(ci), k1 = clsAt(ci + ivec2(1, 0)), k2 = clsAt(ci + ivec2(0, 1)), k3 = clsAt(ci + ivec2(1, 1));
@@ -610,7 +628,7 @@ varying float vRole;
 uniform bool uWaterAlpha;
 vec4 flatInfo(float sh) {
   if (uInfoOn < .5) return vec4(0.);
-  if (texture2D(uMask, maskUV(vP)).r < .5) return vec4(0., 0., 0., 1.);
+  if (terrainMask(vP) < .5) return vec4(0., 0., 0., 1.);
   if (vFade > .5) return vec4(0.);
   return vec4((32. + vRole) / 255., 0., sh, 1.);
 }
@@ -982,7 +1000,7 @@ export const groundInfoFrag = /* glsl */ `
 ${groundCommon}
 void main() {
   vec2 p = vP;
-  if (texture2D(uMask, maskUV(p)).r < .5) { gl_FragColor = vec4(0.); return; }
+  if (terrainMask(p) < .5) { gl_FragColor = vec4(0.); return; }
   gl_FragColor = groundInfo(p, shadowAt(vec3(p.x, 0., p.y)));
 }
 `;
@@ -994,7 +1012,7 @@ ${groundCommon}
 void main() {
   vec2 p = vP;
   gl_FragColor = vec4(0.);
-  pc_info = texture2D(uMask, maskUV(p)).r < .5 ? vec4(0., 0., 0., 1.) : vec4(groundInfo(p, shadowAt(vec3(p.x, 0., p.y))).rgb, 1.);
+  pc_info = terrainMask(p) < .5 ? vec4(0., 0., 0., 1.) : vec4(groundInfo(p, shadowAt(vec3(p.x, 0., p.y))).rgb, 1.);
 }
 `;
 export const flatInfoVert = flatVert;
@@ -1003,7 +1021,7 @@ ${groundCommon}
 varying float vRole;
 varying float vFade;
 void main() {
-  if (texture2D(uMask, maskUV(vP)).r < .5) discard;
+  if (terrainMask(vP) < .5) discard;
   // les vies menors que de lluny ja s'han fos amb el que tenen a sota (travesses, carrils, marques, vorades) tampoc
   // no compten a la passada d'informació: allà sortien com a ratlles trencades i moaré
   if (vFade > .5) discard;

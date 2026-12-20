@@ -225,12 +225,12 @@ La portada obre la vista conjunta. Els enllaços de municipis continuen admetent
 La base regional es genera amb els 947 paquets de producció que contenen les cobertes, màscares i cotes. Calen NumPy, Pillow i SciPy. A partir d’una còpia del lloc estàtic a `SITE`, amb la configuració de primera vista corresponent a `ATLAS_START_CONFIG`, executa
 
 ```sh
-python3 scripts/atlas/continuous.py "$SITE/atlas" "$SITE/regio-v1"
+python3 scripts/atlas/continuous.py "$SITE/atlas" "$SITE/territori-v2"
 ATLAS_START_CONFIG="$ATLAS_START_CONFIG" npx vite build --mode pages --outDir data-raw/ui-continu
 node scripts/atlas/assemble-pages.mjs "$SITE" data-raw/ui-continu
 node --test tests/*.test.mjs
 ```
 
-Per desenvolupar en local, serveix també `regio-v1` des de l’arrel pública del visor. La piràmide fa servir coordenades UTM 31N, sis nivells, peces de 512 px i paquets de 2 × 2 peces. Si es regeneren les dades amb una altra versió, canvia també el nom de la carpeta a region.js, les capçaleres i l’exclusió de la memòria cau del service worker.
+Per desenvolupar en local, serveix també `territori-v2` des de l’arrel pública del visor. La vista general i les finestres solapades en UTM 31N contenen els mateixos canals de cobertes, màscara, capçades, relleu i oclusió que els municipis. El visor hi aplica els mateixos shaders i la mateixa làmina activa a totes les escales. Les malles de carrers i edificis entren en apropar-se. Si es regeneren les dades amb una altra versió, canvia també el nom de la carpeta a region.js, les capçaleres i l’exclusió de la memòria cau del service worker.
 
 La versió prèvia és l’etiqueta `abans-mapa-continu-20261220` i el desplegament de Pages `a494ee8f-4238-4ad3-b82a-22da6988958e`. Els paquets geogràfics es conserven fora de Git.

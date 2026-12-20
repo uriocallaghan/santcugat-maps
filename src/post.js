@@ -37,6 +37,8 @@ uniform vec2 uRes;
 uniform vec4 uView;      // centre (x, z) i mitja amplada / alçada visibles, en metres
 uniform float uMpp;      // metres per píxel
 uniform float uSize,uBorder;
+uniform vec3 uAtlasRect;
+uniform sampler2D uAtlasMask;
 uniform float uHeightPx;
 uniform vec3 uBgD;       // fons fora del terme (sRGB)
 uniform float uSea;      // 1 si la màscara porta el mar (mar.js)
@@ -66,7 +68,12 @@ vec2 uvOfW(vec2 w) { return ((w - uView.xy) / uView.zw * vec2(1., -1.) + 1.) * .
 vec2 texUV(vec2 w) { return vec2(w.x / uSize, 1. - w.y / uSize); }
 float maskAt(vec2 w) {
   vec2 edge = min(w, uSize-w)+uBorder;
-  return texture2D(tMask, (texUV(w)*uSize+uBorder)/(uSize+2.*uBorder)).r * smoothstep(0., 25., min(edge.x,edge.y));
+  float m=texture2D(tMask, (texUV(w)*uSize+uBorder)/(uSize+2.*uBorder)).r * smoothstep(0., 25., min(edge.x,edge.y));
+  if(uAtlasRect.z>0. && m<.01){
+    vec2 q=(w+uAtlasRect.xy)*uAtlasRect.z;
+    m=texture2D(uAtlasMask,vec2(q.x,1.-q.y)).r;
+  }
+  return m;
 }
 vec3 tone(vec3 c) {
   c *= uExposure;
@@ -299,7 +306,7 @@ export function createPost(renderer, shared) {
     tMax0: { value: null }, tMax1: { value: null }, tMax2: { value: null }, tMax3: { value: null }, uAOSkip: { value: 0 },
     tColor: { value: null }, tInfo: { value: null }, tFx: { value: null }, tHeight: { value: null }, tMask: { value: null }, tDepth: { value: null },
     uCamZ: { value: new THREE.Vector3(1, 2, 1) }, uAO: { value: 0 }, uAOJit: { value: 0 },
-    uRes: { value: new THREE.Vector2() }, uView: { value: new THREE.Vector4() }, uMpp: { value: 1 }, uSize: shared.uSize, uBorder: shared.uBorder, uHeightPx: shared.uHeightPx,
+    uRes: { value: new THREE.Vector2() }, uView: { value: new THREE.Vector4() }, uMpp: { value: 1 }, uSize: shared.uSize, uBorder: shared.uBorder, uAtlasRect: shared.uAtlasRect, uAtlasMask: shared.uAtlasMask, uHeightPx: shared.uHeightPx,
     uBgD: { value: new THREE.Vector3() }, uSea: { value: 0 }, uSeaC: { value: [new THREE.Vector3(), new THREE.Vector3()] }, uLight: { value: new THREE.Vector2() }, uShadowW: shared.uShadow,
     uC: { value: C }, uP: { value: [0, 0, 0, 0, 0, 0, 0, 0] },
     uHistoryPass: { value: false }, uExposure: { value: 1 }, uContrast: { value: 0.28 }, uSat: { value: 1 }, uGrain: { value: 0 }, uGrainPx: { value: 1 }, uVignette: { value: 0 }, uTime: shared.uTime, uCloud: shared.uCloud, uCloudOff: shared.uCloudOff, uCloudTex: shared.uCloudTex, uCloudRect: shared.uCloudRect, uLampTex: shared.uLampTex, uLampPx: shared.uLampPx, uLampList: shared.uLampList, uLampListOn: shared.uLampListOn,
@@ -311,7 +318,7 @@ export function createPost(renderer, shared) {
   const matFor = (mode) =>
     (mats[mode] ??= new THREE.ShaderMaterial({
       vertexShader: vert,
-      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); float v = maskAt(w), fw = fwidth(v); vec3 c = vec3(0.); float z = ${MODES[mode].color ? "heightUV(vUv)" : "0."}; if (v + 2. * fw + max(.65 * fw, .012) > .5) { c = run(vUv, w); c *= mix(1., aoFull(vUv, z), uAO); } c = finish(c, w, v, fw); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, uHistoryPass ? clamp(z / 255., 0., 1.) : smoothstep(.49,.65,v)); }`,
+      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); float v = maskAt(w), fw = fwidth(v); vec3 c = vec3(0.); float z = ${MODES[mode].color ? "heightUV(vUv)" : "0."}; if (v + 2. * fw + max(.65 * fw, .012) > .5) { c = run(vUv, w); c *= mix(1., aoFull(vUv, z), uAO); } c = finish(c, w, v, fw); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, uHistoryPass ? clamp(z / 255., 0., 1.) : 1.); }`,
       uniforms, depthTest: false, depthWrite: false,
     }));
   Object.assign(MODES, OWN_MODES);
@@ -433,19 +440,9 @@ void main() {
   ok *= step(.001, scale) * (1. - smoothstep(.8, 3., abs(previous * 255. - z)));
   gl_FragColor = vec4(mix(c, h, uBlend * ok), cur.a);
 }` });
-  const copyU = { t: { value: null }, tMask: uniforms.tMask, uView: uniforms.uView, uSize: uniforms.uSize, uBorder: uniforms.uBorder };
+  const copyU = { t: { value: null } };
   const copyMat = new THREE.ShaderMaterial({ uniforms: copyU, vertexShader: vert, depthTest: false, depthWrite: false,
-    fragmentShader: `uniform sampler2D t, tMask;
-      uniform vec4 uView;
-      uniform float uSize,uBorder;
-      varying vec2 vUv;
-      void main() {
-        vec2 p = (uView.xy + (vUv * 2. - 1.) * uView.zw * vec2(1., -1.)) / uSize;
-        vec2 edge = min(p,1.-p)*uSize+uBorder;
-        p=(p*uSize+uBorder)/(uSize+2.*uBorder);
-        float a = smoothstep(.49,.65,texture2D(tMask, vec2(p.x,1.-p.y)).r * smoothstep(0.,25.,min(edge.x,edge.y)));
-        gl_FragColor = vec4(texture2D(t, vUv).rgb, a);
-      }` });
+    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(t, vUv).rgb, 1.); }' });
   function presentOpaque(texture) {
     copyU.t.value = texture;
     quad.material = copyMat;
