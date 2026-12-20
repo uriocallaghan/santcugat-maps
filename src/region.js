@@ -254,7 +254,9 @@ export function targetId(active, inFlight) {
   if (h < (isRegion(active) ? 8500 : 10500)) {
     const town = region.town();
     if (town) return active === null && town[0] === '082055' ? null : town[0];
-    if (!isRegion(active) && !lookup) return active;
+    // A direct link already has an exact camera. A partial index cannot
+    // distinguish open water from a town whose name has not arrived yet.
+    if (!isRegion(active) && (!lookup || !index)) return active;
   }
   const resident = isRegion(inFlight) ? inFlight : active;
   if (width < 35000) return windowId(false, e, n, width, available, resident);

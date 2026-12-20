@@ -60,6 +60,18 @@ def exercise(browser, url, mobile):
     page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.includes('towns.bin'))")
     page.wait_for_timeout(1500)
     assert page.evaluate("history.state.map==='080193' && location.hash==='#posta-de-foc' && !switches.length")
+    # Force the binary lookup to arrive first, leaving the town names pending.
+    delayed = []
+    page.route("**/towns.json", lambda route: delayed.append(route))
+    suffix = "?map=081136&x=4910&z=4820&h=1500#daurada-mati"
+    visit(suffix)
+    page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.includes('towns.bin'))")
+    page.wait_for_timeout(600)
+    assert delayed
+    delayed[0].continue_()
+    page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.endsWith('towns.json'))")
+    page.wait_for_timeout(500)
+    assert page.url.endswith(suffix) and page.evaluate("!switches.length"), page.url
     assert not errors, errors
     print("OK", "mobile" if mobile else "desktop", flush=True)
     page.close()
