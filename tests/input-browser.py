@@ -26,7 +26,13 @@ def exercise(browser, url, mobile):
     page.keyboard.press(".")
     page.keyboard.press("Escape")
     assert not page.locator("#compare").count()
-    for term in ["c", "2", "St. Cugat", "Sant Cugat", "Caldes de Montbui"]:
+    for key, style in [("2", "campanya"), ("3", "daurada-mati"), ("4", "posta-de-foc"), ("1", "daurada")]:
+        page.keyboard.press(key)
+        assert page.url.endswith("#" + style) and page.evaluate("document.querySelector('#map-search').inert")
+    page.keyboard.type("Sant21")
+    assert field.input_value() == "Sant" and page.url.endswith("#daurada")
+    page.keyboard.press("Escape")
+    for term in ["c", "5", "St. Cugat", "Sant Cugat", "Caldes de Montbui"]:
         page.keyboard.type(term)
         assert field.input_value() == term and field.evaluate("e=>e===document.activeElement")
         assert page.url.endswith("#daurada")

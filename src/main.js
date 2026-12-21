@@ -2324,6 +2324,7 @@ const dock = document.querySelector('.dock-actions');
 const plates = PLATES.map((id) => STYLES.findIndex((st) => st.id === id)).filter((j) => j >= 0).map((j, k) => {
   const st = STYLES[j], el = document.createElement('button');
   el.className = 'plate';
+  el.setAttribute('aria-keyshortcuts', String(k + 1));
   el.setAttribute('aria-label', `Làmina ${ROMAN[k]}: ${st.name}`);
   el.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[st.id] || ''}</svg>`;
   el.addEventListener('click', () => applyStyle(j));
@@ -2438,8 +2439,15 @@ function openCompare() {
   document.body.appendChild(el);
 }
 addEventListener('keydown', e => {
-  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey ||
-      e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role=textbox],#map-search')) return;
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (/^[1-4]$/.test(e.key) && (e.target.id === 'municipality' ||
+      !(e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role=textbox]')))) {
+    e.preventDefault();
+    const plate = plates[Number(e.key) - 1];
+    if (!cmp.open && !e.repeat && plate && plate.j !== current) applyStyle(plate.j);
+    return;
+  }
+  if (e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role=textbox],#map-search')) return;
   if (e.key === '.' || e.code === 'NumpadDecimal') {
     e.preventDefault();
     if (!e.repeat) openCompare();
