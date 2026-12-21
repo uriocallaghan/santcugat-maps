@@ -51,3 +51,20 @@ test('El riu veí es detecta només a les coordenades traslladades', () => {
   assert.equal(r.update({x:-2100,z:1050},40,40,.1), true);
   owner.dispose();
 });
+
+test('La riba conserva la textura quan l’eix surt de pantalla i es descarrega amb la peça', () => {
+  const b = makeFlow(), out = {};
+  const write = b.line(8, 1);
+  for (const z of [100, 200])
+    write([96*131.072,z*131.072],[104*131.072,z*131.072],[100,z],z===100,z===200,0);
+  b.finish(out);
+  const owner = new THREE.BufferGeometry();
+  const r = createRivers({}, {matches:false}, 13);
+  r.add(owner, out.flow, out.triangles);
+  const view = { x: 175, z: 150 };
+  assert.equal(r.update(view, 18, 30, .1), true);
+  assert.equal(r.update(view, 18, 30, 2), false);
+  assert.equal(r.update(view, 18, 30, .1), true);
+  owner.dispose();
+  assert.equal(r.update(view, 18, 30, .1), false);
+});

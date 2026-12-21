@@ -229,6 +229,41 @@ int surfaceAt(ivec2 t) {
 }
 // Els quatre bits baixos sempre són la classe de la cartografia original.
 int clsAt(ivec2 t) { return surfaceAt(t) & 15; }
+// Reconstrucció cúbica de la riba només als quads mixtos de prop.
+// La transició final depèn del píxel de pantalla, no dels metres del ràster.
+vec4 bankWeights(float f) {
+  float g=1.-f;
+  return vec4(g*g*g,4.-6.*f*f+3.*f*f*f,4.-6.*g*g+3.*g*g*g,f*f*f)/6.;
+}
+float bankLand(ivec2 i, vec2 f, vec4 corners) {
+  float linear=mix(mix(corners.x,corners.y,f.x),mix(corners.z,corners.w,f.x),f.y);
+  if(uPx>=1.6 || linear<=0. || linear>=1.) return linear;
+  vec4 wx=bankWeights(f.x), wy=bankWeights(f.y);
+  // Una segona escala al llarg de ribes contínues redueix els graons.
+  // El primer moment és petit en basses, illes i braços d'una cel·la:
+  // allà preservem el perfil estret per no menjar-nos el curs.
+  float land=0., wide=0.;
+  vec2 slope=vec2(0.);
+  float sx[6], sy[6];
+  for(int j=0;j<6;j++){
+    int l=clamp(j-2,0,3), c=clamp(j-1,0,3), r=clamp(j,0,3);
+    vec3 k=vec3(j>=2?.32:0.,j>0 && j<5?.36:0.,j<4?.32:0.);
+    sx[j]=dot(k,vec3(wx[l],wx[c],wx[r]));
+    sy[j]=dot(k,vec3(wy[l],wy[c],wy[r]));
+  }
+  for(int y=0;y<6;y++) for(int x=0;x<6;x++) {
+    float a;
+    if(x>=2 && x<=3 && y>=2 && y<=3) a=corners[(y-2)*2+x-2];
+    else a=clsAt(i+ivec2(x-2,y-2))==14 ? 0. : 1.;
+    if(x>0 && x<5 && y>0 && y<5) land+=wx[x-1]*wy[y-1]*a;
+    float weight=sx[x]*sy[y]*a;
+    wide+=weight;
+    slope+=(vec2(x-2,y-2)-f)*weight;
+  }
+  land=mix(mix(land,linear,.32),wide,smoothstep(.22,.37,length(slope)));
+  float aa=clamp(1.25*uPx*uCoverPx/uSize,.018,.32);
+  return mix(smoothstep(.5-aa,.5+aa,land),linear,smoothstep(.65,1.6,uPx));
+}
 // informació del sòl: fora del terme, 0; si no, la classe amb més pes bilineal entre les quatre cel·les veïnes (les vores
 // entre classes surten en diagonals suaus en lloc dels quadrats de 4 m del ràster) i l'ombra sh
 vec4 groundInfo(vec2 p, float sh) {
@@ -245,6 +280,11 @@ vec4 groundInfo(vec2 p, float sh) {
   if (s1 > sb) { k = k1; sb = s1; }
   if (s2 > sb) { k = k2; sb = s2; }
   if (s3 > sb) { k = k3; }
+  if(k0==14 || k1==14 || k2==14 || k3==14) {
+    float land=bankLand(ci,cf,vec4(k0!=14,k1!=14,k2!=14,k3!=14));
+    if(land<.5) k=14;
+    else if(k==14) k=k0!=14 ? k0 : k1!=14 ? k1 : k2!=14 ? k2 : k3;
+  }
   return vec4(float(k + 1) / 255., 0., sh, 0.);
 }
 // color del sòl amb fusió bilineal entre classes (vores suaus sense perdre la classe exacta)
@@ -258,7 +298,13 @@ vec4 groundSample(vec2 p) {
   vec2 uv = uvOf(p) * uCoverPx - .5;
   ivec2 i = ivec2(floor(uv)); vec2 f = fract(uv);
   vec4 a = landSample(i), b = landSample(i + ivec2(1, 0)), c = landSample(i + ivec2(0, 1)), d = landSample(i + ivec2(1, 1));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  vec4 result=mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  if(result.a>0. && result.a<1. && uPx<1.6){
+    float land=bankLand(i,f,vec4(a.a,b.a,c.a,d.a));
+    vec3 dry=(result.rgb-uCls[14]*(1.-result.a))/max(result.a,.0001);
+    result=vec4(mix(uCls[14],dry,land),land);
+  }
+  return result;
 }
 float hgt(ivec2 t) { vec3 v = texelFetch(uHeight, clamp(t, ivec2(0), ivec2(int(uHeightPx) - 1)), 0).rgb; return (v.g * 65280. + v.b * 255.) * .1; }
 // Textura de gespa (multiplicador de color): clapes seques i verdes (~3–12 m), mates d'herba (~0,4 m) i gra de fulles (~6 cm).

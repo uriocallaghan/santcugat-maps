@@ -4,10 +4,20 @@ import * as THREE from 'three';
 // profunditat de la capa plana retalla ponts i edificis sense cap màscara nova.
 const vertexShader = `
 attribute vec3 flow;
+uniform vec4 viewRect;
 varying vec4 v;
 varying float remaining, bend;
 varying vec2 world;
 void main(){
+  // El fons de la llera comparteix la mateixa superfície que el corrent.
+  // El signe negatiu és exclusiu del rectangle de pantalla.
+  if(flow.x < 0.){
+    world=viewRect.xy+position.xy*viewRect.zw*vec2(1.,-1.);
+    v=vec4(world.y,0.,-1.,0.);
+    bend=0.; remaining=1.;
+    gl_Position=vec4(position.xy,0.,1.);
+    return;
+  }
   int hi=int(flow.x);
   world=(position.xy+vec2(float(hi&31),float((hi>>5)&31))*65536.)/32.-128.+modelMatrix[3].xz;
   float distanceM=(position.z+float(hi>>10)*65536.)/32.;
@@ -40,7 +50,7 @@ float noise2(vec2 p) {
 // El fons i les zones de ràpids resten fixos al terreny. Només les
 // ondulacions i l'escuma avancen en coordenades longitudinals del curs.
 vec3 riverSurface(vec3 c, float w, ivec2 uv) {
-  float crossM = .5*w*v.y;
+  float crossM = v.z<0. ? world.x : .5*w*v.y;
   float t = time;
   vec3 deep = vec3(.125,.232,.207), gravel = vec3(.53,.465,.354);
   vec3 sky = vec3(.65,.705,.73);
@@ -66,7 +76,9 @@ vec3 riverSurface(vec3 c, float w, ivec2 uv) {
   float detail=1.-smoothstep(.20,.68,px);
   float bar=noise2(world*.068);
   float stones=noise2(world*.39+bar*2.);
-  float shallows=smoothstep(.25,.91,.64*bar+.36*stones+.32*abs(v.y));
+  // En una llera ampla, el límit de la malla de corrent no és una riba.
+  // El llit manté el mateix relleu als dos costats de la unió.
+  float shallows=smoothstep(.25,.91,.64*bar+.36*stones);
   float riffles=smoothstep(.42,.82,.45*bar+.55*stones);
   // 13 combina el llit del 07 amb la turbulència del 09. La curvatura
   // prové de la línia real. Els baixos són una aproximació visual.
@@ -128,10 +140,14 @@ void main(){
   if(texture2D(mask,mapUV).r<.5) discard;
   float w=v.z+2.*min(14.,v.z*1.6);
   float x=v.y, s=v.x;
-  float visibility=smoothstep(4.,6.,v.z/cssPx)*(1.-smoothstep(1.25,1.6,cssPx));
+  float visibility=(v.z<0. ? 1. : smoothstep(4.,6.,v.z/cssPx))*(1.-smoothstep(1.25,1.6,cssPx));
   if(visibility<=.001) discard;
   vec3 c=texelFetch(base,uv,0).rgb;
   if(style>=7){
+    if(v.z<0.){
+      gl_FragColor=vec4(riverSurface(c,0.,uv),visibility*coverage);
+      return;
+    }
     float ends=smoothstep(0.,.65,min(s/v.z,remaining));
     float edge=1.-smoothstep(.35,1.,abs(x));
     gl_FragColor=vec4(riverSurface(c,w,uv),ends*visibility*coverage*edge);
@@ -211,7 +227,7 @@ function release() { this.array = null; }
 export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-motion: reduce)'), choice = Number(new URLSearchParams(location.search).get('aigua'))) {
   const scene = new THREE.Scene();
   const uniforms = Object.fromEntries(
-    ['base', 'surface', 'hasInfo', 'cssPx', 'mask', 'time', 'size', 'border', 'px', 'style'].map((k) => [k, { value: null }]),
+    ['viewRect', 'base', 'surface', 'hasInfo', 'cssPx', 'mask', 'time', 'size', 'border', 'px', 'style'].map((k) => [k, { value: null }]),
   );
   const material = new THREE.ShaderMaterial({
     vertexShader,
@@ -224,6 +240,14 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
     depthWrite: false,
   });
   uniforms.style.value = Number.isInteger(choice) && choice >= 1 && choice <= 13 ? choice : 13;
+  // Un únic rectangle sota els trams orientats. La màscara del fotograma
+  // ja exclou terra, ponts, edificis i arbres. Sense textures addicionals.
+  const bed = new THREE.PlaneGeometry(2, 2);
+  bed.setAttribute('flow', new THREE.Float32BufferAttribute(new Array(12).fill(-1), 3));
+  const banks = new THREE.Mesh(bed, material);
+  banks.frustumCulled = false;
+  banks.renderOrder = -1;
+  if (uniforms.style.value >= 7) scene.add(banks);
   let visible = false,
     key = null;
   function add(owner, flow, triangles, offset) {
@@ -256,6 +280,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
     deadline = 0;
     visible = false;
     for (const mesh of scene.children) {
+      if (mesh === banks) continue;
       const boxes = mesh.userData.boxes;
       let first = -1, last = 0;
       if (mpp < 1.6) {
@@ -263,7 +288,14 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
         for (let i = 0, offset = 0; i < boxes.length; i += 5) {
           const code = boxes[i+4], start = offset;
           offset += (code >> 10) * 6;
-          if ((code & 1023) <= 40*mpp || boxes[i] >= x+hw || boxes[i+1] <= x-hw ||
+          const width = (code & 1023) * .1;
+          // Fins i tot des de la riba d'un riu ample l'eix pot quedar fora
+          // de pantalla. No ampliem la geometria ni el cost dels revolts.
+          if (width <= 4*mpp) continue;
+          const pad = Math.min(160, width * 16);
+          if (banks.parent && boxes[i] < x+hw+pad && boxes[i+1] > x-hw-pad &&
+              boxes[i+2] < z+hh+pad && boxes[i+3] > z-hh-pad) visible = true;
+          if (boxes[i] >= x+hw || boxes[i+1] <= x-hw ||
               boxes[i+2] >= z+hh || boxes[i+3] <= z-hh) continue;
           if (first < 0) first = start;
           last = offset;
@@ -287,6 +319,7 @@ export function createRivers(renderer, reduced = matchMedia('(prefers-reduced-mo
   }
   function draw(camera, post, mask, size, now, border = 0) {
     if (!visible || !post.hasFinal) return;
+    uniforms.viewRect.value = post.uniforms.uView.value;
     uniforms.base.value = post.finalTexture;
     const info = post.uniforms.tInfo.value;
     uniforms.hasInfo.value = !!info;
