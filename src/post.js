@@ -512,7 +512,9 @@ void main() {
   }
   function resize() {
     const s = renderer.getDrawingBufferSize(new THREE.Vector2());
-    const msaa = renderer.getPixelRatio() < 1.5;
+    // Si l'ajust adaptatiu redueix la resolució en un monitor dens,
+    // activar MSAA 4× en aquell moment tornaria a augmentar la càrrega.
+    const msaa = renderer.getPixelRatio() < 1.5 && (coarse || devicePixelRatio < 1.5);
     const key = s.x + 'x' + s.y + (msaa ? 'm' : '');
     let set = sets.get(key);
     if (!set) {

@@ -1,7 +1,7 @@
 import { fitsWindow } from './town-window.js';
 import { regionCache } from './region-cache.js';
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
-import {extendSurface,linkTiles,padTexture,mergePalette} from './neighbours.js';
+import {copyProgram,extendSurface,linkTiles,padTexture,mergePalette} from './neighbours.js';
 import {HOME,homeView} from './home-view.js';
 import {region,openRegion,isRegion,targetId,anticipateRegion,cancelRegionPreview,isMedium} from './region.js';
 import { createRivers } from './rivers.js';
@@ -74,21 +74,22 @@ const isMobile = matchMedia('(pointer: coarse)').matches || VW() < 700;
 // ---------- Renderer i càmera zenital ----------
 const renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias: false, powerPreference: 'high-performance' }); // l'antialiàsing el fa el MSAA de la textura de post
 const directRed = supportsRedBitmap(renderer.getContext());
-// resolució per pressupost de píxels: nítid en pantalles petites, lleuger en les grans
-// (en un portàtil Retina, 2,1 M de píxels feien dibuixar a ~1,2× i el navegador ho estirava a 2×: d'aquí el desenfocament)
-// Al mòbil, la resolució real de la pantalla (un iPhone és 3×: abans es limitava a 2× i el navegador ho estirava, i
-// l'escala adaptativa encara ho podia baixar fins a 1×). 3,8 M de píxels = un iPhone Pro Max sencer a 3×.
+// El detall de carrers, teulades i capçades depèn de la pantalla. Limitem
+// només el llenç de render, sense canviar de resolució a mig gest.
 const BUDGET = isMobile ? 3.8e6 : 6.5e6;
 const MAX_DPR = isMobile ? 3 : 2;
-// escala adaptativa: si el dispositiu no arriba a ~40 fps mentre es mou el mapa, es baixa la resolució (i es torna a pujar quan sobra temps)
-// La resolució no canvia en moure el mapa (es veia malament): sempre la real, i només baixa de manera estable si el
-// dispositiu no arriba a ~30 fps movent-lo.
 let resScale = 1, moving = false;
 const MIN_SCALE = isMobile ? 0.5 : 0.7;
 const fullDpr = () => THREE.MathUtils.clamp(Math.sqrt(BUDGET / (VW() * VH())), 1, Math.min(devicePixelRatio, MAX_DPR));
-// Sempre la mateixa resolució, quiet o en moviment (abans hi havia un «mode fluid» que la baixava en moure el mapa:
-// la imatge perdia qualitat a cada gest i en començar i acabar es tornaven a crear totes les textures de render)
-const pickDpr = () => fullDpr() * resScale;
+const FIXRES = new URLSearchParams(location.search).has('fixres');
+function pickDpr() {
+  const full = fullDpr();
+  if (isMobile || FIXRES || full < 1.5) return full * resScale;
+  // A 2×, les passades a pantalla completa saturaven la GPU des del primer
+  // gest. Comencem almenys a 1,5× i deixem marge a l'ajust adaptatiu.
+  const budget = Math.sqrt(2.6e6 / (VW() * VH()));
+  return Math.max(1.5, Math.min(full, budget)) * resScale;
+}
 let dpr = pickDpr();
 renderer.setPixelRatio(dpr);
 renderer.setSize(VW(), VH(), false);
@@ -583,6 +584,17 @@ async function loadFx(source, focus = false) {
   }));
   const sc = new THREE.Scene(); sc.add(q);
   try {
+    // Mentre es desplaça la càmera, evita pujar capçades, relleu i
+    // cobertura sencers al mateix fotograma. La substitució continua junta.
+    if (source.expanding && moving) {
+      for (const t of [r, gb]) {
+        if (!t) continue;
+        source.signal.throwIfAborted();
+        renderer.initTexture(t);
+        await new Promise(requestAnimationFrame);
+      }
+      source.signal.throwIfAborted();
+    }
     renderer.setRenderTarget(rt);
     renderer.render(sc, new THREE.Camera());
   } catch (error) {
@@ -1228,8 +1240,9 @@ async function linkTown(source,id) {
       shared.uPal.value.dispose();
       shared.uPal.value = paletteTexture();
     }
+    // Només han arribat metadades. updateShadow ja comprova la mida de
+    // la finestra i addChunk afegeix els nous volums quan són a la GPU.
     casters = shadowBounds();
-    shadowDirty = true;
     links.add(id);
     linkFailures.delete(id);
     performance.mark('atlas-neighbour',{detail:id});
@@ -1314,6 +1327,10 @@ function streamTiles(now) {
     renderer.compile(scene, camera);
     scene.remove(flat, building);
   }
+  // Prepara la còpia abans del primer gest, també si la portada de mòbil
+  // encara no conté cap municipi adjacent.
+  try { copyProgram(renderer.getContext()); }
+  catch (error) { console.warn('Còpia de municipis pendent', error); }
   post.precompile(mode);
   renderer.setRenderTarget(null);
 }
@@ -1754,7 +1771,6 @@ dirty = true;
 const prev = { x: 0, z: 0, h: 0 }, prev0 = { h: -1 };
 // mesura del ritme real de fotogrames mentre es dibuixa seguit
 const perf = { last: 0, ema: 16, n: 0, changed: 0, drew: false };
-const FIXRES = new URLSearchParams(location.search).has('fixres'); // (proves: resolució fixa)
 function adaptResolution(now, measure) {
   if (FIXRES) return;
   if (isMobile) return adaptMobile(now, measure);

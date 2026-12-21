@@ -63,19 +63,12 @@ export function linkTiles(source, other, offset) {
   source.settled = null;
 }
 
-// Copy only the neighbour's footprint into the existing R8 textures.
-// Source and destination use the same UTM grid, with north at texture y=1.
-export function extendSurface(renderer, cover, mask, land, outline, { dx, dz, size, side }) {
-  const gl = renderer.getContext();
-  const texture = (t) => {
-    renderer.initTexture(t);
-    return renderer.properties.get(t).__webglTexture;
-  };
-  const targets = [texture(cover), texture(mask)],
-    inputs = [texture(land), texture(outline)];
-  const program = gl.createProgram(),
-    fb = gl.createFramebuffer(),
-    vao = gl.createVertexArray();
+// Consultar LINK_STATUS i els uniforms a cada frontera obligava el navegador
+// a esperar tots els fotogrames pendents. El programa és fix per context WebGL.
+const copies = new WeakMap();
+export function copyProgram(gl) {
+  if (copies.has(gl)) return copies.get(gl);
+  const program = gl.createProgram();
   const shaders = [];
   try {
     for (const [kind, text] of [
@@ -110,29 +103,60 @@ export function extendSurface(renderer, cover, mask, land, outline, { dx, dz, si
     }
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
-    gl.useProgram(program);
+    const copy = { program };
+    for (const name of ['transform', 'land', 'outline', 'writeMask'])
+      copy[name] = gl.getUniformLocation(program, name);
+    copies.set(gl, copy);
+    return copy;
+  } catch (error) {
+    gl.deleteProgram(program);
+    throw error;
+  } finally {
+    for (const shader of shaders) gl.deleteShader(shader);
+  }
+}
+
+// Copy only the neighbour's footprint into the existing R8 textures.
+// Source and destination use the same UTM grid, with north at texture y=1.
+export function extendSurface(renderer, cover, mask, land, outline, { dx, dz, size, side }) {
+  const gl = renderer.getContext();
+  const copy = copyProgram(gl);
+  const texture = (t) => {
+    renderer.initTexture(t);
+    return renderer.properties.get(t).__webglTexture;
+  };
+  const targets = [texture(cover), texture(mask)],
+    inputs = [texture(land), texture(outline)];
+  const fb = gl.createFramebuffer(), vao = gl.createVertexArray();
+  try {
+    gl.useProgram(copy.program);
     gl.bindVertexArray(vao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    for (const cap of [gl.DEPTH_TEST, gl.CULL_FACE, gl.BLEND, gl.SCISSOR_TEST, gl.STENCIL_TEST])
+    for (const cap of [gl.DEPTH_TEST, gl.CULL_FACE, gl.BLEND, gl.STENCIL_TEST])
       gl.disable(cap);
     gl.colorMask(true, true, true, true);
-    gl.uniform3f(
-      gl.getUniformLocation(program, 'transform'),
-      -dx / side,
-      1 + (dz - size) / side,
-      size / side,
-    );
+    gl.enable(gl.SCISSOR_TEST);
+    gl.uniform3f(copy.transform, -dx / side, 1 + (dz - size) / side, size / side);
     for (const [i, name] of ['land', 'outline'].entries()) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, inputs[i]);
-      gl.uniform1i(gl.getUniformLocation(program, name), i);
+      gl.uniform1i(copy[name], i);
     }
     for (const [i, t] of [cover, mask].entries()) {
+      // R8 amb un sol adjunt és renderitzable a WebGL2. Comprovar l'estat
+      // aquí sincronitzava la GPU després de pujar els dos ràsters.
+      const { width, height } = t.userData;
+      if (!targets[i] || !width || !height) throw Error('R8 unavailable');
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, targets[i], 0);
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
-        throw Error('R8 unavailable');
-      gl.viewport(0, 0, t.userData.width, t.userData.height);
-      gl.uniform1i(gl.getUniformLocation(program, 'writeMask'), i);
+      gl.viewport(0, 0, width, height);
+      // Només la intersecció de les dues quadrícules, amb l'eix vertical invertit.
+      const left = Math.max(0, Math.floor(dx * width / size));
+      const bottom = Math.max(0, Math.floor((size - dz - side) * height / size));
+      const right = Math.min(width, Math.ceil((dx + side) * width / size));
+      const top = Math.min(height, Math.ceil((size - dz) * height / size));
+      if (right <= left || top <= bottom) continue;
+      gl.scissor(left, bottom, right - left, top - bottom);
+      gl.uniform1i(copy.writeMask, i);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -141,8 +165,7 @@ export function extendSurface(renderer, cover, mask, land, outline, { dx, dz, si
   } finally {
     gl.deleteFramebuffer(fb);
     gl.deleteVertexArray(vao);
-    gl.deleteProgram(program);
-    for (const shader of shaders) gl.deleteShader(shader);
+    gl.disable(gl.SCISSOR_TEST);
     renderer.resetState();
   }
 }
