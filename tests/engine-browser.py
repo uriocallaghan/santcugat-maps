@@ -88,7 +88,7 @@ def exercise(browser, url, mobile):
         page.unroute(pattern)
     page.wait_for_function("performance.getEntriesByName('atlas-neighbour').some(e=>e.detail==='080193') && window.__ready")
     hidden.evaluate("node=>node.remove()")
-    page.keyboard.press("2")
+    page.locator(".dock-actions .plate:not(#search-toggle):not(.on)").first.click()
     page.wait_for_function("location.hash!=='#daurada'")
     for _ in range(2):
         for start,end,town in [(300,24,"080193"),(24,300,"081017")]:

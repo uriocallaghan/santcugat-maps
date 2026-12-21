@@ -163,10 +163,10 @@ export function setupMapSearch(root, currentId, navigate, anticipate, getView) {
   window.addEventListener('atlas-ready', () => {
     if (!navigator.connection?.saveData) setTimeout(requestIndex, 500);
   }, { once: true });
-  async function open() {
+  async function open(initial = '') {
     readFavorites();
     updateButtons();
-    input.value = '';
+    input.value = initial;
     panel.inert = false;
     actions.inert = true;
     toggle.setAttribute('aria-expanded', 'true');
@@ -202,7 +202,21 @@ export function setupMapSearch(root, currentId, navigate, anticipate, getView) {
     navigate(mapUrl(map.id, location.href),placeUrl(map,location.href));
   }
 
-  toggle.addEventListener('click', open);
+  toggle.addEventListener('click', () => open());
+  // El primer caràcter ja és a la consulta quan arriba el catàleg.
+  // La resta entra pel camp natiu, inclosos els espais i els accents.
+  window.addEventListener('keydown', event => {
+    if (!panel.inert || event.defaultPrevented || event.isComposing ||
+        event.metaKey || event.ctrlKey || event.altKey ||
+        event.target.isContentEditable || event.target.closest?.('input,textarea,select,[role=textbox]')) return;
+    if (event.key === 'Dead') {
+      open();
+      return;
+    }
+    if (!event.key?.trim() || [...event.key].length !== 1) return;
+    event.preventDefault();
+    open(event.key);
+  });
   document.getElementById('search-close').addEventListener('click', () => close());
   document.addEventListener('pointerdown', event => {
     if (!panel.inert && !dock.contains(event.target)) close(false);

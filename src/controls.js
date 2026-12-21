@@ -54,6 +54,17 @@ function screenToGround(sx, sy, v) {
   return { x: v.x + (nx * halfH * v.h * VW()) / VH(), z: v.z - ny * halfH * v.h };
 }
 const pointers = new Map();
+let pinch, safariScale = 0;
+function pair() {
+  const [a, b] = pointers.values();
+  return { x: (a.x+b.x)/2, y: (a.y+b.y)/2, d: Math.hypot(a.x-b.x, a.y-b.y) };
+}
+function startPinch() {
+  const { x, y, d } = pair();
+  const point = screenToGround(x, y, goal);
+  // Coordenades absolutes: un canvi d'origen del mapa no mou l'ancoratge.
+  pinch = { e: point.x + origin.minE, n: origin.maxN - point.z, d, h: goal.h };
+}
 // La resposta ha de ser immediata: cada esdeveniment mou l'objectiu i el fotograma següent ja el mostra tal qual
 // (cap suavitzat ni inèrcia: era la sensació de retard).
 canvas.addEventListener('pointerdown', (e) => {
@@ -61,6 +72,7 @@ canvas.addEventListener('pointerdown', (e) => {
   if (pointers.size >= 2) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) startPinch();
   zoomAnim.on = false;
 });
 canvas.addEventListener('pointermove', (e) => {
@@ -72,20 +84,18 @@ canvas.addEventListener('pointermove', (e) => {
     goal.x -= (e.clientX - p.x) * k;
     goal.z -= (e.clientY - p.y) * k;
   } else if (pointers.size === 2) {
-    const [a, b] = [...pointers.values()];
-    const d0 = Math.hypot(a.x - b.x, a.y - b.y),
-      mx0 = (a.x + b.x) / 2,
-      my0 = (a.y + b.y) / 2;
     p.x = e.clientX;
     p.y = e.clientY;
-    const d1 = Math.hypot(a.x - b.x, a.y - b.y),
-      mx1 = (a.x + b.x) / 2,
-      my1 = (a.y + b.y) / 2;
-    // dos dits: el punt del mig arrossega el mapa i la distància fa zoom
-    const k = (2 * halfH * goal.h) / VH();
-    goal.x -= (mx1 - mx0) * k;
-    goal.z -= (my1 - my0) * k;
-    if (d1 > 0 && d0 > 0) zoomAt(mx1, my1, d0 / d1);
+    const { x, y, d } = pair();
+    if (!pinch.d) startPinch();
+    if (!d) return;
+    // Calculem el gest sencer respecte a l'inici. Així el moviment
+    // alternat dels dos punters no acumula zoom als límits.
+    goal.h = clamp(pinch.h * pinch.d / d, H_MIN, maxH());
+    const k = 2 * halfH * goal.h / VH();
+    goal.x = pinch.e - origin.minE - (x - VW()/2)*k;
+    goal.z = origin.maxN - pinch.n - (y - VH()/2)*k;
+    return;
   }
   p.x = e.clientX;
   p.y = e.clientY;
@@ -97,7 +107,7 @@ canvas.addEventListener('pointerup', up);
 canvas.addEventListener('pointercancel', up);
 canvas.addEventListener('lostpointercapture', up);
 // si la finestra perd el focus a mig arrossegar, no queda cap dit «enganxat»
-addEventListener('blur', () => pointers.clear());
+addEventListener('blur', () => { pointers.clear(); safariScale = 0; });
 function zoomAt(sx, sy, f) {
   const before = screenToGround(sx, sy, goal);
   goal.h = clamp(goal.h * f, H_MIN, maxH());
@@ -105,21 +115,48 @@ function zoomAt(sx, sy, f) {
   goal.x += before.x - after.x;
   goal.z += before.z - after.z;
 }
-// roda i pessic del trackpad: zoom immediat, amb el punt sota el cursor fix
-canvas.addEventListener(
-  'wheel',
-  (e) => {
-    e.preventDefault();
-    markInput();
-    zoomAnim.on = false;
-    // (el pessic del trackpad arriba com a roda amb ctrl i valors molt petits: sense el factor, gairebé no feia zoom)
-    const d =
-      (e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY) *
-      (e.ctrlKey ? 4.5 : 1);
-    zoomAt(e.clientX, e.clientY, Math.exp(clamp(d, -120, 120) * 0.0022));
-  },
-  { passive: false },
-);
+// El trackpad envia dos eixos en píxels. El pessic de Chromium i
+// Firefox arriba amb Ctrl. Reservem el zoom també per a la roda discreta.
+let lastScroll = -Infinity;
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (safariScale || pointers.size >= 2) return;
+  markInput();
+  zoomAnim.on = false;
+  const wheel = e.deltaMode !== 0 || (e.timeStamp - lastScroll > 180 && !e.deltaX &&
+    (Math.abs(e.deltaY) % 100 === 0 || Math.abs(e.deltaY) % 120 === 0) &&
+    (!e.wheelDeltaY || e.wheelDeltaY % 120 === 0));
+  if (e.ctrlKey || wheel) {
+    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+    const d = e.deltaY * unit * (e.ctrlKey ? 4.5 : 1);
+    zoomAt(e.clientX, e.clientY, Math.exp(clamp(d, -120, 120) * .0022));
+  } else {
+    const k = 2 * halfH * goal.h / VH();
+    // Un delta rodó a mitja lliscada no ha de convertir el gest en zoom.
+    lastScroll = e.timeStamp;
+    goal.x += e.deltaX * k;
+    goal.z += e.deltaY * k;
+  }
+}, { passive: false });
+
+// Safari d'escriptori envia el pessic com a GestureEvent acumulatiu.
+// En pantalles tàctils els dos punters ja controlen el mateix gest.
+canvas.addEventListener('gesturestart', e => {
+  e.preventDefault();
+  safariScale = e.scale || 1;
+  zoomAnim.on = false;
+}, { passive: false });
+canvas.addEventListener('gesturechange', e => {
+  e.preventDefault();
+  if (!safariScale || pointers.size >= 2 || !(e.scale > 0)) return;
+  zoomAt(e.clientX ?? VW()/2, e.clientY ?? VH()/2, safariScale / e.scale);
+  safariScale = e.scale;
+  markInput();
+}, { passive: false });
+canvas.addEventListener('gestureend', e => {
+  e.preventDefault();
+  safariScale = 0;
+}, { passive: false });
 // doble clic: l'únic zoom animat (un salt de 2,5× de cop desorienta), curt i que comença a moure's al fotograma següent
 const zoomAnim = { on: false, h0: 0, h1: 0, t0: 0, sx: 0, sy: 0 };
 const ZOOM_MS = 170;
