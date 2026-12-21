@@ -256,6 +256,7 @@ const FADE_BASE_ROLES = ['path', 'footway', 'cycleway', 'track', 'sidewalk'];
 const FADE = { sleeper: 230, railsteel: 520, marking: 1100, markingy: 1100, markingg: 1100, markingb: 1100, kerb: 1400, gutter: 1400, path: 2600, footway: 2600, cycleway: 2800, track: 3400, sidewalk: 5200 };
 const FADE_BASE = Math.min(...FADE_BASE_ROLES.map((r) => FADE[r])) * 1.7;
 const shared = {
+  tNearShore: {value:null}, uNearShore: {value:new THREE.Vector4(0,0,0,1)},
   tShore: {value:null}, uShore: {value:new THREE.Vector4(0,0,0,1)}, uMarineOrigin: {value:new THREE.Vector2()},
   uSize: { value: SIZE }, uBorder: {value:0},
   uAtlasRect:{value:new THREE.Vector3()},uAtlasMask:{value:null},
@@ -809,11 +810,11 @@ async function loadLand() {
 const hasLand = !active.regional && document.documentElement.hasAttribute('data-land');
 let earlyLand = hasLand && !region.initial ? loadLand().catch(() => null) : null;
 if (!region.initial) region.startIndex();
-const updateShore = createShore(shared, isMobile, () => { post.resetHistory(); touch(); });
+const updateShore = createShore(shared, isMobile, () => { dirty = true; });
 let preparing = prepare(active, new URL(location.href));
 const rivers = createRivers(renderer);
 const post = createPost(renderer, shared, rivers.uniforms);
-Object.assign(rivers.uniforms, { tShore:shared.tShore, uShore:shared.uShore });
+Object.assign(rivers.uniforms, { tNearShore:shared.tNearShore, uNearShore:shared.uNearShore, tShore:shared.tShore, uShore:shared.uShore });
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
 function makePlane() {

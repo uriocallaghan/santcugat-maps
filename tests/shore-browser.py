@@ -19,6 +19,34 @@ def exercise(browser, url, mobile):
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    # Retenim una petició de detall fins que la càmera torna a l'illot.
+    # Les captures inicial i final soles no detectaven el flaix intermedi.
+    page.add_init_script("""
+      window.shoreTrace = {hold:false, disabled:0, seen:false, changes:[]};
+      const trace = window.shoreTrace;
+      const gl = WebGL2RenderingContext.prototype, locate = gl.getUniformLocation,
+            upload = gl.uniform4f, tags = new Map(), send = Worker.prototype.postMessage;
+      gl.getUniformLocation = function(p, name) {
+        const loc = locate.call(this,p,name);
+        if(loc && (name==='uShore' || name==='uNearShore')) tags.set(loc,name);
+        return loc;
+      };
+      gl.uniform4f = function(loc,x,y,z,step) {
+        if(tags.get(loc)==='uShore') {
+          if(z>0) trace.seen=true;
+          else if(trace.hold) trace.disabled++;
+        }
+        if(trace.hold && tags.get(loc)==='uNearShore') trace.changes.push(step);
+        return upload.call(this,loc,x,y,z,step);
+      };
+      Worker.prototype.postMessage = function(...args) {
+        if(trace.hold && args[0]?.box?.step && !args[0].bytes && !trace.release) {
+          trace.release = () => send.apply(this,args);
+          return;
+        }
+        return send.apply(this,args);
+      };
+    """)
     page.goto(f"{url}/?map=171181&x=4800&z=4740&h=340#daurada", wait_until="commit")
     page.wait_for_function("window.__ready")
     page.wait_for_function(
@@ -44,12 +72,32 @@ def exercise(browser, url, mobile):
             assert b > r - 8 and b > 40, (offset, r, b)
 
     check()
-    page.mouse.move(w / 2, h / 2)
+    page.wait_for_function("shoreTrace.seen")
+    page.evaluate("shoreTrace.hold=true")
     for delta in (120, -120):
-        for _ in range(5):
-            page.mouse.wheel(0, delta)
+        page.evaluate(
+            """delta => {
+              const canvas = document.querySelector('canvas');
+              for(let i=0;i<6;i++) canvas.dispatchEvent(new WheelEvent('wheel',{
+                clientX:innerWidth/2, clientY:innerHeight/2, deltaY:delta, cancelable:true
+              }));
+            }""",
+            delta,
+        )
         page.wait_for_timeout(600)
+        if delta > 0:
+            page.wait_for_function("!!shoreTrace.release")
+            # L'illot continua visible al centre fins i tot sense el paquet nou.
+            im = Image.open(BytesIO(page.screenshot(scale="css"))).convert("RGB")
+            r, _, b = ImageStat.Stat(
+                im.crop((w // 2 - 2, h // 2 - 2, w // 2 + 2, h // 2 + 2))
+            ).mean
+            assert r > b + 15, (r, b)
+    page.evaluate("shoreTrace.release()")
     check()
+    assert page.evaluate("shoreTrace.disabled===0 && !shoreTrace.changes.length"), (
+        page.evaluate("shoreTrace.changes")
+    )
     assert (
         page.evaluate(
             "performance.getEntriesByType('resource').filter(r=>r.name.includes('/litoral-')).length"

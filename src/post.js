@@ -1,3 +1,4 @@
+import { shoreGLSL } from './shore-glsl.js';
 // Passada final. Cada estil és un "mode": un shader de pantalla que redibuixa el mapa a partir de
 //   tColor: el render il·luminat de l'escena (HDR lineal),
 //   tInfo:  què hi ha a cada píxel (identificador, alçada, ombra, edifici),
@@ -42,8 +43,7 @@ uniform vec3 uAtlasRect;
 uniform sampler2D uAtlasMask;
 uniform float uHeightPx;
 uniform vec3 uBgD;       // fons fora del terme (sRGB)
-uniform sampler2D tShore;
-uniform vec4 uShore;
+${shoreGLSL}
 uniform vec2 uMarineOrigin;
 uniform float uSea;      // 1 si la màscara porta el mar (mar.js)
 uniform vec3 uSeaC[2];   // color arran de costa i mar endins (sRGB)
@@ -238,8 +238,8 @@ float seaHere(vec2 w, float v) {
 // Positiu dins el mar. El perfil vectorial és independent del límit municipal.
 // El material es filtra a escala mètrica per unir trams consecutius.
 float coastD = -999., beach = 0., quay = 0., crag = 0.;
-float shoreDistance(vec2 uv) {
-  float q = textureLod(tShore, uv, 0.).r * 255. - 127.5;
+float shoreDistance(vec2 w) {
+  float q = shoreCode(w) * 255. - 127.5;
   return q * (.07 + .02 * abs(q));
 }
 // En zones de sedimentació el traçat antic pot diferir centenars de
@@ -249,11 +249,14 @@ bool marineProfile(float municipal) {
 }
 void coastAt(vec2 w) {
   if (uShore.z <= 0.) return;
-  vec2 uv = (w-uShore.xy)*uShore.z;
-  coastD = shoreDistance(uv);
+  coastD = shoreDistance(w);
   if (abs(coastD) > 250.) return;
-  float lod = max(0.,log2(max(10.,abs(coastD)*1.5)/uShore.w));
-  float material = textureLod(tShore, uv, lod).g;
+  vec2 uv = (w-uNearShore.xy)*uNearShore.z;
+  float footprint = max(10.,abs(coastD)*1.5);
+  float weight = fineWeight(uv);
+  float material = 0.;
+  if(weight<1.) material = textureLod(tShore, (w-uShore.xy)*uShore.z, log2(footprint/uShore.w)).g;
+  if(weight>0.) material = mix(material,textureLod(tNearShore,uv,log2(footprint/uNearShore.w)).g,weight);
   beach = 1.-smoothstep(.06,.45,material);
   quay = smoothstep(.54,.89,material);
   crag = 1.-beach-quay;
@@ -261,50 +264,87 @@ void coastAt(vec2 w) {
   if(abs(coastD)<2. && crag>.01 && uMpp<1.6) {
     vec2 p = w+uMarineOrigin;
     vec4 chip = textureLod(tDetail,p/18.,log2(uMpp*7.));
-    coastD += crag * (1.-smoothstep(.6,1.6,uMpp)) * (.88*(chip.b-.5)+.46*(chip.a-.5));
+    coastD += crag * (1.-smoothstep(.6,1.6,uMpp)) * (1.42*(chip.b-.5)+.77*(chip.a-.5))*(1.-smoothstep(.9,2.,abs(coastD)));
   }
 }
-// Blocs de roca orientats amb vetes, cares al sol i esquerdes en ombra.
-// El mateix relleu continua submergit. Només varia la transmissió de l'aigua.
+// Cada bloc té una cara superior, un bisell orientat al sol i una junta.
+// Els dos punts més propers defineixen la fractura en coordenades de roca.
+vec3 facets(vec2 q, vec2 sun, float px, vec4 chip) {
+  vec2 id=floor(q), f=fract(q), face=vec2(0.), next=vec2(0.), seed=vec2(0.);
+  float a=8., b=8.;
+  for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+    vec2 g=vec2(i,j);
+    vec2 h=h22(mod(id+g,1024.));
+    vec2 v=g+.03+.94*h-f;
+    float ds=dot(v,v);
+    if(ds<a){b=a; next=face; a=ds; face=v; seed=h;}
+    else if(ds<b){b=ds; next=v;}
+  }
+  vec2 normal=next-face;
+  float inv=inversesqrt(max(.001,dot(normal,normal)));
+  float joint=(b-a)*.5*inv;
+  float side=dot(normal*inv,sun);
+  float aa=clamp(px*.14,.009,.15);
+  float fracture=smoothstep(.22,.62,chip.b*.46+chip.a*.26+seed.x*.28);
+  float crack=(1.-smoothstep(.0,.017+aa,joint))*fracture;
+  float bevel=1.-smoothstep(.025,.11+.14*seed.y+aa,joint);
+  float lambert=mix(dot(seed-.5,sun)*.64,side*.43,bevel*(.35+.65*fracture));
+  float crown=.84+.21*seed.x-.20*a;
+  vec3 faceLight=vec3(crown)+lambert*vec3(1.,.91,.73);
+  faceLight+=vec3(.15,.14,.12)*smoothstep(.38,.76,chip.g);
+  faceLight*=1.-crack*(.18+.34*seed.y);
+  return max(vec3(.23,.26,.30),faceLight);
+}
+
 vec3 ledges(vec2 p, vec3 base, float mip) {
-  vec2 q=mat2(.83,-.56,.56,.83)*p;
-  vec4 fold=textureLod(tDetail,q/387.,mip-1.6);
-  q+=vec2(fold.b,fold.r)*13.;
-  vec4 fault=textureLod(tDetail,q/108.,mip+.25);
-  vec2 block=q*vec2(.82,1.34)+vec2(fault.b,fault.a)*3.2;
-  vec4 slab=textureLod(tDetail,block/51.,mip+1.32);
-  vec4 chip=textureLod(tDetail,(q+slab.b)/12.,mip+3.42);
-  vec2 sun=mat2(.83,-.56,.56,.83)*vec2(uLight.x,-uLight.y);
-  vec4 edge=textureLod(tDetail,(block+sun*1.35)/51.,mip+1.32);
-  float planes=slab.g*.67+slab.r*.33;
-  float slope=planes-dot(edge.rg,vec2(.33,.67));
-  float cracks=smoothstep(.15,.43,planes+.23*(chip.g-.5));
-  float cap=smoothstep(.44,.67,planes+.32*(fault.g-.5));
-  vec3 shade=mix(vec3(.43,.48,.52),vec3(.83,.79,.72),cracks);
-  shade+=vec3(.24,.21,.15)*cap + clamp(slope*1.25,-.28,.32);
-  float cut=smoothstep(.35,.52,chip.g+.18*(slab.b-.5));
-  float fissure=1.-smoothstep(.0,.075+min(.24,uMpp*.14),abs(planes-.37+.13*(chip.b-.5)));
-  float grit=textureLod(tDetail,(q+chip.b)/4.,mip+5.).a;
-  float fine=1.-smoothstep(.25,1.4,uMpp);
-  float relief=1.+fine*(.29*(cut-.5)+.28*(grit-.5)-.24*fissure);
-  return base*shade*relief*(.77+.28*chip.b);
+  mat2 axis=mat2(.83,-.56,.56,.83);
+  vec2 q=axis*p;
+  vec2 sun=axis*vec2(uLight.x,-uLight.y);
+  vec4 fold=textureLod(tDetail,q/164.,mip-.35);
+  q+=vec2(fold.b,fold.r)*5.6;
+  vec4 slab=textureLod(tDetail,q/54.,mip+1.25);
+  vec4 chip=textureLod(tDetail,(q+slab.b)/11.,mip+3.54);
+  vec2 fault=q*vec2(.18,.37)+vec2(slab.b,slab.a)*1.12+(chip.bg-.5)*.44;
+  float submerged = smoothstep(-.4,8.,coastD);
+  vec4 strataFine=textureLod(tDetail,q*vec2(.045,.126),mip+3.67);
+  float strata=slab.g*.41+fold.b*.22+slab.r*.17+strataFine.b*.2;
+  vec3 tone=mix(vec3(.42,.46,.54),vec3(1.08,1.02,.93),smoothstep(.19,.71,strata));
+  float fine=(1.-smoothstep(.44,1.65,uMpp))*(1.-submerged);
+  float scatter=smoothstep(.18,.61,slab.b*.48+fold.g*.32+chip.b*.20);
+  float flake=smoothstep(.29,.64,chip.g+.18*(slab.b-.5));
+  tone*=.84+.24*flake+.16*(strataFine.g-.4);
+  if(fine>.002) {
+    vec3 planes=facets(fault,sun,uMpp,chip);
+    float grains=textureLod(tDetail,q/3.6,mip+5.15).a;
+    float vein=1.-smoothstep(.006,.026+uMpp*.12,abs(fract(fault.y*.63+chip.b*.12)-.5));
+    planes*=.84+.32*grains+.16*vein;
+    tone*=mix(vec3(1.),planes,fine*(.22+.78*scatter));
+    tone*=1.+fine*(.18*(grains-.5)+.19*(chip.b-.5));
+  }
+  return base*tone;
 }
 vec3 strand(vec3 land,vec2 w) {
-  if(coastD < -23. || coastD > 1.) return land;
+  if(coastD < -25. || coastD > 1.) return land;
   vec2 p=w+uMarineOrigin;
   float mip=log2(uMpp);
   vec4 slab=textureLod(tDetail,p/86.,mip+.58);
-  float exposed=1.-smoothstep(1.,5.+18.*slab.b,-coastD);
+  float exposed=1.-smoothstep(2.,9.+16.*slab.b,-coastD);
   vec3 c=land;
   // Les passeres estretes poden tenir aigua com a classe del sòl a sota.
   if(quay>.05 && coastD > -3. && maskAt(w)<.5)
     c=mix(c,uSeaC[0]*vec3(.86,.73,.60)*(.81+.22*slab.b),quay);
   if(crag*exposed>.01) {
-    vec3 stone=ledges(p,mix(land,uSeaC[0]*vec3(1.09,.92,.79),.80),mip);
+    vec3 stone=ledges(p,mix(land,uSeaC[0]*vec3(1.08,.97,.89),.87),mip);
+    // Lleixes més fosques al peu i mineral clar a les cares assolellades.
+    float rim=1.-smoothstep(.1,2.7,-coastD);
+    vec2 sun=vec2(uLight.x,-uLight.y);
+    float aspect=clamp((shoreDistance(w+sun*1.6)-coastD)/1.6,-1.,1.);
+    stone*=1.+rim*(.28*aspect-.09);
     c=mix(land,stone,crag*exposed);
   }
   float wet=1.-smoothstep(.05,1.3+beach*3.+1.7*slab.b,-coastD);
-  return c*(1.-wet*(.28-.16*quay));
+  vec3 damp=mix(c,c*vec3(.51,.57,.60),wet*crag);
+  return damp*(1.-wet*(.25*beach+.12*quay));
 }
 vec3 seaColor(vec2 w) {
   // Només els nivells de 128 i 512 m: el centre de les badies conserva el color de mar obert.
@@ -342,11 +382,14 @@ vec3 seaColor(vec2 w) {
     if(uShore.z>0.) {
       // Bancs discontinus amb una cara il·luminada i una cara submergida.
       float mass = reef.r*.28 + reef.b*.31 + stone.g*.21 + stone.b*.20 + bank*.14 + bed*.22;
-      float ridge = smoothstep(.49,.69,mass)*crag*(1.-smoothstep(40.,115.,d));
+      float shelfEdge = 1.-smoothstep(1.,18.+24.*reef.b,d);
+      float ridge = smoothstep(.456,.68,mass+.116*shelfEdge+.12*(stone.a-.5))*crag*(1.-smoothstep(40.,115.,d));
       if (ridge>.01) {
-        vec3 shelfRock = ledges(w+uMarineOrigin+vec2(4.*bed,2.*bank),sand,mip);
-        vec3 reefColor = mix(sand*vec3(.34,.52,.56),shelfRock,.63);
-        floorColor = mix(floorColor,reefColor,ridge);
+        vec3 shelfRock = ledges(w+uMarineOrigin,sand,mip);
+        vec3 reefColor = mix(sand*vec3(.24,.43,.47),shelfRock*vec3(.73,.88,.86),.39+.34*shelfEdge);
+        float caustic = smoothstep(.42,.74,stone.g+.24*(reef.b-.5));
+        reefColor *= .90+.20*caustic;
+        floorColor = mix(floorColor,reefColor,ridge*.92);
       }
       floorColor = mix(floorColor,sand,.73*beach);
       floorColor = mix(floorColor,uSeaC[0],.85*quay);
@@ -374,24 +417,26 @@ vec3 seaColor(vec2 w) {
     float px = max(.08,uMpp);
     vec4 spray = textureLod(tDetail,p/37.,log2(px*3.46));
     float surge = .5+.5*sin(uTime*.72+bank*7.+bed*4.);
-    float reach = .55 + beach*1.25 + surge + crag*spray.g*2.7;
+    float reach = .38 + beach*1.25 + surge + crag*spray.g*2.45;
     float lip = (1.-smoothstep(.0,reach+px,d))*smoothstep(.09,.55,spray.b+.12*bed);
     vec4 curl=textureLod(tDetail,(p+spray.b)/8.,log2(px*16.));
-    float crest = d-2.7-surge*2.5-bed*4.-spray.b*2.1-.9*(curl.b-.5);
+    float crest = d-2.4-surge*2.5-bed*4.-spray.b*2.1-1.6*(curl.b-.5);
+    float wash = (1.-smoothstep(.1,reach*1.9+px,d))*smoothstep(.32,.68,spray.a+.24*(curl.b-.5));
     float foam = lip*(.30+.68*spray.a) + (1.-smoothstep(.0,1.05+px,abs(crest)))*smoothstep(.37,.84,spray.b)*.45;
-    foam*=.45+.84*curl.a;
+    foam*=.42+.86*curl.a;
+    foam+=crag*(.56*wash*smoothstep(.18,.69,curl.g)+.24*(1.-smoothstep(.0,.45+px,d)));
     foam+=.25*lip*smoothstep(.37,.67,curl.g);
     float fade = 1.-smoothstep(1.,6.,px);
+    foam+=.26*crag*wash*(1.-smoothstep(.08,.31,abs(curl.r-.56)));
     vec3 froth = min(vec3(1.),uSeaC[0]*vec3(1.23,1.29,1.35));
     c *= 1.-quay*.32*(1.-smoothstep(0.,2.+px,d));
     c = mix(c,froth,min(1.,foam*fade*(1.-.94*quay)));
     // L'ombra curta dels espadats i dels molls cau en la mateixa direcció
     // que la dels edificis. La platja queda plana i sense ombra.
     if(beach<.99) {
-      vec2 uv=(w-uShore.xy)*uShore.z;
-      vec2 offset=uShadowW*uShore.z*(.68+crag*(.8+spray.b));
-      float a=shoreDistance(uv-offset*.36);
-      float b=shoreDistance(uv-offset);
+      vec2 offset=uShadowW*(.68+crag*(.8+spray.b));
+      float a=shoreDistance(w-offset*.36);
+      float b=shoreDistance(w-offset);
       float occ=max(1.-smoothstep(-px,px+.6,a),.68*(1.-smoothstep(-px,px+1.6,b)));
       occ*=1.-smoothstep(.0,7.5,d);
       c*=1.-vec3(.35,.29,.21)*occ*(1.-beach)*(1.-smoothstep(11.,20.,d));
@@ -460,6 +505,7 @@ export function createPost(renderer, shared, water) {
   const cam = new THREE.Camera();
   const C = Array.from({ length: 12 }, () => new THREE.Vector3());
   const uniforms = {
+    tNearShore: shared.tNearShore, uNearShore: shared.uNearShore,
     tShore: shared.tShore, uShore: shared.uShore, uMarineOrigin: shared.uMarineOrigin,
     tRelief: { value: null }, uRelief: { value: 0 },
     tAO: { value: null }, uAOHalf: { value: 0 },
@@ -605,6 +651,7 @@ void main() {
   gl_FragColor = vec4(mix(c, h, uBlend * ok), cur.a);
 }` });
   const copyU = {
+    tNearShore: shared.tNearShore, uNearShore: shared.uNearShore,
     tShore: shared.tShore, uShore: shared.uShore,
     base: { value: null }, surface: { value: null }, hasInfo: { value: false },
     mask: uniforms.tMask, size: uniforms.uSize, border: uniforms.uBorder,
