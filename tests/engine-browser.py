@@ -6,7 +6,7 @@ from playwright.sync_api import sync_playwright
 def exercise(browser, url, mobile):
     page = browser.new_page(
         viewport=dict(width=390, height=844) if mobile else dict(width=960, height=600),
-        is_mobile=mobile, has_touch=mobile, device_scale_factor=2 if mobile else 1,
+        service_workers="block", is_mobile=mobile, has_touch=mobile, device_scale_factor=2 if mobile else 1,
     )
     errors = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
