@@ -88,6 +88,10 @@ export const region = {
     if (!lookup || !index) return [];
     return visibleTowns(lookup, index.towns, world(), VW()/VH(), ahead);
   },
+  fineWindow(e,n,width) {
+    const id = windowId(false,e,n,width,available);
+    return id.startsWith('cat-f-') ? id : null;
+  },
   startIndex: loadIndexOnce,
   target(town) {
     const { e, n, h } = world();

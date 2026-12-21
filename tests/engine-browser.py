@@ -121,6 +121,22 @@ def exercise(browser, url, mobile):
     page.locator("#whole").click()
     wait_map("082055")
     assert camera() == dict(x='8188', z='6088', h='5200')
+    if not mobile:
+        # Pan from Sant Cugat across the Maresme coast and back. The
+        # former black rectangle took up 40% of the sixth capture.
+        visit("")
+        page.add_style_tag(content="body>:not(#scene){visibility:hidden!important}")
+        for start,end in [(935,25),(25,935)]:
+            for step in range(7):
+                page.mouse.move(start,300)
+                page.mouse.down()
+                page.mouse.move(end,300,steps=9)
+                page.mouse.up()
+                page.wait_for_timeout(130)
+                fraction = black_fraction()
+                assert fraction < .001, (start, step, fraction)
+        wait_map("082055")
+        page.wait_for_function("window.__ready")
     assert not errors, errors
     print("OK", "mobile" if mobile else "desktop", flush=True)
     page.close()

@@ -2441,22 +2441,59 @@ let land = earlyLand && !region.initial ? await Promise.race([
 ]) : null;
 const recent = regionCache((isMobile || navigator.deviceMemory <= 4 ? 16 : 56) * 1024 * 1024);
 let retryAt=0,following,approachingTown;
+let groundBox, groundRequest, nextGroundCheck = 0;
+function groundArea(e,n,margin) {
+  return {minE:e-margin, maxE:e+margin, minN:n-margin, maxN:n+margin};
+}
+function refreshGround(now) {
+  if (active.regional || (!land && !baseMap) || document.hidden) return;
+  const {e,n,h} = world();
+  const radius = halfH * h * Math.max(1,camera.aspect);
+  if (groundBox && Math.min(e-groundBox.minE,groundBox.maxE-e,n-groundBox.minN,groundBox.maxN-n) < radius+300) {
+    bindAtlas();
+  }
+  if (groundRequest || now < nextGroundCheck || navigator.connection?.saveData) return;
+  nextGroundCheck = now + 250;
+  if (!groundBox && recent.covering(groundArea(e,n,radius+300))) bindAtlas();
+  if (recent.covering(groundArea(e,n,radius+6800))) return;
+  const id = region.fineWindow(e,n,2*radius+2400);
+  if (!id || recent.has(id)) return;
+  // El paquet de 36 m cobreix uns 46 km. Es conserva en travessar
+  // municipis i entra al mateix pressupost que les altres finestres.
+  const controller = new AbortController();
+  groundRequest = controller;
+  openRegion(id,controller).then(async source=>{
+    const next = await prepare(source,new URL(location.href));
+    if (source.signal.aborted || active.id === id || !recent.keep(source,next.cover,next.mask,next.fx)) {
+      controller.abort();
+      next.cover.dispose(); next.mask.dispose();
+      nextGroundCheck = performance.now() + 5000;
+      return;
+    }
+    bindAtlas();
+  }).catch(()=>{
+    controller.abort();
+    nextGroundCheck = performance.now() + 5000;
+  }).finally(()=>{ groundRequest = null; });
+}
 function clearRecent() {
+  groundRequest?.abort();
   recent.clear();
   bindAtlas();
 }
 addEventListener('pagehide', clearRecent);
 function bindAtlas(){
+  groundBox = null;
   const rect=shared.uAtlasRect.value;
   rect.set(0,0,0);
   if((!baseMap && !land)||active.id==='cat') {
     shared.uAtlasMask.value = shared.uAtlasCover.value = shared.uAtlasFx.value = null;
     return;
   }
-  const b = meta.bbox;
-  const {next, source} = (!active.regional && recent.covering({
-    minE:b.minE-5000, minN:b.minN-5000, maxE:b.maxE+5000, maxN:b.maxN+5000,
-  })) || baseMap || land;
+  const {e,n,h}=world();
+  const fine = !active.regional && recent.covering(groundArea(e,n,halfH*h*Math.max(1,camera.aspect)+300));
+  if (fine) groundBox = fine.source.meta.bbox;
+  const {next, source} = fine || baseMap || land;
   const box = source.meta.bbox;
   shared.uAtlasMask.value=next.mask;
   shared.uAtlasCover.value=next.cover;
@@ -2590,10 +2627,8 @@ function anticipateTown() {
   approachingTown = { id, controller, ready };
 }
 function followView(busy,now){
-  if (!baseMap && !atlasLoading) {
-    const {e,n} = world();
-    if (active.id !== HOME.id || Math.abs(e - HOME.e) > 400 || Math.abs(n - HOME.n) > 400) ensureAtlas();
-  }
+  if (busy || pending || groundBox) refreshGround(now);
+  if (!baseMap && !atlasLoading && ((!land && !earlyLand) || active.regional || navigator.connection?.saveData && busy)) ensureAtlas();
   if (!busy && !pending && !following && !retryAt && active.regional &&
       view.h >= 90000 && !dirty && view.h === prev.h && view.x === prev.x && view.z === prev.z) return;
   const id=targetId(active.id, following);

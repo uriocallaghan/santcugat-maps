@@ -274,8 +274,20 @@ vec3 finish(vec3 c, vec2 w, float coverage, float fw) {
   float m = smoothstep(.5 - aa, .5 + aa, coverage);
   float sh = smoothstep(.2, .8, maskAt(w - vec2(-1., 1.) * uMpp * 9.));
   vec3 bg = uBgD * (1. - .16 * sh * (1. - m));
-  if (m < 1. && (uSea > .5 || (uAtlasRect.z>0. && abs(coverage-SEA)<.01))) {
-    float sea = seaHere(w, coverage);
+  if (m < 1.) {
+    float sea = uSea > .5 ? seaHere(w, coverage) : 0.;
+    // El valor interpolat de costa és ambigu. Consulta la marca de mar
+    // de les cel·les originals per no confondre-la amb el límit exterior.
+    if (sea < 1. && uAtlasRect.z > 0.) {
+      vec2 q=(w+uAtlasRect.xy)*uAtlasRect.z;
+      vec2 uv=vec2(q.x,1.-q.y);
+      ivec2 size=textureSize(uAtlasMask,0);
+      ivec2 at=ivec2(floor(uv*vec2(size)-.5));
+      for(int i=0;i<4;i++){
+        ivec2 t=clamp(at+ivec2(i&1,i>>1),ivec2(0),size-1);
+        if(abs(texelFetch(uAtlasMask,t,0).r-SEA)<.002){sea=1.;break;}
+      }
+    }
     if (sea > 0.) bg = mix(bg, seaColor(w), sea);
   }
   c = mix(bg, c, m);
