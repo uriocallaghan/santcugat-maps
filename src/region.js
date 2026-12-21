@@ -163,10 +163,7 @@ export async function openRegion(id, controller = new AbortController()) {
   const bbox = { minE, maxN, maxE: minE + size, minN: maxN - size };
   const url = () => path + id + '.pack';
   let early;
-  if (id === 'cat') {
-    early = window.__country;
-    delete window.__country;
-  } else if (id === mediumPack?.id) {
+  if (id === mediumPack?.id) {
     early = mediumPack.data;
   } else if (id === ahead?.id) {
     const request = ahead;

@@ -1,6 +1,7 @@
 import { regionCache } from './region-cache.js';
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
 import {extendSurface,linkTiles,padTexture,mergePalette} from './neighbours.js';
+import {HOME,homeView} from './home-view.js';
 import {region,openRegion,isRegion,targetId,anticipateRegion,cancelRegionPreview,isMedium} from './region.js';
 import { createRivers } from './rivers.js';
 import FlatWorker from './flat-worker.js?worker&inline';
@@ -614,7 +615,7 @@ async function prepare(source, url) {
   source.water = source.meta.palette.flatMap(([role], i) => source.meta.roles[role] === 'water' ? [i] : []);
   const { flatTiles = [], chunks, roofChunks = [] } = source.meta;
   const aspect = VW() / VH();
-  const start = source.regional ? {x:147000,z:145000,h:maxH()} : initialCamera(source.meta, url.searchParams, aspect);
+  const start = source === active && region.initial ? homeView(source.meta.bbox) : source.regional ? {x:147000,z:145000,h:maxH()} : initialCamera(source.meta, url.searchParams, aspect);
   const visible = tileWindow(start, aspect, STYLES[styleIndex(url.hash)].sun);
   source.base = [...flatTiles.filter(t => !t.d), ...chunks];
   source.roofs = new Set(roofChunks);
@@ -1660,9 +1661,7 @@ if (new URLSearchParams(location.search).has('hud')) {
   setInterval(() => { renderer.getDrawingBufferSize(b); el.textContent = `${dpr.toFixed(2)}× (pantalla ${devicePixelRatio}×) · ${b.x}×${b.y}\nmovent ${mob.mean.toFixed(1)} ms`; }, 500);
 }
 function applySize() {
-  const full = active.id==='cat' && goal.h >= Math.max(292000/camera.aspect,305000)/(2*halfH)-1;
   camera.aspect = VW() / VH();
-  if(full) home();
   dpr = pickDpr();
   renderer.setPixelRatio(dpr);
   renderer.setSize(VW(), VH(), false);
@@ -2302,14 +2301,20 @@ function bindAtlas(){
   touch();
 }
 bindAtlas();
-if(!baseMap) {
-  // Deep links can paint their municipality before the overview arrives.
+let atlasLoading = false, atlasRetry = 0;
+function ensureAtlas() {
+  if (baseMap || atlasLoading || performance.now() < atlasRetry) return;
+  atlasLoading = true;
   openRegion('cat').then(async source=>{
     const next=await prepare(source,new URL(location.href));
     if(baseMap){source.controller.abort();next.cover.dispose();next.mask.dispose();return;}
     baseMap={source,next};bindAtlas();
-  }).catch(error=>console.warn('Vista regional pendent',error));
+  }).catch(error => {
+    atlasRetry = performance.now() + 5000;
+    console.warn('Vista regional pendent', error);
+  }).finally(() => { atlasLoading = false; });
 }
+if (!region.initial) ensureAtlas();
 first = null;
 renderer.setRenderTarget(post.colorTarget);
 groundPreInfo.visible = true; // (que també es compili)
@@ -2339,16 +2344,27 @@ input.cancelNavigation = () => {
   retryAt = 0;
   toastEl?.classList.remove('on');
 };
+input.reset = push => {
+  const root = new URL('/' + location.hash, location.href);
+  if (active.id === HOME.id || active.id === null) {
+    home();
+    if (push && (location.pathname !== '/' || location.search)) history.pushState({map:active.id}, '', root);
+    return;
+  }
+  const url = new URL(root);
+  url.search = new URLSearchParams({map:HOME.id, x:8188, z:6088, h:HOME.h});
+  navigate(url, push, root);
+};
 renderer.setAnimationLoop(frame);
 // El primer fotograma ja té ombres. L'antiparpelleig convergeix durant l'esvaïment.
 await new Promise(requestAnimationFrame);
 document.body.classList.add('ready');
-performance.mark('map-ready');
+performance.mark('map-ready', {detail: world()});
 running = true;
 window.dispatchEvent(new Event('atlas-ready'));
 addEventListener('popstate', e => {
   const url = new URL(location.href);
-  if (isRegion(e.state?.map)) {home();return;}
+  if (url.pathname === '/' && !url.search) {input.cancelNavigation();input.reset(false);return;}
   if (e.state?.map) url.searchParams.set('map', e.state.map);
   if (!url.searchParams.has('map') && !url.searchParams.has('x') && !url.searchParams.has('original')) home();
   else navigate(url, false);
@@ -2397,6 +2413,10 @@ function anticipateTown() {
   approachingTown = { id, controller, ready };
 }
 function followView(busy,now){
+  if (!baseMap && !atlasLoading) {
+    const {e,n} = world();
+    if (active.id !== HOME.id || Math.abs(e - HOME.e) > 400 || Math.abs(n - HOME.n) > 400) ensureAtlas();
+  }
   if (!busy && !pending && !following && !retryAt && active.regional &&
       view.h >= 90000 && !dirty && view.h === prev.h && view.x === prev.x && view.z === prev.z) return;
   const id=targetId(active.id, following);

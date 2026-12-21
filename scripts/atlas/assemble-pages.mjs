@@ -2,6 +2,7 @@
 // Els manifests de construcció queden a l'origen de treball. El navegador
 // només necessita current.json, les peces versionades i la primera vista.
 import {cpSync,readFileSync,writeFileSync,readdirSync,statSync,existsSync} from 'node:fs';
+import {homePacks} from './home-pack.mjs';
 import {constants} from 'node:fs';
 import {resolve,relative,sep} from 'node:path';
 
@@ -29,7 +30,7 @@ const territory = resolve(site, 'territori-v2');
 if (existsSync(territory)) {
   const windows = readdirSync(territory).filter(file => /^cat-[fm]-[0-8]-[0-8]\.pack$/.test(file))
     .map(file => file.slice(0, -5)).filter(id => existsSync(resolve(territory, id + '.webp')));
-  writeFileSync(site + '/index.html', html.replace('<html ', '<html data-windows="' + windows.join(' ') + '" '));
+  writeFileSync(site + '/index.html', html.replace('<html ', `<html data-centre='${JSON.stringify(homePacks(site))}' ` + 'data-windows="' + windows.join(' ') + '" '));
 }
 const headers=readFileSync(new URL('./_headers',import.meta.url),'utf8');
 writeFileSync(site+'/_headers',headers.trimEnd()+'\n/\n  Link: <'+entry+'>; rel=modulepreload; crossorigin; fetchpriority=high\n');

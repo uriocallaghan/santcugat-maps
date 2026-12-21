@@ -61,9 +61,9 @@ export default defineConfig(({ mode }) => ({
       apply: 'build',
       enforce: 'pre',
       buildStart() {
-        for (const style of ['daurada', 'campanya', 'daurada-mati', 'posta-de-foc']) {
-          const fileName = 'opening/country/' + style + '.webp';
-          this.emitFile({ type: 'asset', fileName, source: readFileSync('src/opening/' + style + '.webp') });
+        for (const prefix of ['phone-', 'wide-']) for (const style of ['daurada', 'campanya', 'daurada-mati', 'posta-de-foc']) {
+          const fileName = 'opening/centre/' + prefix + style + '.webp';
+          this.emitFile({ type: 'asset', fileName, source: readFileSync('src/opening/' + prefix + style + '.webp') });
         }
       },
       transformIndexHtml: {
@@ -75,10 +75,19 @@ export default defineConfig(({ mode }) => ({
           const main = ctx.bundle?.[entry.slice(1)]?.dynamicImports?.find(f => f.startsWith('assets/main-'));
           if (main) {
             const files = [main, ...ctx.bundle[main].imports.filter(f => f.startsWith('assets/three.core-'))];
-            html = html.replace('</title>', '</title>' + files.map(f =>
-              '<link rel="modulepreload" crossorigin href="/' + f + '">').join(''));
+            // La portada prioritza primer la imatge i els controls. A la resta
+            // de pàgines mantenim la precàrrega dels mòduls grans.
+            html = html.replace('const placePath =', `
+              if (!landing) for (const href of ${JSON.stringify(files.map(f => '/' + f))}) {
+                const link = document.createElement('link');
+                link.rel = 'modulepreload';
+                link.crossOrigin = 'anonymous';
+                link.href = href;
+                document.head.append(link);
+              }
+              const placePath =`);
           }
-          html = html.replace('/src/opening/', '/opening/country/');
+          html = html.replace('/src/opening/', '/opening/centre/');
           html = html.replace('</title>', '</title><link rel="modulepreload" crossorigin fetchpriority="high" href="' + entry + '">');
           html = html.replace('<script type="module" crossorigin src=', '<script type="module" fetchpriority="high" crossorigin src=');
           return html.replace(/<link rel="stylesheet" crossorigin href="\/(assets\/index-[\w-]+\.css)">/, (link, path) => {

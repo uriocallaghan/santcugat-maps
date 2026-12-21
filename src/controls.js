@@ -1,11 +1,12 @@
+import { HOME, MAX_HEIGHT } from './home-view.js';
 import { halfH } from './tile-window.js';
 const canvas = document.getElementById('scene');
 export const VW = () => canvas.clientWidth || innerWidth,
   VH = () => canvas.clientHeight || innerHeight;
 const H_MIN = 140;
 export const clamp = (x, lo, hi) => Math.max(lo, Math.min(x, hi));
-export const maxH = () => Math.max((292000 * VH()) / VW(), 305000) / (2 * halfH);
-export const goal = { x: 393000, z: -4621000, h: maxH() };
+export const maxH = () => MAX_HEIGHT;
+export const goal = { x: HOME.e, z: -HOME.n, h: HOME.h };
 export let origin = { minE: 0, maxN: 0 };
 export const world = () => ({ e: goal.x + origin.minE, n: origin.maxN - goal.z, h: goal.h });
 export function rebase(box, position = world()) {
@@ -21,12 +22,13 @@ export const input = { notify: () => {} };
 const markInput = () => input.notify();
 export function home() {
   zoomAnim.on = false;
-  rebase(origin, { e: 393000, n: 4621000, h: maxH() });
+  rebase(origin, HOME);
   markInput();
 }
 document.getElementById('whole').onclick = () => {
   input.cancelNavigation?.();
-  home();
+  if (input.reset) input.reset(true);
+  else home();
 };
 for (const [id, factor] of [
   ['closer', 0.5],

@@ -12,6 +12,7 @@ def exercise(browser, url, mobile):
     page.on("pageerror", lambda exc: errors.append(str(exc)))
     page.on("console", lambda m: errors.append(m.text) if m.type == "error" or "INVALID_" in m.text else None)
     page.add_init_script("""
+      Object.defineProperty(navigator, 'clipboard', {value:{writeText: async url=>window.copied=url}});
       window.readbacks = 0;
       const gl = WebGL2RenderingContext.prototype, read = gl.readPixels;
       gl.readPixels = function(...args) {
@@ -32,21 +33,40 @@ def exercise(browser, url, mobile):
     def wait_map(prefix):
         page.wait_for_function("key=>history.state?.map?.startsWith(key)", arg=prefix)
 
+    def camera():
+        page.locator("#search-toggle").click()
+        page.locator("#share-place").click()
+        result = page.evaluate("Object.fromEntries(new URL(copied).searchParams)")
+        page.keyboard.press("Escape")
+        return result
+
     visit("")
-    burst("closer", 5)
-    wait_map("cat-f-")
-    assert page.evaluate("switches.length") == 1
-    burst("closer", 4)
-    wait_map("081786")
-    page.evaluate("switches.length=0; performance.clearResourceTimings()")
+    assert page.evaluate("performance.getEntriesByName('map-ready')[0].detail") == dict(e=423580,n=4591460,h=5200)
+    assert page.evaluate("performance.getEntriesByType('resource').every(e=>!e.name.includes('cat.pack'))")
+    assert camera() == dict(x='8188', z='6088', h='5200')
     burst("further", 4)
-    wait_map("cat-f-")
-    assert page.evaluate("switches.length") == 1
-    assert page.evaluate("performance.getEntriesByType('resource').every(e=>!e.name.includes('/cat-f-'))")
+    page.wait_for_timeout(500)
+    assert camera()['h'] == '6500'
+    burst("closer", 1)
+    page.wait_for_timeout(500)
+    assert camera()['h'] == '3250'
     page.locator("#whole").click()
-    page.wait_for_function("history.state?.map==='cat'")
-    page.wait_for_timeout(2250)
+    page.wait_for_timeout(500)
+    assert camera() == dict(x='8188', z='6088', h='5200')
     assert page.evaluate("window.readbacks") == 0
+    # Hold the geometry while the user zooms the opening image.
+    pending = []
+    page.route("**/first/centre-*", lambda route: pending.append(route))
+    page.goto(url, wait_until="commit")
+    page.wait_for_selector("#loader.country img")
+    page.wait_for_function("performance.getEntriesByName('map-controls').length")
+    burst("further", 1)
+    page.wait_for_timeout(350)
+    assert page.evaluate("new DOMMatrix(getComputedStyle(document.querySelector('#loader.country img')).transform).a") == 1
+    pending[0].continue_()
+    page.wait_for_selector("body.ready")
+    assert camera()['h'] == '6500'
+    page.unroute("**/first/centre-*")
     visit("?map=081017&x=4020&z=1423&h=2700#daurada")
     page.wait_for_function("performance.getEntriesByName('atlas-neighbour').some(e=>e.detail==='080193')")
     page.keyboard.press("2")
@@ -72,6 +92,9 @@ def exercise(browser, url, mobile):
     page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.endsWith('towns.json'))")
     page.wait_for_timeout(500)
     assert page.url.endswith(suffix) and page.evaluate("!switches.length"), page.url
+    page.locator("#whole").click()
+    wait_map("082055")
+    assert camera() == dict(x='8188', z='6088', h='5200')
     assert not errors, errors
     print("OK", "mobile" if mobile else "desktop", flush=True)
     page.close()

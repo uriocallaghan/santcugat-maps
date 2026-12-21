@@ -33,17 +33,16 @@
     <meta name="twitter:image:alt" content="Vista zenital de Barcelona, amb les illes de l’Eixample i els carrers del centre, al mapa 3D de l’Atles de Catalunya." />
     <script>
       const query = new URLSearchParams(location.search);
-      const mapId = query.get('map');
-      if (location.pathname === '/' && !mapId && !query.has('x') && !query.has('original')) {
+      const landing = location.pathname === '/' && !['map','x','z','h','original'].some(k => query.has(k));
+      const mapId = landing ? '082055' : query.get('map');
+      if (landing) {
         // Primer fotograma del visor original, amb la mateixa projecció i làmina.
         const plate = location.hash.slice(1);
         const style = ['campanya','daurada-mati','posta-de-foc'].includes(plate) ? plate : 'daurada';
-        const frame = window.__countryFrame = new Image();
+        const frame = window.__homeFrame = new Image();
         frame.fetchPriority = 'high';
         frame.alt = '';
-        frame.src = '/src/opening/' + style + '.webp';
-        window.__country = fetch('/territori-v2/cat.pack')
-          .then(r => r.ok ? r.blob() : null).catch(() => null);
+        frame.src = '/src/opening/' + (innerWidth / innerHeight <= .8 ? 'phone-' : 'wide-') + style + '.webp';
       }
       const boot = /* START_CONFIG */ null;
       // Algunes connexions HTTP/2 lliuren tot el mapa abans del primer byte
@@ -58,19 +57,22 @@
       const firstPack = (id, params, hash, cold = false) => {
         const aspect = innerWidth / innerHeight;
         const wide = aspect > .57;
-        if (!boot || (wide && (!boot.wide || aspect < 1.25 || aspect > 16/9)) || (hash && hash !== '#daurada') ||
+        const centre = cold && landing;
+        const pack = centre && JSON.parse(document.documentElement.dataset.centre || '[]').find(([limit]) => aspect <= limit);
+        if (centre && !pack) return;
+        if ((!centre && (!boot || (wide && (!boot.wide || aspect < 1.25 || aspect > 16/9)) || (hash && hash !== '#daurada'))) ||
             !window.DecompressionStream || !window.ReadableStream || !window.AbortController ||
             (id !== null && (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id) || id === 'home'))) return;
         const axes = ['x','z','h'];
         let key = id ?? 'home';
-        if (axes.some(k => params.has(k))) {
+        if (!centre && axes.some(k => params.has(k))) {
           const view = boot.views.find(v => v.id === id && axes.every(k => params.has(k) && v[k] === Number(params.get(k))));
           if (!view) return;
           key = 'views/' + view.key;
-        } else if (id !== null && boot.direct && !boot.direct.includes(id)) return;
+        } else if (!centre && id !== null && boot.direct && !boot.direct.includes(id)) return;
         // Una captura del visor amb la mateixa projecció cobreix l'espera.
         // La càrrega interactiva no en depèn i es mesura per separat.
-        const opening = boot.opening;
+        const opening = !centre && boot.opening;
         if (cold && opening && !navigator.connection?.saveData &&
             (opening.frames.includes(key) || (wide && opening.desktopFrames.includes(key)))) {
           const image = new Image();
@@ -81,12 +83,16 @@
           window.__opening = image;
         }
         if (wide) key = 'wide/' + key;
-        const revision = wide ? boot.wide : boot.revision;
+        const revision = wide ? boot?.wide : boot?.revision;
         const controller = new AbortController();
-        const response = (cold ? headStart : Promise.resolve()).then(async () => {
+        const first = centre ? Promise.race([
+          window.__homeFrame.decode().catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, Math.min(140, lead * 3))),
+        ]) : headStart;
+        const response = (cold ? first : Promise.resolve()).then(async () => {
           const timer = setTimeout(() => controller.abort(), 3500);
           try {
-            return await fetch(boot.base + '/' + key + '.bin?v=' + revision, {
+            return await fetch(pack ? pack[1] : boot.base + '/' + key + '.bin?v=' + revision, {
               signal: controller.signal, cache: 'force-cache', priority: cold ? 'low' : 'high',
             });
           } catch { return null; }
@@ -140,10 +146,12 @@
             }).catch(() => null);
           window.__atlasStart = { base, ready };
         }
-        document.title = 'Atles municipal';
-        document.querySelector('meta[name="description"]').content = document.title;
-        document.querySelector('meta[name="apple-mobile-web-app-title"]').content = document.title;
-        document.querySelector('link[rel="manifest"]').remove();
+        if (!landing) {
+          document.title = 'Atles municipal';
+          document.querySelector('meta[name="description"]').content = document.title;
+          document.querySelector('meta[name="apple-mobile-web-app-title"]').content = document.title;
+          document.querySelector('link[rel="manifest"]').remove();
+        }
       } else if (!window.__mapRequest) {
         for (const name of ['fx_r', 'fx_gb']) {
           const link = document.createElement('link');
@@ -166,7 +174,7 @@
       #loader .lt-bg { position: absolute; inset: 0; background: #f2f0ea; }
       #loader.country { pointer-events:none; z-index:1; transition:none; }
       #loader.country .lt-bg { background:black; }
-      #loader.country .lt-bg img { position:absolute; left:50%; top:50%; width:min(100vh,104.45205vw); width:min(100lvh,104.45205vw); transform:translate(-50%,-50%); }
+      #loader.country .lt-bg img { position:absolute; left:50%; top:50%; width:auto; height:100vh; height:100lvh; max-width:none; transform:translate(-50%,-50%) scale(1.25); }
       #loader.country > :not(.lt-bg) { display:none; }
       #loader .opening { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
       #loader.show-map .lt-map, #loader.show-map .lt-feed, #loader.show-map .lt-smp { display:none; }
@@ -217,14 +225,14 @@
   </head>
   <body>
     <div id="map-controls">
-      <button id="whole" aria-label="Veure tot Catalunya" title="Veure tot Catalunya"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></svg></button>
+      <button id="whole" aria-label="Torna a Sant Cugat" title="Torna a Sant Cugat"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></svg></button>
       <button id="closer" aria-label="Apropa">+</button>
       <button id="further" aria-label="Allunya">−</button>
     </div>
     <canvas id="scene"></canvas>
     <script>
       // El mateix context que reutilitza WebGLRenderer quan arriba el mòdul.
-      if (window.__mapRequest || window.__country) document.getElementById('scene').getContext('webgl2', {alpha:true, powerPreference:'high-performance'});
+      if (window.__mapRequest || window.__homeFrame) document.getElementById('scene').getContext('webgl2', {alpha:true, powerPreference:'high-performance'});
     </script>
 
     <nav id="dock" class="dock" aria-label="Municipis i làmines">
@@ -306,8 +314,8 @@
       // 9 = 441 m), '.' és fora del terme. Es parteix en peces de 2 km, que s'encenen a mesura que avança la càrrega.
       (() => {
         const L = document.getElementById('loader'), map = L.querySelector('.lt-map'), cur = L.querySelector('.lt-cur');
-        if (window.__countryFrame) {
-          const frame = window.__countryFrame;
+        if (window.__homeFrame) {
+          const frame = window.__homeFrame;
           L.classList.add('country');
           frame.decode().then(() => {
             if (document.body.classList.contains('ready') || !L.classList.contains('country')) return;
@@ -330,7 +338,7 @@
         };
         const preview = window.__opening;
         window.__showOpening();
-        if (!window.__mapRequest || location.pathname.startsWith('/catalunya/') || new URLSearchParams(location.search).has('map') || preview) {
+        if (!window.__mapRequest || location.pathname.startsWith('/catalunya/') || new URLSearchParams(location.search).has('map') || preview || window.__homeFrame) {
           map.remove();
           L.querySelector('.lt-meta').setAttribute('aria-label', 'Carregant el mapa');
           window.__loader = { set(p) { L.querySelector('.lt-pct').textContent = Math.round(p * 100) + ' %'; } };
