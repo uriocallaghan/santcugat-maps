@@ -115,6 +115,7 @@ def exercise(browser, url, mobile):
     page.wait_for_timeout(600)
     assert delayed
     delayed[0].continue_()
+    page.unroute("**/towns.json")
     page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.endsWith('towns.json'))")
     page.wait_for_timeout(500)
     assert page.url.endswith(suffix) and page.evaluate("!switches.length"), page.url
