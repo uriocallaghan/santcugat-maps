@@ -63,7 +63,7 @@ function startPinch() {
   const { x, y, d } = pair();
   const point = screenToGround(x, y, goal);
   // Coordenades absolutes: un canvi d'origen del mapa no mou l'ancoratge.
-  pinch = { e: point.x + origin.minE, n: origin.maxN - point.z, d, h: goal.h };
+  pinch = { x, y, e: point.x + origin.minE, n: origin.maxN - point.z, d, h: goal.h };
 }
 // La resposta ha de ser immediata: cada esdeveniment mou l'objectiu i el fotograma següent ja el mostra tal qual
 // (cap suavitzat ni inèrcia: era la sensació de retard).
@@ -86,15 +86,14 @@ canvas.addEventListener('pointermove', (e) => {
   } else if (pointers.size === 2) {
     p.x = e.clientX;
     p.y = e.clientY;
-    const { x, y, d } = pair();
+    const { d } = pair();
     if (!pinch.d) startPinch();
     if (!d) return;
-    // Calculem el gest sencer respecte a l'inici. Així el moviment
-    // alternat dels dos punters no acumula zoom als límits.
+    // El punt mig inicial es manté fix encara que els dits llisquin junts.
     goal.h = clamp(pinch.h * pinch.d / d, H_MIN, maxH());
     const k = 2 * halfH * goal.h / VH();
-    goal.x = pinch.e - origin.minE - (x - VW()/2)*k;
-    goal.z = origin.maxN - pinch.n - (y - VH()/2)*k;
+    goal.x = pinch.e - origin.minE - (pinch.x - VW()/2)*k;
+    goal.z = origin.maxN - pinch.n - (pinch.y - VH()/2)*k;
     return;
   }
   p.x = e.clientX;
@@ -115,28 +114,16 @@ function zoomAt(sx, sy, f) {
   goal.x += before.x - after.x;
   goal.z += before.z - after.z;
 }
-// El trackpad envia dos eixos en píxels. El pessic de Chromium i
-// Firefox arriba amb Ctrl. Reservem el zoom també per a la roda discreta.
-let lastScroll = -Infinity;
+// Tant la roda com la lliscada vertical del trackpad fan zoom al cursor.
+// Chromium i Firefox indiquen el pessic amb Ctrl i deltes més petits.
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
-  if (safariScale || pointers.size >= 2) return;
+  if (safariScale || pointers.size >= 2 || !e.deltaY) return;
   markInput();
   zoomAnim.on = false;
-  const wheel = e.deltaMode !== 0 || (e.timeStamp - lastScroll > 180 && !e.deltaX &&
-    (Math.abs(e.deltaY) % 100 === 0 || Math.abs(e.deltaY) % 120 === 0) &&
-    (!e.wheelDeltaY || e.wheelDeltaY % 120 === 0));
-  if (e.ctrlKey || wheel) {
-    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
-    const d = e.deltaY * unit * (e.ctrlKey ? 4.5 : 1);
-    zoomAt(e.clientX, e.clientY, Math.exp(clamp(d, -120, 120) * .0022));
-  } else {
-    const k = 2 * halfH * goal.h / VH();
-    // Un delta rodó a mitja lliscada no ha de convertir el gest en zoom.
-    lastScroll = e.timeStamp;
-    goal.x += e.deltaX * k;
-    goal.z += e.deltaY * k;
-  }
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+  const d = e.deltaY * unit * (e.ctrlKey ? 4.5 : 1);
+  zoomAt(e.clientX, e.clientY, Math.exp(clamp(d, -120, 120) * .0022));
 }, { passive: false });
 
 // Safari d'escriptori envia el pessic com a GestureEvent acumulatiu.
