@@ -689,6 +689,9 @@ varying float vGarden;
 varying float vRail;
 varying vec3 vRailC;
 void main() {
+  // Dins la làmina d'aigua l'eix només orienta el corrent. Pintar-lo
+  // de nou afegiria una ratlla de color i d'ombra a la llera.
+  if (vRole < .5 && groundSample(vP).a < .5) discard;
   vec4 fx = sampleFx(vP);
   if (vPool > .5) {
     // aigua de piscina vista des de dalt: el to de l'estil però sense el cian elèctric (menys saturat i més fosc),
@@ -1074,6 +1077,7 @@ varying float vRole;
 varying float vFade;
 void main() {
   if (terrainMask(vP) < .5) discard;
+  if (vRole < .5 && groundSample(vP).a < .5) discard;
   // les vies menors que de lluny ja s'han fos amb el que tenen a sota (travesses, carrils, marques, vorades) tampoc
   // no compten a la passada d'informació: allà sortien com a ratlles trencades i moaré
   if (vFade > .5) discard;

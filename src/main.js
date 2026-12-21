@@ -785,7 +785,8 @@ const hasLand = !active.regional && document.documentElement.hasAttribute('data-
 let earlyLand = hasLand && !region.initial ? loadLand().catch(() => null) : null;
 if (!region.initial) region.startIndex();
 let preparing = prepare(active, new URL(location.href));
-const post = createPost(renderer, shared);
+const rivers = createRivers(renderer);
+const post = createPost(renderer, shared, rivers.uniforms);
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
 function makePlane() {
@@ -936,7 +937,6 @@ function trimGeometry(source, layers, select) {
     touch();
   }
 }
-const rivers = createRivers(renderer);
 function addFlatTile(t, { v, idx, flow, triangles }) {
   if (!idx.length) return; // Peça formada només per línies saturades al marc.
   ev(t.d ? 'flatD' : 'flat');
@@ -2347,6 +2347,71 @@ outBtn.addEventListener('click', () => mark(current, 'out'));
 document.getElementById('prev').addEventListener('click', () => step(-1));
 document.getElementById('next').addEventListener('click', () => step(1));
 document.getElementById('style-toggle').addEventListener('click', () => document.body.classList.toggle('list-open'));
+// ---------- Comparativa (tecla punt): el que es veu, en quadrat, al costat de la foto aèria real del mateix lloc ----------
+// Ortofoto de l'ICGC (25 cm, vol vigent) demanada per WMS amb exactament el mateix rectangle UTM: es pot comparar píxel a
+// píxel. (Les imatges de satèl·lit de Google necessiten una clau d'API amb facturació.)
+const cmp = { el: null, open: false };
+function captureSquare() {
+  touch(); frame(); // dibuixa ara mateix: el llenç només es pot llegir en la mateixa tasca que el dibuix
+  const W = canvas.width, H = canvas.height, side = Math.min(W, H);
+  const c = document.createElement('canvas');
+  c.width = c.height = side;
+  c.getContext('2d').drawImage(canvas, (W - side) / 2, (H - side) / 2, side, side, 0, 0, side, side);
+  const meters = (side * 2 * halfH * view.h) / H; // costat del quadrat, a terra
+  return { url: c.toDataURL('image/jpeg', 0.92), side, meters };
+}
+function orthoUrl(meters, px) {
+  const B = meta.bbox, E = B.minE + view.x, N = B.maxN - view.z, r = meters / 2;
+  const q = new URLSearchParams({ REQUEST: 'GetMap', SERVICE: 'WMS', VERSION: '1.3.0', LAYERS: 'ortofoto_color_vigent', STYLES: '', CRS: 'EPSG:25831',
+    BBOX: [E - r, N - r, E + r, N + r].map((v) => v.toFixed(2)).join(','), WIDTH: px, HEIGHT: px, FORMAT: 'image/jpeg' });
+  return 'https://geoserveis.icgc.cat/servei/catalunya/orto-territorial/wms?' + q;
+}
+function closeCompare() { cmp.open = false; cmp.el?.remove(); cmp.el = null; }
+function openCompare() {
+  if (meta.atlas && meta.atlas.crs !== 'EPSG:25831') return;
+  if (cmp.open) return closeCompare();
+  cmp.open = true;
+  const shot = captureSquare(), st = STYLES[current];
+  const px = Math.min(2048, Math.max(800, shot.side));
+  const el = cmp.el = document.createElement('div');
+  el.id = 'compare';
+  const km = shot.meters >= 1000 ? (shot.meters / 1000).toFixed(shot.meters >= 10000 ? 0 : 1).replace('.', ',') + ' km' : Math.round(shot.meters) + ' m';
+  el.innerHTML = `<div class="cmp-row">
+      <figure><img class="a" alt="El mapa"><figcaption><b></b><span>${num(current)} · ${st.name}</span></figcaption></figure>
+      <figure><div class="ph"><img class="b" alt="Ortofoto"><i>Carregant la foto aèria…</i></div><figcaption><b>Foto aèria</b><span>Ortofoto de l'ICGC</span></figcaption></figure>
+    </div>
+    <div class="cmp-bar"><span>Mateix quadrat de ${km} de costat</span><button class="save">Desa la imatge</button><button class="close" aria-label="Tanca">Tanca · Esc</button></div>`;
+  el.querySelector('figcaption b').textContent = document.title;
+  el.querySelector('.a').src = shot.url;
+  const img = el.querySelector('.b');
+  img.crossOrigin = 'anonymous';
+  img.onload = () => el.querySelector('.ph i')?.remove();
+  img.onerror = () => { const i = el.querySelector('.ph i'); if (i) i.textContent = 'No s\'ha pogut carregar la foto aèria'; };
+  img.src = orthoUrl(shot.meters, px);
+  el.addEventListener('click', (e) => { if (e.target === el || e.target.closest('.close')) closeCompare(); });
+  el.querySelector('.save').addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!img.complete || !img.naturalWidth) return;
+    const a = el.querySelector('.a'), S = Math.min(a.naturalWidth, 1600), G = Math.round(S * 0.03), F = Math.round(S * 0.035);
+    const c = document.createElement('canvas'); c.width = S * 2 + G * 3; c.height = S + G * 2 + F * 2;
+    const g = c.getContext('2d');
+    g.fillStyle = '#111316'; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(a, G, G, S, S); g.drawImage(img, S + G * 2, G, S, S);
+    g.fillStyle = '#f3efe6'; g.font = `500 ${F}px Inter, system-ui, sans-serif`;
+    g.fillText(`${document.title} · ${st.name}`, G, S + G + F * 1.3);
+    g.fillText('Foto aèria · Ortofoto © ICGC', S + G * 2, S + G + F * 1.3);
+    c.toBlob((b) => { const u = URL.createObjectURL(b), l = document.createElement('a'); l.href = u; l.download = `${active.id ?? 'sant-cugat'}-${st.id}-vs-foto.png`; l.click(); setTimeout(() => URL.revokeObjectURL(u), 4000); }, 'image/png');
+  });
+  document.body.appendChild(el);
+}
+addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey ||
+      e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role=textbox],#map-search')) return;
+  if (e.key === '.' || e.code === 'NumpadDecimal') {
+    e.preventDefault();
+    if (!e.repeat) openCompare();
+  } else if (cmp.open && e.key === 'Escape') closeCompare();
+});
 // avís breu a la part de dalt
 let toastEl = null, toastT = 0;
 function toast(msg) {
@@ -2701,6 +2766,7 @@ async function navigate(url, push, permanent = url, follow=false) {
 function activate(source, next, style, follow=false) {
   const keep=active.id==='cat' || (active.regional && recent.keep(active, cover, mask, fx));
   if(!keep)active.controller.abort();
+  closeCompare();
   freeCaches();
   uploadQ.length = queuedBytes = 0;
   buildings.length = 0;

@@ -183,6 +183,28 @@ html, body { background: var(--bg, #14181d); transition: background .3s; }
 .scalebar, .credits { margin-bottom: var(--nf); }
 @media (min-width: 761px) { .credits { right: auto; left: 24px; text-align: left; bottom: 12px; } .scalebar { bottom: 36px !important; } }
 
+/* ---- Comparativa (tecla punt) ---- */
+#compare { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+  padding: 24px 16px; background: rgba(12, 13, 15, .92); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: #f3efe6;
+  font: 400 13px/1.35 Inter, system-ui, sans-serif; animation: cmpIn .14s ease-out; }
+@keyframes cmpIn { from { opacity: 0; } }
+#compare .cmp-row { display: flex; gap: 18px; align-items: flex-start; justify-content: center; width: 100%; }
+#compare figure { margin: 0; width: min(46vw, calc(100vh - 150px)); }
+#compare figure img, #compare .ph { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 10px; background: #1b1d21; }
+#compare .ph { position: relative; overflow: hidden; }
+#compare .ph i { position: absolute; inset: 0; display: grid; place-items: center; font-style: normal; opacity: .6; }
+#compare figcaption { display: flex; justify-content: space-between; gap: 12px; margin-top: 9px; }
+#compare figcaption b { font-family: Fraunces, Georgia, serif; font-weight: 500; font-size: 17px; }
+#compare figcaption span { opacity: .6; align-self: end; }
+#compare .cmp-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center; }
+#compare .cmp-bar span { opacity: .6; margin-right: 6px; }
+#compare button { font: 500 12.5px Inter, system-ui, sans-serif; color: inherit; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16); border-radius: 999px; padding: 7px 14px; cursor: pointer; }
+#compare button:hover { background: rgba(255,255,255,.16); }
+@media (max-width: 760px), (orientation: portrait) {
+  #compare .cmp-row { flex-direction: column; align-items: center; }
+  #compare figure { width: min(92vw, calc(50vh - 90px)); }
+}
+
 /* Avís breu */
 #toast { position: fixed; top: 16px; left: 50%; transform: translate(-50%, -8px); z-index: 60; padding: 8px 14px; border-radius: 999px;
   background: rgba(16, 17, 19, .86); color: #f3efe6; font: 500 12.5px Inter, system-ui, sans-serif; opacity: 0; pointer-events: none;

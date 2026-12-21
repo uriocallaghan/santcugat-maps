@@ -18,7 +18,15 @@ def exercise(browser, url, mobile):
     page.keyboard.press("Space")
     page.keyboard.press("Control+c")
     assert page.evaluate("document.querySelector('#map-search').inert && !document.body.classList.contains('picker-on')")
-    for term in ["c", "2", ".", "Sant Cugat", "Caldes de Montbui"]:
+    page.keyboard.press(".")
+    page.wait_for_selector("#compare .a")
+    assert page.evaluate("document.querySelector('#map-search').inert")
+    page.keyboard.press(".")
+    assert not page.locator("#compare").count()
+    page.keyboard.press(".")
+    page.keyboard.press("Escape")
+    assert not page.locator("#compare").count()
+    for term in ["c", "2", "St. Cugat", "Sant Cugat", "Caldes de Montbui"]:
         page.keyboard.type(term)
         assert field.input_value() == term and field.evaluate("e=>e===document.activeElement")
         assert page.url.endswith("#daurada")

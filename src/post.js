@@ -4,6 +4,7 @@
 //   tFx / tHeight / tMask: densitat d'arbres i relleu, alçada del terreny i terme municipal.
 // Tot el que té forma (cel·les, línies, punts) s'ancora a coordenades del món: no "neda" en desplaçar.
 import * as THREE from 'three';
+import { waterCopyShader } from './rivers.js';
 import { OWN_MODES } from './styles.js';
 import { cloudGLSL, lampsGLSL, treeGLSL, MOBILE } from './shaders.js';
 
@@ -316,7 +317,7 @@ vec3 run(vec2 uv, vec2 w) {
 const _q = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 // (la piràmide de l'oclusió queda apagada: construir-la costa més del que estalvia, mesurat amb la GPU lliure)
 export const OPT = { aoskip: _q.has('aoskip'), relief: !_q.has('norelief'), aohalf: !_q.has('noaohalf') };
-export function createPost(renderer, shared) {
+export function createPost(renderer, shared, water) {
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
   quad.frustumCulled = false;
   const scene = new THREE.Scene();
@@ -463,11 +464,17 @@ void main() {
   ok *= step(.001, scale) * (1. - smoothstep(.8, 3., abs(previous * 255. - z)));
   gl_FragColor = vec4(mix(c, h, uBlend * ok), cur.a);
 }` });
-  const copyU = { t: { value: null } };
+  const copyU = {
+    base: { value: null }, surface: { value: null }, hasInfo: { value: false },
+    mask: uniforms.tMask, size: uniforms.uSize, border: uniforms.uBorder,
+    viewRect: uniforms.uView, px: uniforms.uMpp, time: water.time, style: water.style,
+  };
   const copyMat = new THREE.ShaderMaterial({ uniforms: copyU, vertexShader: vert, depthTest: false, depthWrite: false,
-    fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(t, vUv).rgb, 1.); }' });
+    fragmentShader: waterCopyShader });
   function presentOpaque(texture) {
-    copyU.t.value = texture;
+    copyU.base.value = texture;
+    copyU.hasInfo.value = !!uniforms.tInfo.value;
+    copyU.surface.value = uniforms.tInfo.value || uniforms.tColor.value;
     quad.material = copyMat;
     renderer.setRenderTarget(null);
     renderer.render(scene, cam);

@@ -209,6 +209,7 @@ export function setupMapSearch(root, currentId, navigate, anticipate, getView) {
     if (!panel.inert || event.defaultPrevented || event.isComposing ||
         event.metaKey || event.ctrlKey || event.altKey ||
         event.target.isContentEditable || event.target.closest?.('input,textarea,select,[role=textbox]')) return;
+    if (event.key === '.' || event.code === 'NumpadDecimal' || document.getElementById('compare')) return;
     if (event.key === 'Dead') {
       open();
       return;
