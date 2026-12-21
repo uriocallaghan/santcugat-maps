@@ -267,59 +267,35 @@ void coastAt(vec2 w) {
     coastD += crag * (1.-smoothstep(.6,1.6,uMpp)) * (1.42*(chip.b-.5)+.77*(chip.a-.5))*(1.-smoothstep(.9,2.,abs(coastD)));
   }
 }
-// Cada bloc té una cara superior, un bisell orientat al sol i una junta.
-// Els dos punts més propers defineixen la fractura en coordenades de roca.
-vec3 facets(vec2 q, vec2 sun, float px, vec4 chip) {
-  vec2 id=floor(q), f=fract(q), face=vec2(0.), next=vec2(0.), seed=vec2(0.);
-  float a=8., b=8.;
-  for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
-    vec2 g=vec2(i,j);
-    vec2 h=h22(mod(id+g,1024.));
-    vec2 v=g+.03+.94*h-f;
-    float ds=dot(v,v);
-    if(ds<a){b=a; next=face; a=ds; face=v; seed=h;}
-    else if(ds<b){b=ds; next=v;}
-  }
-  vec2 normal=next-face;
-  float inv=inversesqrt(max(.001,dot(normal,normal)));
-  float joint=(b-a)*.5*inv;
-  float side=dot(normal*inv,sun);
-  float aa=clamp(px*.14,.009,.15);
-  float fracture=smoothstep(.22,.62,chip.b*.46+chip.a*.26+seed.x*.28);
-  float crack=(1.-smoothstep(.0,.017+aa,joint))*fracture;
-  float bevel=1.-smoothstep(.025,.11+.14*seed.y+aa,joint);
-  float lambert=mix(dot(seed-.5,sun)*.64,side*.43,bevel*(.35+.65*fracture));
-  float crown=.84+.21*seed.x-.20*a;
-  vec3 faceLight=vec3(crown)+lambert*vec3(1.,.91,.73);
-  faceLight+=vec3(.15,.14,.12)*smoothstep(.38,.76,chip.g);
-  faceLight*=1.-crack*(.18+.34*seed.y);
-  return max(vec3(.23,.26,.30),faceLight);
-}
-
+// Lleixes obertes de granit. Les pinzellades llargues segueixen el plec
+// principal i es perden dins la roca, sense contorns tancats ni cel·les.
 vec3 ledges(vec2 p, vec3 base, float mip) {
   mat2 axis=mat2(.83,-.56,.56,.83);
   vec2 q=axis*p;
   vec2 sun=axis*vec2(uLight.x,-uLight.y);
   vec4 fold=textureLod(tDetail,q/164.,mip-.35);
-  q+=vec2(fold.b,fold.r)*5.6;
-  vec4 slab=textureLod(tDetail,q/54.,mip+1.25);
-  vec4 chip=textureLod(tDetail,(q+slab.b)/11.,mip+3.54);
-  vec2 fault=q*vec2(.18,.37)+vec2(slab.b,slab.a)*1.12+(chip.bg-.5)*.44;
-  float submerged = smoothstep(-.4,8.,coastD);
-  vec4 strataFine=textureLod(tDetail,q*vec2(.045,.126),mip+3.67);
-  float strata=slab.g*.41+fold.b*.22+slab.r*.17+strataFine.b*.2;
-  vec3 tone=mix(vec3(.42,.46,.54),vec3(1.08,1.02,.93),smoothstep(.19,.71,strata));
-  float fine=(1.-smoothstep(.44,1.65,uMpp))*(1.-submerged);
-  float scatter=smoothstep(.18,.61,slab.b*.48+fold.g*.32+chip.b*.20);
-  float flake=smoothstep(.29,.64,chip.g+.18*(slab.b-.5));
-  tone*=.84+.24*flake+.16*(strataFine.g-.4);
-  if(fine>.002) {
-    vec3 planes=facets(fault,sun,uMpp,chip);
-    float grains=textureLod(tDetail,q/3.6,mip+5.15).a;
-    float vein=1.-smoothstep(.006,.026+uMpp*.12,abs(fract(fault.y*.63+chip.b*.12)-.5));
-    planes*=.84+.32*grains+.16*vein;
-    tone*=mix(vec3(1.),planes,fine*(.22+.78*scatter));
-    tone*=1.+fine*(.18*(grains-.5)+.19*(chip.b-.5));
+  q+=(fold.br-.5)*5.4;
+  vec4 crossCut=textureLod(tDetail,mat2(.78,.63,-.63,.78)*q/45.,mip+1.5);
+  q.y+=(crossCut.b-.5)*1.6;
+  vec4 slab=textureLod(tDetail,q*vec2(.009,.025),mip+1.68);
+  vec4 brush=textureLod(tDetail,q*vec2(.021,.097),mip+3.63);
+  float dry=1.-smoothstep(-.4,6.,coastD);
+  float light=slab.b*.42+fold.b*.22+brush.b*.13+crossCut.g*.23;
+  vec3 tone=mix(vec3(.54,.55,.61),vec3(1.02,.98,.93),smoothstep(.24,.69,light));
+  float detail=dry*(1.-smoothstep(.50,2.1,uMpp));
+  if(detail>.001) {
+    // Plans inclinats amb una aresta clara i ombra curta a sotavent.
+    float slope=clamp((slab.g-.5)*3.2,-1.,1.);
+    float aa=.009+uMpp*.065;
+    float plane=slab.b+.16*(brush.b-.5)+.33*(crossCut.b-.5);
+    float face=smoothstep(.47-aa,.47+aa,plane);
+    float cut=smoothstep(.52-aa,.52+aa,crossCut.b+.15*(fold.r-.5));
+    float exposure=(face-.5)*sun.y+.24*slope*sun.x+.56*(cut-.5)*(sun.x-.4*sun.y);
+    tone*=1.+detail*(.48*exposure+.19*(brush.g-.5));
+    vec4 fleck=textureLod(tDetail,q*vec2(.135,.25),mip+4.85);
+    float edge=smoothstep(.50,.54,brush.b)*smoothstep(.42,.64,slab.g);
+    float grain=textureLod(tDetail,q/5.,mip+4.68).a;
+    tone+=detail*(edge*vec3(.16,.14,.12)+.22*(fleck.a-.5)+.19*(grain-.5));
   }
   return base*tone;
 }
@@ -334,7 +310,7 @@ vec3 strand(vec3 land,vec2 w) {
   if(quay>.05 && coastD > -3. && maskAt(w)<.5)
     c=mix(c,uSeaC[0]*vec3(.86,.73,.60)*(.81+.22*slab.b),quay);
   if(crag*exposed>.01) {
-    vec3 stone=ledges(p,mix(land,uSeaC[0]*vec3(1.08,.97,.89),.87),mip);
+    vec3 stone=ledges(p,mix(land,uSeaC[0]*vec3(1.10,.96,.83),.87),mip);
     // Lleixes més fosques al peu i mineral clar a les cares assolellades.
     float rim=1.-smoothstep(.1,2.7,-coastD);
     vec2 sun=vec2(uLight.x,-uLight.y);
@@ -371,19 +347,18 @@ vec3 seaColor(vec2 w) {
     vec2 bottom = p + vec2(54. * bank, 12. * bed);
     float mip = log2(uMpp);
     vec4 reef = textureLod(tDetail, bottom / 256., mip - 1.);
-    vec4 stone = textureLod(tDetail, mat2(.8, -.6, .6, .8) * bottom / 64., mip + 1.);
-    float patches = bed + .8 * (reef.b - .5) + .55 * (stone.b - .5) + .58 * bank;
+    vec4 stone = textureLod(tDetail, mat2(.8, -.6, .6, .8) * bottom / vec2(186.,78.), mip + .75);
+    float patches = bed + .8 * (reef.b - .5) + .32 * (stone.b - .5) + .58 * bank;
     float grass = smoothstep(.04, .42, patches);
     float rock = smoothstep(.64, .93, reef.g + .32 * (stone.a - .5) - .42 * patches);
     vec3 sand = uSeaC[0] * (1. + .13 * (stone.b - .5));
-    vec3 floorColor = mix(sand, sand * vec3(.56, .70, .68), grass);
+    vec3 floorColor = mix(sand, sand * vec3(.48, .63, .63), grass);
     floorColor = mix(floorColor, sand * (.60 + .30 * stone.g), rock);
-    // El blau gris de l'aigua domina progressivament sobre els tons de la sorra.
     if(uShore.z>0.) {
-      // Bancs discontinus amb una cara il·luminada i una cara submergida.
-      float mass = reef.r*.28 + reef.b*.31 + stone.g*.21 + stone.b*.20 + bank*.14 + bed*.22;
+      // Bancs allargats amb el mateix gra de la roca emergida.
+      float mass = reef.r*.14 + reef.b*.42 + stone.g*.08 + stone.b*.36 + bank*.14 + bed*.22;
       float shelfEdge = 1.-smoothstep(1.,18.+24.*reef.b,d);
-      float ridge = smoothstep(.456,.68,mass+.116*shelfEdge+.12*(stone.a-.5))*crag*(1.-smoothstep(40.,115.,d));
+      float ridge = smoothstep(.456,.68,mass+.116*shelfEdge)*crag*(1.-smoothstep(40.,115.,d));
       if (ridge>.01) {
         vec3 shelfRock = ledges(w+uMarineOrigin,sand,mip);
         vec3 reefColor = mix(sand*vec3(.24,.43,.47),shelfRock*vec3(.73,.88,.86),.39+.34*shelfEdge);
@@ -396,6 +371,13 @@ vec3 seaColor(vec2 w) {
     }
     vec3 transmission = shoal * vec3(.58 + .28 * shoal, .98, 1.06 - .10 * shoal);
     c = mix(c, floorColor, transmission);
+    // Aigua de cala. El fons clar vira a aiguamarina i el canal a blau
+    // verdós. Conservem la llum de cada estil i el color de mar obert.
+    float clearWater = smoothstep(.015,.39,shoal)*(1.-quay);
+    vec3 tint = mix(vec3(.12,.73,.89),vec3(.64,1.10,1.13),smoothstep(.33,.99,shoal));
+    vec3 lagoon = floorColor*tint;
+    vec3 channel = uSeaC[1]*vec3(.53,1.36,1.62);
+    c = mix(c,mix(channel,lagoon,shoal),clearWater*.82);
   }
   c *= 1. + .08 * bank + .04 * bed;
 
