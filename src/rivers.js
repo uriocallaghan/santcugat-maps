@@ -19,7 +19,8 @@ void main(){
   gl_Position=projectionMatrix*viewMatrix*vec4(world.x,0.,world.y,1.);
 }`;
 const waterGLSL = `
-uniform sampler2D base, surface, mask;
+uniform sampler2D base, surface, mask, tShore;
+uniform vec4 uShore;
 uniform bool hasInfo;
 uniform float cssPx;
 uniform float time, size, px, border;
@@ -135,6 +136,8 @@ float waterCoverage(ivec2 uv, vec2 world){
     coverage=(id==15 || id==32) ? 1. : 0.;
   }else coverage=smoothstep(.12,.95,1.-sampleAt.a);
   if(coverage<=.001) return 0.;
+  // La classe d'aigua dolça antiga pot arribar mar endins a les desembocadures.
+  if(uShore.z>0. && textureLod(tShore,(world-uShore.xy)*uShore.z,0.).r>=.5) return 0.;
   vec2 local=(world+border)/(size+2.*border);
   vec2 mapUV=vec2(local.x,1.-local.y);
   return textureLod(mask,mapUV,0.).r<.5 ? 0. : coverage;

@@ -42,6 +42,9 @@ uniform vec3 uAtlasRect;
 uniform sampler2D uAtlasMask;
 uniform float uHeightPx;
 uniform vec3 uBgD;       // fons fora del terme (sRGB)
+uniform sampler2D tShore;
+uniform vec4 uShore;
+uniform vec2 uMarineOrigin;
 uniform float uSea;      // 1 si la màscara porta el mar (mar.js)
 uniform vec3 uSeaC[2];   // color arran de costa i mar endins (sRGB)
 uniform vec2 uLight;     // direcció cap al sol, a la pantalla (x dreta, y amunt)
@@ -75,7 +78,12 @@ float maskAt(vec2 w) {
     vec2 uv=vec2(q.x,1.-q.y);
     // Preserve coastal coverage. A partially filtered municipal edge on
     // continuous inland ground is not an outer boundary of the atlas.
-    if(m<.01) m=textureLod(uAtlasMask,uv,0.).r;
+    if(m<.01) {
+      float atlas=textureLod(uAtlasMask,uv,0.).r;
+      // A la frontera exterior no ampliem una cel·la parcial de la vista
+      // regional sobre la vora fina. La costa real es resol a coastAt.
+      m=uShore.z>0. && atlas<.995 && min(edge.x,edge.y)>25. ? 0. : atlas;
+    }
     else if(textureLod(uAtlasMask,uv,1.).r>.999) m=1.;
   }
   return m;
@@ -156,7 +164,9 @@ float aoAt(vec2 uv, float h0) {
   // amb la distància al mur (sense "ecos" a distàncies fixes).
   float occ = 0.;
   float R = max(3.2, min(6., uMpp * 3.));
+  #ifdef AO_MAX
   if (uAOSkip > .5 && maxAround(uv, R / uMpp * 1.03 + 2.) <= h0) return 1.;
+  #endif
   vec2 rp = vec2(R / uMpp) / uRes;
   // soroll de gradient intercalat, diferent a cada fotograma: l'antiparpelleig el promedia i no queden bandes
   float jt = fract(52.9829 * fract(dot(gl_FragCoord.xy, vec2(.06711, .00584))) + fract(uAOJit * 7.31) * 61.8);
@@ -225,15 +235,95 @@ float seaHere(vec2 w, float v) {
   if (v < 1.05 * SEA) return smoothstep(.45, .6, maskLod(w, 2.) / SEA) * (l < .5 ? 1. : step(2.5, n));
   return l < .5 || n > l ? 1. : 0.;
 }
+// Positiu dins el mar. El perfil vectorial és independent del límit municipal.
+// El material es filtra a escala mètrica per unir trams consecutius.
+float coastD = -999., beach = 0., quay = 0., crag = 0.;
+float shoreDistance(vec2 uv) {
+  float q = textureLod(tShore, uv, 0.).r * 255. - 127.5;
+  return q * (.07 + .02 * abs(q));
+}
+// En zones de sedimentació el traçat antic pot diferir centenars de
+// metres. No hi ha cap tall per distància. Conservem la frontera exterior.
+bool marineProfile(float municipal) {
+  return uShore.z>0. && (coastD>=0. || municipal>.09 || coastD > -12.);
+}
+void coastAt(vec2 w) {
+  if (uShore.z <= 0.) return;
+  vec2 uv = (w-uShore.xy)*uShore.z;
+  coastD = shoreDistance(uv);
+  if (abs(coastD) > 250.) return;
+  float lod = max(0.,log2(max(10.,abs(coastD)*1.5)/uShore.w));
+  float material = textureLod(tShore, uv, lod).g;
+  beach = 1.-smoothstep(.06,.45,material);
+  quay = smoothstep(.54,.89,material);
+  crag = 1.-beach-quay;
+  // Rugositat submètrica només a la roca. La sorra i els dics retenen el traçat.
+  if(abs(coastD)<2. && crag>.01 && uMpp<1.6) {
+    vec2 p = w+uMarineOrigin;
+    vec4 chip = textureLod(tDetail,p/18.,log2(uMpp*7.));
+    coastD += crag * (1.-smoothstep(.6,1.6,uMpp)) * (.88*(chip.b-.5)+.46*(chip.a-.5));
+  }
+}
+// Blocs de roca orientats amb vetes, cares al sol i esquerdes en ombra.
+// El mateix relleu continua submergit. Només varia la transmissió de l'aigua.
+vec3 ledges(vec2 p, vec3 base, float mip) {
+  vec2 q=mat2(.83,-.56,.56,.83)*p;
+  vec4 fold=textureLod(tDetail,q/387.,mip-1.6);
+  q+=vec2(fold.b,fold.r)*13.;
+  vec4 fault=textureLod(tDetail,q/108.,mip+.25);
+  vec2 block=q*vec2(.82,1.34)+vec2(fault.b,fault.a)*3.2;
+  vec4 slab=textureLod(tDetail,block/51.,mip+1.32);
+  vec4 chip=textureLod(tDetail,(q+slab.b)/12.,mip+3.42);
+  vec2 sun=mat2(.83,-.56,.56,.83)*vec2(uLight.x,-uLight.y);
+  vec4 edge=textureLod(tDetail,(block+sun*1.35)/51.,mip+1.32);
+  float planes=slab.g*.67+slab.r*.33;
+  float slope=planes-dot(edge.rg,vec2(.33,.67));
+  float cracks=smoothstep(.15,.43,planes+.23*(chip.g-.5));
+  float cap=smoothstep(.44,.67,planes+.32*(fault.g-.5));
+  vec3 shade=mix(vec3(.43,.48,.52),vec3(.83,.79,.72),cracks);
+  shade+=vec3(.24,.21,.15)*cap + clamp(slope*1.25,-.28,.32);
+  float cut=smoothstep(.35,.52,chip.g+.18*(slab.b-.5));
+  float fissure=1.-smoothstep(.0,.075+min(.24,uMpp*.14),abs(planes-.37+.13*(chip.b-.5)));
+  float grit=textureLod(tDetail,(q+chip.b)/4.,mip+5.).a;
+  float fine=1.-smoothstep(.25,1.4,uMpp);
+  float relief=1.+fine*(.29*(cut-.5)+.28*(grit-.5)-.24*fissure);
+  return base*shade*relief*(.77+.28*chip.b);
+}
+vec3 strand(vec3 land,vec2 w) {
+  if(coastD < -23. || coastD > 1.) return land;
+  vec2 p=w+uMarineOrigin;
+  float mip=log2(uMpp);
+  vec4 slab=textureLod(tDetail,p/86.,mip+.58);
+  float exposed=1.-smoothstep(1.,5.+18.*slab.b,-coastD);
+  vec3 c=land;
+  // Les passeres estretes poden tenir aigua com a classe del sòl a sota.
+  if(quay>.05 && coastD > -3. && maskAt(w)<.5)
+    c=mix(c,uSeaC[0]*vec3(.86,.73,.60)*(.81+.22*slab.b),quay);
+  if(crag*exposed>.01) {
+    vec3 stone=ledges(p,mix(land,uSeaC[0]*vec3(1.09,.92,.79),.80),mip);
+    c=mix(land,stone,crag*exposed);
+  }
+  float wet=1.-smoothstep(.05,1.3+beach*3.+1.7*slab.b,-coastD);
+  return c*(1.-wet*(.28-.16*quay));
+}
 vec3 seaColor(vec2 w) {
   // Només els nivells de 128 i 512 m: el centre de les badies conserva el color de mar obert.
-  float lod = log2(128. * float(textureSize(tMask, 0).x) / uSize);
-  float shore = max(0., maskLod(w, lod) - SEA);
-  float shelf = max(0., maskLod(w, lod + 2.) - SEA);
-  vec2 p = mat2(.94, .34, -.34, .94) * w;
+  float lod = log2(128. * float(textureSize(tMask, 0).x) / (uSize+2.*uBorder));
+  float shore = uShore.z>0. ? 0. : max(0., maskLod(w, lod) - SEA);
+  float shelf = uShore.z>0. ? 0. : max(0., maskLod(w, lod + 2.) - SEA);
+  vec2 p = mat2(.94, .34, -.34, .94) * (w+uMarineOrigin);
   float bank = vnoise(p / vec2(185., 108.)) - .5;
   float bed = vnoise((p + 48. * bank) / vec2(42., 26.)) - .5;
   float shoal = clamp((.84 * shore + 1.85 * shelf) * (1. + .26 * bank), 0., 1.);
+  float d = max(0., coastD);
+  if(uShore.z>0.) {
+    // Perfils batimètrics estilitzats. La sorra baixa suaument, la roca
+    // forma plataformes trencades i els molls entren directament al blau.
+    float depth = max(0.,d*(1.+bank*.46+bed*.26));
+    float ramp = exp2(-depth/(61.+beach*24.));
+    shoal = mix(.94*ramp,.35*exp2(-depth/84.),quay);
+    shoal *= 1.-smoothstep(180.,250.,d);
+  }
   vec3 c = uSeaC[1];
   if (shoal > .002) {
     // Fons sintètic fix al món. Reutilitza el detall del visor amb nivells explícits
@@ -249,6 +339,18 @@ vec3 seaColor(vec2 w) {
     vec3 floorColor = mix(sand, sand * vec3(.56, .70, .68), grass);
     floorColor = mix(floorColor, sand * (.60 + .30 * stone.g), rock);
     // El blau gris de l'aigua domina progressivament sobre els tons de la sorra.
+    if(uShore.z>0.) {
+      // Bancs discontinus amb una cara il·luminada i una cara submergida.
+      float mass = reef.r*.28 + reef.b*.31 + stone.g*.21 + stone.b*.20 + bank*.14 + bed*.22;
+      float ridge = smoothstep(.49,.69,mass)*crag*(1.-smoothstep(40.,115.,d));
+      if (ridge>.01) {
+        vec3 shelfRock = ledges(w+uMarineOrigin+vec2(4.*bed,2.*bank),sand,mip);
+        vec3 reefColor = mix(sand*vec3(.34,.52,.56),shelfRock,.63);
+        floorColor = mix(floorColor,reefColor,ridge);
+      }
+      floorColor = mix(floorColor,sand,.73*beach);
+      floorColor = mix(floorColor,uSeaC[0],.85*quay);
+    }
     vec3 transmission = shoal * vec3(.58 + .28 * shoal, .98, 1.06 - .10 * shoal);
     c = mix(c, floorColor, transmission);
   }
@@ -266,6 +368,35 @@ vec3 seaColor(vec2 w) {
       c *= 1. + detail * (.12 * (ripple - .5) + .25 * smoothstep(.91, 1.15, ripple + .43 * wave));
     }
   }
+  if(uShore.z>0. && d<21.) {
+    // L'escuma ressegueix la distància real al perfil, sense pintar
+    // una línia blanca contínua. S'esvaeix dins els ports.
+    float px = max(.08,uMpp);
+    vec4 spray = textureLod(tDetail,p/37.,log2(px*3.46));
+    float surge = .5+.5*sin(uTime*.72+bank*7.+bed*4.);
+    float reach = .55 + beach*1.25 + surge + crag*spray.g*2.7;
+    float lip = (1.-smoothstep(.0,reach+px,d))*smoothstep(.09,.55,spray.b+.12*bed);
+    vec4 curl=textureLod(tDetail,(p+spray.b)/8.,log2(px*16.));
+    float crest = d-2.7-surge*2.5-bed*4.-spray.b*2.1-.9*(curl.b-.5);
+    float foam = lip*(.30+.68*spray.a) + (1.-smoothstep(.0,1.05+px,abs(crest)))*smoothstep(.37,.84,spray.b)*.45;
+    foam*=.45+.84*curl.a;
+    foam+=.25*lip*smoothstep(.37,.67,curl.g);
+    float fade = 1.-smoothstep(1.,6.,px);
+    vec3 froth = min(vec3(1.),uSeaC[0]*vec3(1.23,1.29,1.35));
+    c *= 1.-quay*.32*(1.-smoothstep(0.,2.+px,d));
+    c = mix(c,froth,min(1.,foam*fade*(1.-.94*quay)));
+    // L'ombra curta dels espadats i dels molls cau en la mateixa direcció
+    // que la dels edificis. La platja queda plana i sense ombra.
+    if(beach<.99) {
+      vec2 uv=(w-uShore.xy)*uShore.z;
+      vec2 offset=uShadowW*uShore.z*(.68+crag*(.8+spray.b));
+      float a=shoreDistance(uv-offset*.36);
+      float b=shoreDistance(uv-offset);
+      float occ=max(1.-smoothstep(-px,px+.6,a),.68*(1.-smoothstep(-px,px+1.6,b)));
+      occ*=1.-smoothstep(.0,7.5,d);
+      c*=1.-vec3(.35,.29,.21)*occ*(1.-beach)*(1.-smoothstep(11.,20.,d));
+    }
+  }
   return c;
 }
 vec3 finish(vec3 c, vec2 w, float coverage, float fw) {
@@ -275,7 +406,11 @@ vec3 finish(vec3 c, vec2 w, float coverage, float fw) {
   float m = smoothstep(.5 - aa, .5 + aa, coverage);
   float sh = smoothstep(.2, .8, maskAt(w - vec2(-1., 1.) * uMpp * 9.));
   vec3 bg = uBgD * (1. - .16 * sh * (1. - m));
-  if (m < 1.) {
+  if (marineProfile(coverage)) {
+    m = smoothstep(-.72*uMpp,.72*uMpp,-coastD);
+    if(m>0.) c = strand(c,w);
+    if(m<1.) bg = seaColor(w);
+  } else if (m < 1. && uShore.z<=0.) {
     float sea = uSea > .5 ? seaHere(w, coverage) : 0.;
     // El valor interpolat de costa és ambigu. Consulta la marca de mar
     // de les cel·les originals per no confondre-la amb el límit exterior.
@@ -325,6 +460,7 @@ export function createPost(renderer, shared, water) {
   const cam = new THREE.Camera();
   const C = Array.from({ length: 12 }, () => new THREE.Vector3());
   const uniforms = {
+    tShore: shared.tShore, uShore: shared.uShore, uMarineOrigin: shared.uMarineOrigin,
     tRelief: { value: null }, uRelief: { value: 0 },
     tAO: { value: null }, uAOHalf: { value: 0 },
     tMax0: { value: null }, tMax1: { value: null }, tMax2: { value: null }, tMax3: { value: null }, uAOSkip: { value: 0 },
@@ -342,7 +478,11 @@ export function createPost(renderer, shared, water) {
   const matFor = (mode) =>
     (mats[mode] ??= new THREE.ShaderMaterial({
       vertexShader: vert,
-      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); float v = maskAt(w), fw = fwidth(v); vec3 c = vec3(0.); float z = ${MODES[mode].color ? "heightUV(vUv)" : "0."}; if (v + 2. * fw + max(.65 * fw, .012) > .5) { c = run(vUv, w); c *= mix(1., aoFull(vUv, z), uAO); } c = finish(c, w, v, fw); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, uHistoryPass ? clamp(z / 255., 0., 1.) : 1.); }`,
+      // Deixa quatre unitats lliures a WebGL2 quan no cal la piràmide opcional.
+      defines: OPT.aoskip && renderer.capabilities.maxTextures > 16 ? { AO_MAX: 1 } : {},
+      fragmentShader: head + MODES[mode].glsl + `\nvoid main() { vec2 w = worldOf(vUv); coastAt(w); float v = maskAt(w);
+        if(marineProfile(v)) v=clamp(.5-coastD/max(.1,2.*uMpp),0.,1.);
+        float fw = fwidth(v); vec3 c = vec3(0.); float z = ${MODES[mode].color ? "heightUV(vUv)" : "0."}; if (v + 2. * fw + max(.65 * fw, .012) > .5) { c = run(vUv, w); c *= mix(1., aoFull(vUv, z), uAO); } c = finish(c, w, v, fw); gl_FragColor = vec4(c * (1. - gOver.a) + gOver.rgb, uHistoryPass ? clamp(z / 255., 0., 1.) : 1.); }`,
       uniforms, depthTest: false, depthWrite: false,
     }));
   Object.assign(MODES, OWN_MODES);
@@ -465,6 +605,7 @@ void main() {
   gl_FragColor = vec4(mix(c, h, uBlend * ok), cur.a);
 }` });
   const copyU = {
+    tShore: shared.tShore, uShore: shared.uShore,
     base: { value: null }, surface: { value: null }, hasInfo: { value: false },
     mask: uniforms.tMask, size: uniforms.uSize, border: uniforms.uBorder,
     viewRect: uniforms.uView, px: uniforms.uMpp, time: water.time, style: water.style,
@@ -649,7 +790,7 @@ void main() {
       uniforms.uAO.value = MODES[mode].color ? ao : 0; // sense render il·luminat no hi ha profunditat
       uniforms.uAOSkip.value = 0;
       uniforms.uRelief.value = OPT.relief && reliefKey ? 1 : 0;
-      if (maxOk && uniforms.uAO.value > 0 && OPT.aoskip) { buildMax(); uniforms.uAOSkip.value = 1; }
+      if (maxOk && renderer.capabilities.maxTextures > 16 && uniforms.uAO.value > 0 && OPT.aoskip) { buildMax(); uniforms.uAOSkip.value = 1; }
       // radi de l'oclusió en píxels (el mateix càlcul que aoAt): de prop, a mitja resolució
       uniforms.uAOHalf.value = 0;
       if (uniforms.uAO.value > 0 && OPT.aohalf && uniforms.uMpp.value <= .4) { buildAO(); uniforms.uAOHalf.value = 1; }

@@ -81,7 +81,13 @@ export async function openMap(id, controller = new AbortController(), request, c
     }
     base += version + '/';
   }
-  const url = name => base + name + (id === null ? '?v=' + dataVersion + (name.startsWith('rails.bin') ? '-5' : '') : '');
+  // El paquet antic de Portbou codificava el 100% del terme com a mar.
+  // Només substituïm aquesta versió immutable, també en obrir-la com a veïna.
+  const repair = base.endsWith('/ef140a5fce8f6c650c943624e12f0e294f34d9bd15cd9252d5f29beb8bc5f53e/');
+  const url = name => {
+    if (repair && name === 'surface.webp') return new URL('./portbou.webp', import.meta.url).href;
+    return base + name + (id === null ? '?v=' + dataVersion + (name.startsWith('rails.bin') ? '-5' : '') : '');
+  };
   const options = { signal, cache: id === null ? 'default' : 'force-cache' };
   let meta = initial?.meta;
   if (gz && !meta) {
@@ -164,6 +170,7 @@ export async function openMap(id, controller = new AbortController(), request, c
   }
 
   const textures = initial?.textures ?? new Map();
+  if (repair) textures.delete('surface.webp');
   function prefetchTexture(name) {
     if (textures.has(name) || signal.aborted) return;
     textures.set(name, checked(url(name), options).then(r => r.blob()).catch(() => null));

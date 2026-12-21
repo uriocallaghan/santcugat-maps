@@ -94,7 +94,9 @@ def sea_polygons(area, coast):
     faces = [face for face in shapely.get_parts(shapely.polygonize([lines]))
              if area.contains(face.representative_point())]
     tree = shapely.STRtree(faces)
-    water = set()
+    # La mateixa cara pot tocar centenars de trams. Un únic tram invertit
+    # no pot convertir en aigua tot el continent (o en terra tot el mar).
+    balance = [0.0] * len(faces)
     for line in coast:
         for part in shapely.get_parts(line.intersection(area)):
             if part.geom_type != "LineString" or not part.length:
@@ -109,8 +111,9 @@ def sea_polygons(area, coast):
             right = tree.query(shapely.Point(x + dx, y + dy), predicate="within")
             left = tree.query(shapely.Point(x - dx, y - dy), predicate="within")
             if len(right) and len(left) and right[0] != left[0]:
-                water.add(right[0])
-    return [faces[i] for i in sorted(water)]
+                balance[right[0]] += part.length
+                balance[left[0]] -= part.length
+    return [face for face, score in zip(faces, balance) if score > 0]
 
 
 def features(db, area):

@@ -104,6 +104,13 @@ class AtlasTest(unittest.TestCase):
         # Una línia incompleta no pot inundar tot el terme.
         self.assertEqual(sea_polygons(area, [LineString([(0, .5), (.5, .5)])]), [])
 
+    def test_coast_reversed_fragment(self):
+        # Un tram curt invertit no ha de marcar com a mar tota la cara interior.
+        coast = [LineString([(0,.5),(.8,.5)]), LineString([(1,.5),(.8,.5)])]
+        faces = sea_polygons(box(0,0,1,1), coast)
+        self.assertEqual(len(faces), 1)
+        self.assertTrue(faces[0].equals(box(0,0,1,.5)))
+
     def test_local_osm_fingerprint(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

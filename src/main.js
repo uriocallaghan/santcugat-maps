@@ -18,6 +18,7 @@ import { redChannel, supportsRedBitmap } from './red-channel.js';
 import { tileQueue } from './tile-queue.js';
 import { batchBuildings } from './building-batches.js';
 import { openMap } from './map-data.js';
+import { createShore } from './shore.js';
 import { seesSea, loadCoast, paintSea } from './mar.js';
 import { halfH, tileWindow, initialCamera, DETAIL_SHOW } from './tile-window.js';
 
@@ -255,6 +256,7 @@ const FADE_BASE_ROLES = ['path', 'footway', 'cycleway', 'track', 'sidewalk'];
 const FADE = { sleeper: 230, railsteel: 520, marking: 1100, markingy: 1100, markingg: 1100, markingb: 1100, kerb: 1400, gutter: 1400, path: 2600, footway: 2600, cycleway: 2800, track: 3400, sidewalk: 5200 };
 const FADE_BASE = Math.min(...FADE_BASE_ROLES.map((r) => FADE[r])) * 1.7;
 const shared = {
+  tShore: {value:null}, uShore: {value:new THREE.Vector4(0,0,0,1)}, uMarineOrigin: {value:new THREE.Vector2()},
   uSize: { value: SIZE }, uBorder: {value:0},
   uAtlasRect:{value:new THREE.Vector3()},uAtlasMask:{value:null},
   uAtlasCover:{value:null},uAtlasFx:{value:null},
@@ -697,6 +699,7 @@ async function prepare(source, url, follow = false) {
   const start = follow ? {x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h}
     : source === active && region.initial ? homeView(source.meta.bbox)
     : source.regional ? {x:147000,z:145000,h:maxH()} : initialCamera(source.meta, url.searchParams, aspect);
+  if (source === active) updateShore(source.meta.bbox, start, halfH * start.h * Math.max(1,aspect));
   const visible = tileWindow(start, aspect, STYLES[styleIndex(url.hash)].sun);
   source.base = [...flatTiles.filter(t => !t.d), ...chunks];
   source.roofs = new Set(roofChunks);
@@ -806,9 +809,11 @@ async function loadLand() {
 const hasLand = !active.regional && document.documentElement.hasAttribute('data-land');
 let earlyLand = hasLand && !region.initial ? loadLand().catch(() => null) : null;
 if (!region.initial) region.startIndex();
+const updateShore = createShore(shared, isMobile, () => { post.resetHistory(); touch(); });
 let preparing = prepare(active, new URL(location.href));
 const rivers = createRivers(renderer);
 const post = createPost(renderer, shared, rivers.uniforms);
+Object.assign(rivers.uniforms, { tShore:shared.tShore, uShore:shared.uShore });
 
 // ---------- Capes planes: sòl, carrers, arbres ----------
 function makePlane() {
@@ -1926,6 +1931,7 @@ function frameInner(now) {
   // sense balanceig d'helicòpter: la vista és exactament l'objectiu (imatge quieta, nítida i sense despesa en repòs)
   view.x = goal.x; view.z = goal.z; view.h = goal.h;
   followView(busy,now);
+  updateShore(meta.bbox, view, halfH * view.h * Math.max(1,camera.aspect));
   trackAhead(now);
   roofLod();
   streamTiles(now);
