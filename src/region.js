@@ -1,5 +1,6 @@
 import { world, VW, VH, maxH, zoomAnim } from './controls.js';
 import { halfH } from './tile-window.js';
+import { visibleTowns } from './town-window.js';
 import { mapUrl } from './map-search.js';
 
 import { isRegion, isMedium, regionGrid, windowId } from './region-grid.js';
@@ -83,21 +84,11 @@ export const region = {
     lastWater = { x, y, dx, dy, town };
     return town;
   },
-  adjacent(skip) {
-    if (!lookup || !index) return;
-    const { e, n, h } = world(),
-      dy = halfH * h,
-      dx = (dy * VW()) / VH();
-    const counts = new Map();
-    for (let i = -6; i <= 6; i++)
-      for (let j = -6; j <= 6; j++) {
-        const x = Math.floor((e - 246000 + (i * dx) / 6) / 72),
-          y = Math.floor((4766000 - n + (j * dy) / 6) / 72);
-        const id = index.towns[lookup(x, y) - 1]?.[0];
-        if (id && !skip.has(id)) counts.set(id, (counts.get(id) || 0) + 1);
-      }
-    return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  nearby(ahead) {
+    if (!lookup || !index) return [];
+    return visibleTowns(lookup, index.towns, world(), VW()/VH(), ahead);
   },
+  startIndex: loadIndexOnce,
   target(town) {
     const { e, n, h } = world();
     const url = mapUrl(town[0], location.href);
@@ -155,13 +146,13 @@ export function cancelRegionPreview() {
   ahead = null;
 }
 
-export async function openRegion(id, controller = new AbortController()) {
+export async function openRegion(id, controller = new AbortController(), landOnly = false) {
   if (ahead && id !== ahead.id) cancelRegionPreview();
   const { signal } = controller;
   const { x, y, size, px } = regionGrid(id);
   const minE = 246000 + x, maxN = 4766000 - y;
   const bbox = { minE, maxN, maxE: minE + size, minN: maxN - size };
-  const url = () => path + id + '.pack';
+  const url = () => path + (landOnly ? 'land' : id) + '.pack';
   let early;
   if (id === mediumPack?.id) {
     early = mediumPack.data;

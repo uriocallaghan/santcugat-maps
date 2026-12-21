@@ -203,7 +203,13 @@ float localMask(vec2 p) {
 }
 float terrainMask(vec2 p){
   float m=localMask(p);
-  if(uAtlasRect.z>0. && m<.01)return texture2D(uAtlasMask,atlasUV(p)).r;
+  // Un texel filtrat a la vora pot ser parcial malgrat tenir terra
+  // a les dues bandes. Coincideix amb la cobertura de la passada final.
+  if(uAtlasRect.z>0. && m<.5) {
+    vec2 uv=atlasUV(p);
+    if(m<.01)return textureLod(uAtlasMask,uv,0.).r;
+    if(textureLod(uAtlasMask,uv,1.).r>.999)return 1.;
+  }
   return m;
 }
 vec4 sampleFx(vec2 p) {

@@ -1,3 +1,4 @@
+import { fitsWindow } from './town-window.js';
 import { regionCache } from './region-cache.js';
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
 import {extendSurface,linkTiles,padTexture,mergePalette} from './neighbours.js';
@@ -48,10 +49,19 @@ function anticipateMap(url) {
   const request = window.__firstPack?.(url.searchParams.get('map'), url.searchParams, url.hash);
   if (request) anticipated = { href: url.href, aspect: innerWidth / innerHeight, request };
 }
-region.search = {current: () => running ? active.id : initialId, go: (url, permanent) => {
+// El municipi del centre i l'origen UTM de les malles poden ser diferents.
+let centerTown;
+function currentTownId() { return centerTown?.[0] ?? active.id; }
+function currentTownView() {
+  if (!running) return null;
+  if (!centerTown) return goal;
+  const {e,n,h} = world();
+  return {x:e-centerTown[4], z:centerTown[5]-n, h};
+}
+region.search = {current: () => running ? currentTownId() : initialId, go: (url, permanent) => {
   if (running) navigate(url, true, permanent);
   else location.assign(permanent);
-}, anticipateMap, view: () => running ? view : null};
+}, anticipateMap, view: currentTownView};
 document.body.classList.add('search-enabled');
 let firstMap = isRegion(initialId)?openRegion(initialId):openMap(initialId, window.__mapRequest?.mapController, window.__mapRequest);
 delete window.__mapRequest;
@@ -610,12 +620,61 @@ async function decode(source, tile) {
   return result;
 }
 
+function addTown(source, other) {
+  const {meta:m} = other, {meta:base} = source;
+  const {palette, remap} = mergePalette(base,m);
+  const offset = {
+    dx:m.bbox.minE-base.bbox.minE, dz:base.bbox.maxN-m.bbox.maxN,
+    size:base.size, side:m.size, yr:m.yRange/base.yRange, remap,
+  };
+  other.water = m.palette.flatMap(([role], i) => m.roles[role] === 'water' ? [i] : []);
+  linkTiles(source,other,offset);
+  base.palette = palette;
+  return offset;
+}
+
+function borderPixels(m) {
+  const available = Math.floor((renderer.capabilities.maxTextureSize-m.px)/4)*2;
+  return Math.max(0,Math.min(available,2*Math.ceil(1000*m.px/m.size)));
+}
+
+function padGround(source, cover, mask) {
+  const m = source.meta, border = borderPixels(m);
+  if (!border) return {cover,mask,pad:0};
+  const next = padTexture(THREE,renderer,cover,border);
+  const outline = padTexture(THREE,renderer,mask,border/2);
+  source.originalMask = mask;
+  cover.dispose();
+  return {cover:next, mask:outline, pad:border*m.size/m.px};
+}
+
+async function townSurface(other) {
+  const results = await Promise.allSettled([
+    loadTextureR(other,'mask.webp'),
+    loadTextureR(other,other.meta.atlas.surface?'surface.webp':'cover.webp',true),
+  ]);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) {
+    for (const result of results) result.value?.dispose();
+    throw failure.reason;
+  }
+  return results.map(result => result.value);
+}
+
+function copyTown(cover,mask,pad,land,outline,offset) {
+  extendSurface(renderer,cover,mask,land,outline,{...offset,
+    dx:offset.dx+pad,dz:offset.dz+pad,size:offset.size+2*pad});
+}
+
 // Cada petició i cada descodificació pertanyen a un únic paquet immutable.
-async function prepare(source, url) {
+async function prepare(source, url, follow = false) {
   source.water = source.meta.palette.flatMap(([role], i) => source.meta.roles[role] === 'water' ? [i] : []);
   const { flatTiles = [], chunks, roofChunks = [] } = source.meta;
   const aspect = VW() / VH();
-  const start = source === active && region.initial ? homeView(source.meta.bbox) : source.regional ? {x:147000,z:145000,h:maxH()} : initialCamera(source.meta, url.searchParams, aspect);
+  const {e,n,h} = world();
+  const start = follow ? {x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h}
+    : source === active && region.initial ? homeView(source.meta.bbox)
+    : source.regional ? {x:147000,z:145000,h:maxH()} : initialCamera(source.meta, url.searchParams, aspect);
   const visible = tileWindow(start, aspect, STYLES[styleIndex(url.hash)].sun);
   source.base = [...flatTiles.filter(t => !t.d), ...chunks];
   source.roofs = new Set(roofChunks);
@@ -628,14 +687,29 @@ async function prepare(source, url) {
   source.resident = new Map();
   source.bytes = 0;
   source.failures = 0;
-  const tiles = visible(start.h < detailHeight() ? source.withDetail : source.base);
+  // Si la finestra ha de canviar, conserva també els veïns compartits.
+  // El fotograma anterior segueix visible fins que el nou conté les dues bandes.
+  const carry = [];
+  if (follow && !source.regional && active.links) {
+    const shared = region.nearby(null).filter(({town:[id]}) => id !== source.id && active.links.has(id));
+    const others = await Promise.all(shared.map(({town:[id]}) => openMap(id, source.controller, null, true)));
+    for (const other of others) {
+      other.prefetchTexture('mask.webp');
+      other.prefetchTexture(other.meta.atlas.surface?'surface.webp':'cover.webp');
+      carry.push({other,offset:addTown(source,other)});
+    }
+  }
+  const withRoofs = follow && roofOn && start.h < roofH() * 1.08;
+  const withDetail = start.h < detailHeight() * (follow && detailShown ? 1.08 : 1);
+  const tiles = visible(withRoofs ? (withDetail ? source.withRoofs : source.baseWithRoofs)
+    : (withDetail ? source.withDetail : source.base));
   // Descodifiquem mentre es baixen les textures. Les cobertes fines es demanen en apropar-se.
   async function firstTiles() {
     const meshes = [];
     let next = 0;
     // Diversos descodificadors poden esperar el mateix fitxer. Solapa les
     // descàrregues dels grups que ja sabem que calen a la primera vista.
-    const groups = [...new Set(tiles.filter(t => t.pack && !source.hasStart(t.f)).map(t => t.pack[0]))];
+    const groups = [...new Set(tiles.filter(t => !t.other && t.pack && !source.hasStart(t.f)).map(t => t.pack[0]))];
     // El paquet inicial pot haver ocupat els primers descodificadors.
     // En pantalles més amples, inicia també els grups laterals necessaris.
     for (const group of groups.slice(0, 4)) source.prefetchGroup(group);
@@ -663,13 +737,32 @@ async function prepare(source, url) {
     return batchBuildings(meshes, source.blocks);
   }
   // La costa es demana de seguida, en paral·lel amb el paquet. Si fa tard, el mapa no l'espera.
-  const sea = (source.regional ? source.meta.size<100000 : seesSea(source.meta)) ? loadCoast().catch(() => null) : null;
-  const [cover, fx, mask, meshes] = await Promise.all([
+  const sea = (source.regional || carry.length || seesSea(source.meta)) ? loadCoast().catch(() => null) : null;
+  let [cover, fx, mask, meshes] = await Promise.all([
     loadTextureR(source, source.meta.atlas?.surface ? 'surface.webp' : 'cover.webp', true), loadFx(source, focusCovers(source, start, aspect)), loadTextureR(source, 'mask.webp'), firstTiles(),
   ]);
+  let pad = 0;
+  if (carry.length) {
+    ({cover, mask, pad} = padGround(source,cover,mask));
+    source.links = new Set([source.id]);
+    source.seaExtended = true;
+    // Només un parell de ràsters temporals alhora, fins i tot en cruïlles.
+    try {
+      for (const {other,offset} of carry) {
+        const [outline,land] = await townSurface(other);
+        try {
+          copyTown(cover,mask,pad,land,outline,offset);
+          source.links.add(other.id);
+        } finally { outline.dispose(); land.dispose(); }
+      }
+    } catch (error) {
+      cover.dispose(); mask.dispose(); source.originalMask?.dispose();
+      throw error;
+    }
+  }
   if (sea) {
     const fill = (rings) => {
-      if (rings && !source.signal.aborted && !source.sea) source.sea = paintSea(renderer, mask, rings, source.meta);
+      if (rings && !source.signal.aborted && !source.sea) source.sea = paintSea(renderer, mask, rings, source.meta, pad);
       return source.sea;
     };
     const late = Symbol(), rings = await Promise.race([sea, new Promise((r) => setTimeout(r, 400, late))]);
@@ -677,9 +770,20 @@ async function prepare(source, url) {
     else sea.then((r) => { if (fill(r) && source === active) { post.uniforms.uSea.value = 1; post.resetHistory(); touch(); } });
   }
   source.signal.throwIfAborted();
-  return { cover, fx, mask, meshes, start };
+  return { cover, fx, mask, meshes, start, pad, withRoofs, withDetail };
 }
 
+// El sòl ocupa 148 kB. Arriba independentment dels edificis, les capçades
+// i el relleu regional, també quan la petició d'un veí queda aturada.
+async function loadLand() {
+  const source = await openRegion('cat', new AbortController(), true);
+  const [mask, cover, rings] = await Promise.all([loadTextureR(source, 'mask.webp'), loadTextureR(source, 'surface.webp', true),loadCoast().catch(()=>null)]);
+  if (rings) paintSea(renderer,mask,rings,source.meta);
+  return { source, next: {mask, cover, fx: emptyTex} };
+}
+const hasLand = !active.regional && document.documentElement.hasAttribute('data-land');
+let earlyLand = hasLand && !region.initial ? loadLand().catch(() => null) : null;
+if (!region.initial) region.startIndex();
 let preparing = prepare(active, new URL(location.href));
 const post = createPost(renderer, shared);
 
@@ -771,7 +875,7 @@ groundPreInfo.visible = false;
 // Un detall de 60 cm es percep a mig píxel. Conserva el llindar històric
 // a les pantalles petites i amplia'l a les d'alta resolució.
 function detailHeight() {
-  return THREE.MathUtils.clamp(0.6 * VH() * pickDpr() / halfH, DETAIL_SHOW, 4200);
+  return THREE.MathUtils.clamp(0.6 * VH() * fullDpr() / halfH, DETAIL_SHOW, 4200);
 }
 // (mescla només per a la segona sortida, la informació: vegeu flatInfo a shaders.js; el color porta alfa 1)
 const flatMat = new THREE.ShaderMaterial({ vertexShader: flatVert, fragmentShader: flatFrag, side: THREE.DoubleSide, uniforms: groundUniforms,
@@ -780,7 +884,7 @@ const flatInfoMat = new THREE.ShaderMaterial({ vertexShader: flatInfoVert, fragm
 const detailMeshes = [];
 let detailShown = false;
 
-// En moviment, una pujada visible per fotograma. En repòs, un pressupost de temps.
+// En moviment, prioritza les pujades visibles dins del pressupost per fotograma.
 // Limitem també la geometria descodificada que espera la GPU.
 let queuedBytes = 0;
 const uploadQ = [];
@@ -796,12 +900,14 @@ function takeUpload(index) {
   return item;
 }
 function drainUploads(busy) {
-  if (!busy) { takeUpload(0).fn(); return; }
+  if (!busy) { takeUpload(0).fn(); return true; }
   const hw = halfH * view.h * camera.aspect * 1.2, hh = halfH * view.h * 1.2;
   const k = uploadQ.findIndex(({ tile, layer }) =>
     (layer !== 'detail' || detailShown) &&
     Math.abs(tile.x - view.x) < hw + tile.r && Math.abs(tile.z - view.z) < hh + tile.r);
-  if (k >= 0) takeUpload(k).fn();
+  if (k < 0) return false;
+  takeUpload(k).fn();
+  return true;
 }
 // Pressupost tou: les peces visibles i els seus projectors d'ombra
 // tenen prioritat sobre el límit, encara que un sol enquadrament el superi.
@@ -894,7 +1000,7 @@ let roofOn = false;
 // (amb la resolució completa, no la del moviment: el detall no ha d'aparèixer i desaparèixer en començar a moure's)
 // (al mòbil, ara que es dibuixa a la resolució real, el detall de cobertes també arriba més amunt: abans només per sota
 // de 1.300 m i, més amunt, les teulades es veien planes; la vista vertical del mòbil és estreta i n'hi caben poques)
-const roofH = () => THREE.MathUtils.clamp((0.85 * VH() * fullDpr() * resScale) / (2 * halfH), isMobile ? 1300 : 2500, isMobile ? 2600 : 4200);
+const roofH = () => THREE.MathUtils.clamp((0.85 * VH() * fullDpr()) / (2 * halfH), isMobile ? 1300 : 2500, isMobile ? 2600 : 4200);
 function roofLod() {
   const hOn = roofH();
   const on = roofOn ? view.h < hOn * 1.08 : view.h < hOn;
@@ -982,7 +1088,7 @@ const streamLimit = isMobile ? 4 : 6;
 const uploadsFull = () => uploadQ.length >= streamLimit * 5 || queuedBytes >= geometryBudget / 8;
 function streamQueue(source) {
   return tileQueue(streamLimit,
-    () => active === source && !pending && !document.hidden && !uploadsFull(),
+    () => active === source && (!pending || following) && !document.hidden && !uploadsFull(),
     async tile => {
       source.asked.add(tile.f);
       const geometry = await decode(source, tile);
@@ -1005,8 +1111,8 @@ function terrainReady(source) {
   return (!source.rasterWindow || covers(source.meta, source.rasterWindow, view, camera.aspect)) &&
     (!source.focused || focusCovers(source, view, camera.aspect));
 }
-function expandTerrain(source, now) {
-  if (source.expanding || now < source.retryAt || terrainReady(source)) return;
+function expandTerrain(source, now, force = false) {
+  if (source.expanding || now < source.retryAt || (!force && terrainReady(source))) return;
   source.expanding = true;
   source.settled = null;
   const previous = source.fxTarget;
@@ -1042,79 +1148,112 @@ function expandTerrain(source, now) {
   }).finally(() => { source.expanding = false; });
 }
 
-async function neighbours(source,now) {
-  if (source.regional || !source.id || source.linking || source.expanding || source.rasterWindow ||
-      moving || pending || view.h>9500 || now<source.checkAfter || navigator.connection?.saveData) return;
-  source.checkAfter=now+350;
-  const links=source.links??=new Set([source.id]);
-  if(links.size>(isMobile?2:4))return;
-  const id=region.adjacent(links);
-  if(!id)return;
-  source.linking=true;
+// Comença els veïns durant el gest. L'espera o l'error d'un municipi no
+// pot bloquejar els altres ni desactivar el que ja és a la GPU.
+function neighbours(source, now) {
+  if (source.regional || pending) return;
+  if (moving && !source.wasMoving) source.checkAfter = 0;
+  source.wasMoving = moving;
+  if (now < source.checkAfter) return;
+  const links = source.links ??= new Set([source.id ?? HOME.id]);
+  const loading = source.linking ??= new Set();
+  const failed = source.linkFailures ??= new Map();
+  const margin = navigator.connection?.saveData ? null : ahead;
+  source.checkAfter = now + (moving ? 85 : 300);
+  const key = [view.x,view.z,view.h,camera.aspect].join('/');
+  if (!moving && source.checked === key && !failed.size && !loading.size) return;
+  const nearby = region.nearby(margin);
+  source.visibleTowns = nearby.filter(t=>t.visible).map(t=>t.town[0]);
+  source.checked = !moving && nearby.length && source.visibleTowns.every(id => links.has(id)) ? key : null;
+  for (const {town:[id], visible} of nearby) {
+    if (links.has(id) || loading.has(id) || now < failed.get(id)) continue;
+    if (loading.size >= (visible ? 3 : 1)) break;
+    if (!visible && links.size >= (isMobile ? 4 : 7)) break;
+    if (source.rasterWindow) {
+      // Una superfície parcial no es pot ampliar després d'haver-hi
+      // copiat un veí: es perdria la còpia.
+      if (visible || moving) expandTerrain(source, now, true);
+      break;
+    }
+    loading.add(id);
+    linkTown(source,id);
+  }
+}
+async function linkTown(source,id) {
+  const {links,linking,linkFailures} = source;
   const controller=new AbortController();
   const stop=()=>controller.abort();
   source.signal.addEventListener('abort',stop,{once:true});
   let land,outline;
   try {
-    const other=await openMap(id,controller);
+    const other=await openMap(id,controller,null,true);
     const m=other.meta;
     const dx=m.bbox.minE-meta.bbox.minE,dz=meta.bbox.maxN-m.bbox.maxN;
     if (source !== active) return;
-    const {palette,remap} = mergePalette(meta,m);
-    const offset={dx,dz,size:SIZE,side:m.size,yr:m.yRange/meta.yRange,remap};
-    other.water = m.palette.flatMap(([role], i) => m.roles[role] === 'water' ? [i] : []);
-    const results = await Promise.allSettled([
-      loadTextureR(other,'mask.webp'),
-      loadTextureR(other,m.atlas.surface?'surface.webp':'cover.webp',true),
-    ]);
-    [outline,land] = results.map(result => result.value);
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure) throw failure.reason;
+    // Solapa els primers grups visibles amb les dues textures.
+    const local = {x:view.x-dx,z:view.z-dz,h:view.h};
+    const select = tileWindow(local,camera.aspect,STYLES[current].sun);
+    const groups = new Set();
+    for (const t of select([...m.flatTiles.filter(t=>!t.d),...m.chunks])) {
+      if (t.pack) groups.add(t.pack[0]);
+      if (groups.size === 3) break;
+    }
+    for (const group of groups) other.prefetchGroup(group);
+    [outline,land] = await townSurface(other);
     if(source!==active)return;
-    if(!source.originalMask){
-      const border=Math.min(Math.floor((renderer.capabilities.maxTextureSize-meta.px)/4)*2,2*Math.ceil(1000*meta.px/SIZE));
-      if(border>0){
-        source.originalMask=mask;
-        const oldCover=cover;
-        groundUniforms.uCover.value=cover=padTexture(THREE,renderer,cover,border);
-        oldCover.dispose();
-        groundUniforms.uMask.value=post.uniforms.tMask.value=mask=padTexture(THREE,renderer,mask,border/2);
-        shared.uBorder.value=border*SIZE/meta.px;
-      }
+    if(!source.originalMask) {
+      const padded = padGround(source,cover,mask);
+      groundUniforms.uCover.value=cover=padded.cover;
+      groundUniforms.uMask.value=post.uniforms.tMask.value=mask=padded.mask;
+      shared.uBorder.value=padded.pad;
     }
     const pad=shared.uBorder.value;
-    extendSurface(renderer,cover,mask,land,outline,{...offset,dx:dx+pad,dz:dz+pad,size:SIZE+2*pad});
-    if (palette.length !== meta.palette.length) {
-      meta.palette = palette;
+    if (!source.seaExtended && pad) {
+      source.seaExtended=true;
+      const padded = mask;
+      loadCoast().then(rings => {
+        if (source !== active || padded !== mask) return;
+        if (paintSea(renderer,padded,rings,source.meta,pad)) {
+          source.sea = true;
+          post.uniforms.uSea.value = 1;
+          touch();
+        }
+      }).catch(() => {source.seaExtended=false;});
+    }
+    copyTown(cover,mask,pad,land,outline,{dx,dz,size:SIZE,side:m.size});
+    const oldLength = meta.palette.length;
+    addTown(source,other);
+    if (meta.palette.length !== oldLength) {
       shared.uPal.value.dispose();
       shared.uPal.value = paletteTexture();
     }
-    linkTiles(source,other,offset);
     casters = shadowBounds();
     shadowDirty = true;
     links.add(id);
+    linkFailures.delete(id);
     performance.mark('atlas-neighbour',{detail:id});
     post.resetHistory(); touch();
   } catch(error) {
     if(!source.signal.aborted)console.warn('Municipi adjacent',id,error);
-    source.checkAfter=now+8000;
+    linkFailures.set(id,performance.now()+3000);
     controller.abort();
     source.signal.removeEventListener('abort',stop);
   } finally {
-    land?.dispose();outline?.dispose();source.linking=false;
+    land?.dispose();outline?.dispose();linking.delete(id);
+    source.checkAfter=0;
   }
 }
 function streamTiles(now) {
-  const show = view.h < detailHeight();
+  const show = view.h < detailHeight() * (detailShown ? 1.08 : 1);
   if (show !== detailShown) {
     detailShown = show;
     for (const d of detailMeshes) d.m.visible = d.im.visible = show;
     touch();
   }
-  if (document.hidden || pending) return;
+  if (document.hidden || (pending && !following)) return;
   const source = active;
   if (source.regional) {
-    window.__ready = true;
+    window.__ready = !pending;
     return;
   }
   expandTerrain(source, now);
@@ -1122,11 +1261,12 @@ function streamTiles(now) {
   const approaching = zoomAnim.on ? Math.min(view.h, zoomAnim.h1) : view.h;
   const loadRoofs = roofOn || approaching < roofH();
   let layers = loadRoofs ? source.baseWithRoofs : source.base;
-  const loadDetail = approaching < detailHeight();
+  const loadDetail = detailShown || approaching < detailHeight();
   if (loadDetail) layers = loadRoofs ? source.withRoofs : source.withDetail;
   const key = [view.x, view.z, view.h, camera.aspect, current, loadRoofs, loadDetail].join(':');
+  const waiting = source.visibleTowns?.some(id => !source.links.has(id));
   if (source.settled === key && !source.expanding) {
-    window.__ready = true;
+    window.__ready = !pending && !waiting;
     return;
   }
   const select = tileWindow(view, camera.aspect, STYLES[current].sun, ahead);
@@ -1139,11 +1279,27 @@ function streamTiles(now) {
     }
   }
   source.queue ??= streamQueue(source);
-  source.queue.replace(select(layers, source.asked));
+  const missing = select(layers, source.asked);
+  // No esperis que acabin tots els descodificadors d'un mateix grup
+  // abans de començar la següent petició visible.
+  if (!navigator.connection?.saveData && !uploadsFull()) {
+    const groups = new Set();
+    for (const tile of missing) {
+      if (!tile.pack || source.hasStart(tile.f)) continue;
+      const owner = tile.other || source;
+      const key = owner.id + '/' + tile.pack[0];
+      if (groups.has(key)) continue;
+      groups.add(key);
+      owner.prefetchGroup(tile.pack[0]);
+      if (groups.size === 3) break;
+    }
+  }
+  source.queue.replace(missing);
   trimGeometry(source, layers, select);
-  window.__ready = source.queue.idle && !source.expanding && terrainReady(source) &&
+  const ready = source.queue.idle && !source.expanding && terrainReady(source) &&
     !source.failures && !uploadQ.length;
-  source.settled = window.__ready ? key : null;
+  window.__ready = ready && !pending && !waiting;
+  source.settled = ready ? key : null;
 }
 
 // Amb la xarxa en curs ja sabem quins programes calen. Les malles temporals
@@ -1406,7 +1562,9 @@ function panSnap() {
   if (pan.gen !== panGen || pan.lat !== latGen || pan.h !== view.h || pan.mx !== mx || pan.mz !== mz) pan.ok = false;
   pan.gen = panGen; pan.lat = latGen; pan.h = view.h; pan.mx = mx; pan.mz = mz;
   const si = Math.round((view.x - (bw / 2) * mx) / mx), sj = Math.round((view.z - (bh / 2) * mz) / mz);
-  view.x = goal.x = (si + bw / 2) * mx; view.z = goal.z = (sj + bh / 2) * mz;
+  // L'ajust al píxel és només per a la còpia del fotograma. Desar-lo
+  // a goal acumulava desplaçament en cada gest i canvi de resolució.
+  view.x = (si + bw / 2) * mx; view.z = (sj + bh / 2) * mz;
   panSI = si; panSJ = sj;
 }
 function panUpdate(withColor, withInfo) {
@@ -1720,10 +1878,11 @@ function frameInner(now) {
   if (uploadQ.length) {
     const busy = pointers.size > 0 || zoomAnim.on || now - lastInput < 220;
     const startUpload = performance.now();
-    const deadline = startUpload + (isMobile ? 2 : 4);
+    const deadline = startUpload + (isMobile ? 2 : 4) * (busy ? .65 : 1);
+    let remaining = busy ? (isMobile ? 4 : 7) : 24;
     do {
-      drainUploads(busy);
-    } while (!busy && uploadQ.length && performance.now() < deadline);
+      if (!drainUploads(busy)) break;
+    } while (--remaining && uploadQ.length && performance.now() < deadline);
     active.uploadMs += performance.now() - startUpload;
   }
   const dt = Math.min(250, now - (lastNow || now));
@@ -2043,7 +2202,7 @@ function applyStyle(i) {
   for (const [j, b] of styleButtons.entries()) b.classList.toggle('active', j === current);
   for (const p of plates) p.el.classList.toggle('on', p.j === current);
   refreshMarks();
-  history.replaceState({map:active.id}, '', '#' + st.id);
+  history.replaceState({map:currentTownId()}, '', '#' + st.id);
   try { localStorage.setItem('estil', st.id); } catch {}
   shadowDirty = true;
   thLast.x = NaN; // les capçades depenen de l'estil (escala, pins)
@@ -2273,8 +2432,13 @@ addEventListener('hashchange', () => {
 
 // els edificis de la vista abans de treure la pantalla de càrrega (i els programes compilats amb ells)
 for (const { tile, geometry } of first.meshes) attach(tile, geometry);
-// Keep the full-country shader inputs on the GPU for immediate zoom-out.
+// La portada és interior. La base territorial no ha de competir amb la
+// primera vista de Sant Cugat. Els enllaços directes la demanen abans.
+if (hasLand && region.initial) earlyLand = loadLand().catch(() => null);
 let baseMap=active.id==='cat'?{source:active,next:first}:null;
+let land = earlyLand && !region.initial ? await Promise.race([
+  earlyLand, new Promise(resolve=>setTimeout(resolve,800,null)),
+]) : null;
 const recent = regionCache((isMobile || navigator.deviceMemory <= 4 ? 16 : 56) * 1024 * 1024);
 let retryAt=0,following,approachingTown;
 function clearRecent() {
@@ -2285,14 +2449,14 @@ addEventListener('pagehide', clearRecent);
 function bindAtlas(){
   const rect=shared.uAtlasRect.value;
   rect.set(0,0,0);
-  if(!baseMap||active.id==='cat') {
+  if((!baseMap && !land)||active.id==='cat') {
     shared.uAtlasMask.value = shared.uAtlasCover.value = shared.uAtlasFx.value = null;
     return;
   }
   const b = meta.bbox;
   const {next, source} = (!active.regional && recent.covering({
     minE:b.minE-5000, minN:b.minN-5000, maxE:b.maxE+5000, maxN:b.maxN+5000,
-  })) || baseMap;
+  })) || baseMap || land;
   const box = source.meta.bbox;
   shared.uAtlasMask.value=next.mask;
   shared.uAtlasCover.value=next.cover;
@@ -2300,6 +2464,17 @@ function bindAtlas(){
   rect.set(meta.bbox.minE-box.minE,box.maxN-meta.bbox.maxN,1/source.meta.size);
   touch();
 }
+function releaseLand(item) {
+  item.source.controller.abort();
+  item.next.mask.dispose();
+  item.next.cover.dispose();
+}
+if (earlyLand && !land) earlyLand.then(item => {
+  if (!item) return ensureAtlas();
+  if (baseMap) return releaseLand(item);
+  land = item;
+  bindAtlas();
+});
 bindAtlas();
 let atlasLoading = false, atlasRetry = 0;
 function ensureAtlas() {
@@ -2309,12 +2484,13 @@ function ensureAtlas() {
     const next=await prepare(source,new URL(location.href));
     if(baseMap){source.controller.abort();next.cover.dispose();next.mask.dispose();return;}
     baseMap={source,next};bindAtlas();
+    if (land) { releaseLand(land); land = null; }
   }).catch(error => {
     atlasRetry = performance.now() + 5000;
     console.warn('Vista regional pendent', error);
   }).finally(() => { atlasLoading = false; });
 }
-if (!region.initial) ensureAtlas();
+if (!region.initial || !earlyLand) ensureAtlas();
 first = null;
 renderer.setRenderTarget(post.colorTarget);
 groundPreInfo.visible = true; // (que també es compili)
@@ -2347,6 +2523,7 @@ input.cancelNavigation = () => {
 input.reset = push => {
   const root = new URL('/' + location.hash, location.href);
   if (active.id === HOME.id || active.id === null) {
+    centerTown = null;
     home();
     if (push && (location.pathname !== '/' || location.search)) history.pushState({map:active.id}, '', root);
     return;
@@ -2420,7 +2597,33 @@ function followView(busy,now){
   if (!busy && !pending && !following && !retryAt && active.regional &&
       view.h >= 90000 && !dirty && view.h === prev.h && view.x === prev.x && view.z === prev.z) return;
   const id=targetId(active.id, following);
-  if(following && following!==id){pending?.abort();pending=null;following=null;}
+  if (following && following !== id) {
+    pending?.abort();
+    pending = following = null;
+  }
+  if (!active.regional && !isRegion(id) && active.id && !pending) {
+    const changed = id !== currentTownId();
+    if (changed && id === active.id) {
+      centerTown = null;
+      history.replaceState({map:id},'',mapUrl(id,location.href));
+      window.dispatchEvent(new Event('atlas-switch'));
+    }
+    if (id !== active.id) {
+      const town = region.town();
+      const padding = shared.uBorder.value || borderPixels(meta)*SIZE/meta.px;
+      // Canviar el nom del municipi no ha de destruir edificis, ombres,
+      // peticions ni capes que encara són a la pantalla.
+      if (fitsWindow(view,camera.aspect,SIZE,padding) && !active.linkFailures?.has(id)) {
+        if (changed) {
+          centerTown = town;
+          history.replaceState({map:id},'',mapUrl(id,location.href));
+          window.dispatchEvent(new Event('atlas-switch'));
+          active.checkAfter = 0;
+        }
+        return;
+      }
+    }
+  }
   if (!pending && busy) {
     const outward = (zoomAnim.on ? zoomAnim.h1 : goal.h) > prev.h;
     if (outward) cancelRegionPreview();
@@ -2454,14 +2657,8 @@ function followView(busy,now){
     window.dispatchEvent(new Event('atlas-switch'));
     return false;
   }
-  if (wide && baseMap && !active.regional) {
-    const {e,n,h}=world();
-    const {source,next}=baseMap;
-    next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
-    history.replaceState({map:'cat'},'','/'+location.hash);
-    activate(source,next,current,true);
-    return false;
-  }
+  // A mar obert la base ja és al fons del municipi. No desmuntis
+  // l'escena per una escala intermèdia mentre arriba la finestra regional.
   // Les capes regionals cobreixen tot el tram. Només cal estabilitzar el centre
   // quan la finestra inicial depèn del carrer o del municipi concret.
   if (!wide && (zoomAnim.on || now - lastInput < 55)) return false;
@@ -2483,6 +2680,7 @@ async function navigate(url, push, permanent = url, follow=false) {
   const controller = warm?.controller ?? new AbortController();
   pending = controller;
   if (id === active.id && !push) {
+    centerTown = null;
     const target = initialCamera(meta, url.searchParams, camera.aspect);
     Object.assign(goal, target);
     applyStyle(styleIndex(url.hash));
@@ -2499,10 +2697,10 @@ async function navigate(url, push, permanent = url, follow=false) {
     if (!hit) anticipateMap(null);
     const request = isRegion(id)||warm?null:anticipated?.request ?? window.__firstPack?.(id, url.searchParams, url.hash);
     anticipated = null;
-    source = warm ? await warm.ready : isRegion(id) ? await openRegion(id,controller) : await openMap(id, controller, request);
+    source = warm ? await warm.ready : isRegion(id) ? await openRegion(id,controller) : await openMap(id, controller, request, follow);
     if (controller.signal.aborted) return;
     if(follow&&targetId(active.id, following)!==id){controller.abort();if(pending===controller)pending=null;return;}
-    next = await prepare(source, url);
+    next = await prepare(source, url, follow);
   } catch (error) {
     if (controller.signal.aborted) return;
     controller.abort();
@@ -2520,7 +2718,11 @@ async function navigate(url, push, permanent = url, follow=false) {
     history.pushState({map:id}, '', permanent);
   }
   if (follow) {
-    if (targetId(active.id, following)!==id) { controller.abort(); return; }
+    if (targetId(active.id, following)!==id) {
+      controller.abort();
+      source.originalMask?.dispose(); next.mask.dispose(); next.cover.dispose();
+      return;
+    }
     const {e,n,h}=world();
     next.start={x:e-source.meta.bbox.minE,z:source.meta.bbox.maxN-n,h};
     history.replaceState({map:id},'',isRegion(id)?'/'+location.hash:mapUrl(id,location.href));
@@ -2543,7 +2745,7 @@ function activate(source, next, style, follow=false) {
   lastShadow.SU = lastShadow.SV = 0;
   sWin.ok = false;
   active.originalMask?.dispose();
-  shared.uBorder.value=0;
+  shared.uBorder.value=next.pad || 0;
   for (const texture of [...(keep?[]:[cover,mask]), shared.uPal.value, shared.uLampTex.value, shared.uLampList.value, heightTex.value]) {
     if (texture === emptyTex) continue;
     texture.image?.close?.();
@@ -2551,6 +2753,7 @@ function activate(source, next, style, follow=false) {
   }
   if (!fx.isRenderTargetTexture) { fx.image?.close?.(); fx.dispose(); }
   active = source;
+  centerTown = null;
   meta = active.meta;
   SIZE = meta.size;
   casters = shadowBounds();
@@ -2595,9 +2798,9 @@ function activate(source, next, style, follow=false) {
   Object.assign(view, next.start);
   Object.assign(goal, view);
   Object.assign(ahead, { x: 0, z: 0, px: NaN, pz: NaN, t: 0 });
-  roofOn = false;
-  for (const group of roofLayer) group.visible = false;
-  detailShown = view.h < detailHeight();
+  roofOn = !!next.withRoofs && view.h < roofH() * 1.08;
+  for (const group of roofLayer) group.visible = roofOn;
+  detailShown = view.h < detailHeight() * (next.withDetail ? 1.08 : 1);
   loopOn = false;
   for (const { tile, geometry } of next.meshes) attach(tile, geometry);
   loopOn = true;

@@ -74,8 +74,8 @@ float maskAt(vec2 w) {
     vec2 uv=vec2(q.x,1.-q.y);
     // Preserve coastal coverage. A partially filtered municipal edge on
     // continuous inland ground is not an outer boundary of the atlas.
-    if(m<.01) m=texture2D(uAtlasMask,uv).r;
-    else if(uSea<.5 && textureLod(uAtlasMask,uv,1.).r>.999) m=1.;
+    if(m<.01) m=textureLod(uAtlasMask,uv,0.).r;
+    else if(textureLod(uAtlasMask,uv,1.).r>.999) m=1.;
   }
   return m;
 }
@@ -204,7 +204,14 @@ float cellSize(float minMeters, float minPx) { return max(minMeters, exp2(ceil(l
 // Mar: només es calcula fora del terme, on ja no s'ombreja res més. La distància a la costa surt dels nivells
 // reduïts de la mateixa màscara (dues lectures); les ones són soroll ancorat al món i s'esvaeixen abans de centellejar.
 const float SEA = 40. / 255.;
-float maskLod(vec2 w, float lod) { return textureLod(tMask, (texUV(w)*uSize+uBorder)/(uSize+2.*uBorder), lod).r; }
+float maskLod(vec2 w, float lod) {
+  vec2 p = (texUV(w)*uSize+uBorder)/(uSize+2.*uBorder);
+  if(uAtlasRect.z>0. && (any(lessThan(p,vec2(0.))) || any(greaterThan(p,vec2(1.))))) {
+    vec2 q=(w+uAtlasRect.xy)*uAtlasRect.z;
+    return textureLod(uAtlasMask,vec2(q.x,1.-q.y),0.).r;
+  }
+  return textureLod(tMask,p,lod).r;
+}
 float seaHere(vec2 w, float v) {
   if (abs(maskLod(w, 2.) - SEA) + abs(v - SEA) < .01) return 1.;   // mar obert: gairebé tots els píxels acaben aquí
   // A les vores els valors es barregen (i el WebP hi deixa soroll per sota de 16): decideix el que hi ha al voltant.
@@ -267,7 +274,7 @@ vec3 finish(vec3 c, vec2 w, float coverage, float fw) {
   float m = smoothstep(.5 - aa, .5 + aa, coverage);
   float sh = smoothstep(.2, .8, maskAt(w - vec2(-1., 1.) * uMpp * 9.));
   vec3 bg = uBgD * (1. - .16 * sh * (1. - m));
-  if (uSea > .5 && m < 1.) {
+  if (m < 1. && (uSea > .5 || (uAtlasRect.z>0. && abs(coverage-SEA)<.01))) {
     float sea = seaHere(w, coverage);
     if (sea > 0.) bg = mix(bg, seaColor(w), sea);
   }

@@ -13,12 +13,14 @@ export const loadCoast = () => (coast ??= fetch(costaUrl).then((r) => { if (!r.o
   .then(inflate).then(readCoast).catch((e) => { coast = null; throw e; }));
 
 // mescla MAX: el terme i la seva vora suavitzada no canvien; només puja a 40 el que és mar
-export function paintSea(renderer, mask, rings, meta) {
+export function paintSea(renderer, mask, rings, meta, pad = 0) {
   const gl = renderer.getContext();
   renderer.initTexture(mask);
   const texture = renderer.properties.get(mask).__webglTexture, { width, height } = mask.userData;
   if (!texture || !width) return false;
-  const spans = seaSpans(rings, meta.atlas.bbox, meta.size, height);
+  const {minE,maxN} = meta.bbox;
+  const spans = seaSpans(rings, {minE:minE-pad,maxN:maxN+pad}, meta.size+2*pad, height);
+  if (!spans.length) return false;
   const program = gl.createProgram(), shaders = [
     [gl.VERTEX_SHADER, '#version 300 es\nin vec4 s; void main(){ vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = vec4(mix(s.z, s.w, c.x) * 2. - 1., 1. - mix(s.x, s.y, c.y) * 2., 0., 1.); }'],
     [gl.FRAGMENT_SHADER, '#version 300 es\nprecision lowp float; out vec4 o; void main(){ o = vec4(40. / 255.); }'],

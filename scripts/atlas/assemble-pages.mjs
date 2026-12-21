@@ -28,9 +28,27 @@ cpSync(ui,site,{recursive:true});
 // Només anunciem les finestres que tenen el paquet i el relleu publicats.
 const territory = resolve(site, 'territori-v2');
 if (existsSync(territory)) {
+  // Cobertura del sòl independent del relleu i les capçades. Mateixos
+  // píxels que cat.pack, disponibles encara que la resta arribi tard.
+  const country = readFileSync(resolve(territory, 'cat.pack'));
+  const start = 4 + country.readUInt32LE(0);
+  const layers = JSON.parse(country.subarray(4,start));
+  const parts = {}, images = [];
+  let offset = 0;
+  for (const name of ['mask.webp', 'surface.webp']) {
+    const [at, length] = layers[name];
+    const image = country.subarray(start+at,start+at+length);
+    if (image.length !== length) throw Error('Capa incompleta ' + name);
+    parts[name] = [offset, length];
+    offset += length;
+    images.push(image);
+  }
+  const header = Buffer.from(JSON.stringify(parts)), prefix = Buffer.alloc(4);
+  prefix.writeUInt32LE(header.length);
+  writeFileSync(resolve(territory, 'land.pack'), Buffer.concat([prefix, header, ...images]));
   const windows = readdirSync(territory).filter(file => /^cat-[fm]-[0-8]-[0-8]\.pack$/.test(file))
     .map(file => file.slice(0, -5)).filter(id => existsSync(resolve(territory, id + '.webp')));
-  writeFileSync(site + '/index.html', html.replace('<html ', `<html data-centre='${JSON.stringify(homePacks(site))}' ` + 'data-windows="' + windows.join(' ') + '" '));
+  writeFileSync(site + '/index.html', html.replace('<html ', `<html data-land data-centre='${JSON.stringify(homePacks(site))}' ` + 'data-windows="' + windows.join(' ') + '" '));
 }
 const headers=readFileSync(new URL('./_headers',import.meta.url),'utf8');
 writeFileSync(site+'/_headers',headers.trimEnd()+'\n/\n  Link: <'+entry+'>; rel=modulepreload; crossorigin; fetchpriority=high\n');

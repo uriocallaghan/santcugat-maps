@@ -32,7 +32,24 @@ export async function inflate(buffer) {
   return new Response(stream).arrayBuffer();
 }
 
-export async function openMap(id, controller = new AbortController(), request) {
+// Un sol pressupost de grups comprimits per a tota la finestra, inclosos
+// els veïns. Les dades acabades són immutables i sobreviuen a un canvi
+// d'origen. Les peticions en curs mantenen el seu propi AbortSignal.
+const pointers = new Map(), resident = new Map();
+const budget = (globalThis.navigator?.deviceMemory <= 4 ? 8 : 24) * 1024 * 1024;
+let total = 0;
+function forget(key) {
+  total -= resident.get(key)?.byteLength || 0;
+  resident.delete(key);
+}
+function remember(key, buffer) {
+  forget(key);
+  resident.set(key, buffer);
+  total += buffer.byteLength;
+  while (total > budget) forget(resident.keys().next().value);
+}
+
+export async function openMap(id, controller = new AbortController(), request, continuous = false) {
   const { signal } = controller;
   let base = '/data/', gz;
   let initial = request ? await (request.early ?? startPack(request, id, signal, inflate)) : null;
@@ -46,12 +63,22 @@ export async function openMap(id, controller = new AbortController(), request) {
       initial = await early.ready;
       if (signal.aborted) throw signal.reason;
     }
+    const known = continuous && pointers.get(id);
+    const reuse = !initial && known && performance.now() - known.time < 90000;
+    if (reuse) {
+      initial = {version:known.version, meta:{...known.meta}};
+    }
     const pointer = initial ?? await retry(async () =>
       (await checked(base + 'current.json', { signal, cache: 'no-cache' })).json(), signal);
     const { version } = pointer;
     if (!initial && pointer.meta?.atlas?.id === id && pointer.meta.atlas.schema === 1) initial = pointer;
     gz = pointer.gz;
     if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('Versió de mapa invàlida');
+    if (initial?.meta?.atlas?.id === id && !reuse) {
+      pointers.delete(id);
+      pointers.set(id, {version, meta:{...initial.meta}, time:performance.now()});
+      if (pointers.size > 12) pointers.delete(pointers.keys().next().value);
+    }
     base += version + '/';
   }
   const url = name => base + name + (id === null ? '?v=' + dataVersion + (name.startsWith('rails.bin') ? '-5' : '') : '');
@@ -71,43 +98,35 @@ export async function openMap(id, controller = new AbortController(), request) {
   // Una sola descàrrega compartida per les peces simultànies del mateix grup.
   // Cada worker rep una còpia independent del seu interval descomprimit.
   const groups = new Map();
-  const resident = new Map();
-  let total = 0, inflateMs = 0;
+  let inflateMs = 0;
   async function decompress(buffer) {
     const start = performance.now();
     const bytes = await inflate(buffer);
     inflateMs += performance.now() - start;
     return bytes;
   }
-  const budget = (globalThis.navigator?.deviceMemory <= 4 ? 4 : 12) * 1024 * 1024;
-
-  function remember(group, bytes) {
-    if (resident.has(group)) resident.delete(group);
-    else total += bytes;
-    resident.set(group, bytes);
-    while (total > budget && resident.size > 1) {
-      const oldest = resident.keys().next().value;
-      total -= resident.get(oldest);
-      resident.delete(oldest);
-      groups.delete(oldest);
-    }
-  }
   function requestGroup(group) {
+    const key = url(group + '.pack');
+    const cached = resident.get(key);
+    if (cached) {
+      remember(key,cached);
+      return Promise.resolve(cached);
+    }
     if (!groups.has(group)) {
       const request = retry(async () => {
-        const response = await checked(url(group + '.pack'), options);
-        return response.arrayBuffer();
-      }, signal).catch(error => {
-        groups.delete(group);
-        throw error;
-      });
+        const response = await checked(key, options);
+        const data = await response.arrayBuffer();
+        signal.throwIfAborted();
+        remember(key,data);
+        return data;
+      }, signal).finally(() => groups.delete(group));
       groups.set(group, request);
     }
     return groups.get(group);
   }
   function prefetchGroup(group) {
-    if (!Number.isSafeInteger(group) || group < 0 || signal.aborted || groups.has(group)) return;
-    // La lectura normal propaga l'error si el grup continua sense estar disponible.
+    if (!Number.isSafeInteger(group) || group < 0 || signal.aborted || groups.has(group) ||
+        resident.has(url(group + '.pack')) || groups.size >= 6) return;
     requestGroup(group).catch(() => {});
   }
   async function packed([group, start, length]) {
@@ -118,12 +137,9 @@ export async function openMap(id, controller = new AbortController(), request) {
     const buffer = await requestGroup(group);
     signal.throwIfAborted();
     if (start + length > buffer.byteLength) {
-      total -= resident.get(group) || 0;
-      resident.delete(group);
-      groups.delete(group);
+      forget(url(group + '.pack'));
       throw new Error('Grup de peces truncat');
     }
-    remember(group, buffer.byteLength);
     return decompress(buffer.slice(start, start + length));
   }
 

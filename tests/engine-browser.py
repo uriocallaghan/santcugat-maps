@@ -1,5 +1,7 @@
 """Run with .venv/bin/python tests/engine-browser.py URL against an assembled atlas."""
 import sys
+from io import BytesIO
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 
@@ -67,15 +69,39 @@ def exercise(browser, url, mobile):
     page.wait_for_selector("body.ready")
     assert camera()['h'] == '6500'
     page.unroute("**/first/centre-*")
+    # Delay both alternate sources of coverage at the same inland border.
+    held = []
+    for pattern in ["**/cat.pack", "**/080193/current.json"]:
+        page.route(pattern, lambda route: held.append(route))
     visit("?map=081017&x=4020&z=1423&h=2700#daurada")
-    page.wait_for_function("performance.getEntriesByName('atlas-neighbour').some(e=>e.detail==='080193')")
+    page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.endsWith('land.pack'))")
+    page.wait_for_timeout(650)
+    assert len(held) == 2
+    hidden = page.add_style_tag(content="body>:not(#scene){visibility:hidden!important}")
+    def black_fraction():
+        img = Image.open(BytesIO(page.screenshot(scale="css"))).convert("L")
+        return sum(img.histogram()[:9]) / (img.width * img.height)
+    assert black_fraction() < .001
+    for route in held:
+        route.continue_()
+    for pattern in ["**/cat.pack", "**/080193/current.json"]:
+        page.unroute(pattern)
+    page.wait_for_function("performance.getEntriesByName('atlas-neighbour').some(e=>e.detail==='080193') && window.__ready")
+    hidden.evaluate("node=>node.remove()")
     page.keyboard.press("2")
     page.wait_for_function("location.hash!=='#daurada'")
-    page.mouse.move(300, 300)
-    page.mouse.down()
-    page.mouse.move(24, 300, steps=6)
-    page.mouse.up()
-    wait_map("080193")
+    for _ in range(2):
+        for start,end,town in [(300,24,"080193"),(24,300,"081017")]:
+            page.mouse.move(start, 300)
+            page.mouse.down()
+            page.mouse.move(end, 300, steps=6)
+            page.mouse.up()
+            wait_map(town)
+            page.wait_for_function("window.__ready")
+    assert page.evaluate("performance.getEntriesByName('map-switch').length") == 0
+    assert page.evaluate("performance.getEntriesByName('atlas-neighbour').filter(e=>e.detail==='080193').length") == 1
+    returned = camera()
+    assert returned == dict(x='4020', z='1423', h='2700'), returned
     visit("?map=080193&x=14100&z=11100&h=6400#posta-de-foc")
     page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.includes('towns.bin'))")
     page.wait_for_timeout(1500)
