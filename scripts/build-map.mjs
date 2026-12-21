@@ -20,6 +20,7 @@ import { parseCatastro, parseParcels } from './catastro.mjs';
 import { analyseParcels, parcelFences } from './parcels.mjs';
 import { streetSurfaces, realSurfaces, offsetRing, cleanRing as cleanRingC, asphaltClipper, cleanPoly } from './streets.mjs';
 import { createGen, encodeCmds, angQ, STEP as CSTEP } from '../src/flatgen.js';
+import { clipLine } from './clip-line.mjs';
 import { cmdTiles } from './flattiles.mjs';
 import { building, encodeBld, packBldTile } from '../src/bldgen.js';
 import { createRoofDetail, insetRing, unionPolys, insideRing } from './roofs.mjs';
@@ -1184,10 +1185,18 @@ function pushPoly(outer, inners, color, retry = true) {
 function pushLine(pts, width, color, dash = 0, caps = false, tol = 0.5) {
   const tans = dash ? null : pts.tan;
   pts = simplify(pts, tol);
+  const [cap0, cap1] = Array.isArray(caps) ? caps : [caps, caps];
+  // Reservem els dos codis extrems per detectar la saturació dels paquets antics.
+  for (const part of clipLine(pts, CSTEP / Q, (QMAX - 1 - CSTEP) / Q)) {
+    const first = part[0] === pts[0], last = part.at(-1) === pts.at(-1);
+    emitLine(part, width, color, dash, first && cap0, last && cap1,
+      tans && [first && tans[0], last && tans[1]]);
+  }
+}
+function emitLine(pts, width, color, dash, cap0, cap1, tans) {
   const P = [];
   for (const p of pts) { const q = qi(p); if (!P.length || q[0] !== P[P.length - 1][0] || q[1] !== P[P.length - 1][1]) P.push(q); }
   if (P.length < 2) return;
-  const [cap0, cap1] = Array.isArray(caps) ? caps : [caps, caps];
   const w = Math.round(width * 1000) / 1000, dq = dash ? [Math.round(dash[0] * 1000) / 1000, Math.round(dash[1] * 1000) / 1000] : 0;
   const tq = tans && (tans[0] || tans[1]) ? [tans[0] ? angQ(tans[0]) : null, tans[1] ? angQ(tans[1]) : null] : null;
   const tf = tq && tq.map((a) => (a == null ? null : [Math.cos((a / 4096) * 2 * Math.PI), Math.sin((a / 4096) * 2 * Math.PI)]));

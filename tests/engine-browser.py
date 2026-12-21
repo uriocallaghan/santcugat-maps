@@ -138,6 +138,24 @@ def exercise(browser, url, mobile):
                 assert fraction < .001, (start, step, fraction)
         wait_map("082055")
         page.wait_for_function("window.__ready")
+    # Gelida. Dos mapes veïns projectaven cursos d’aigua sobre dues
+    # vores perpendiculars. El riu de debò passa 16 m al sud de la creu.
+    visit("?map=080919&x=5483&z=2001&h=4200#daurada")
+    page.wait_for_function("""['080667','082080'].every(id =>
+        performance.getEntriesByName('atlas-neighbour').some(e=>e.detail===id)) && window.__ready""")
+    burst("closer", 4)
+    page.wait_for_timeout(800)
+    page.wait_for_function("window.__ready")
+    page.add_style_tag(content="body>:not(#scene){visibility:hidden!important}")
+    img = Image.open(BytesIO(page.screenshot(scale="css"))).convert("RGB")
+    def sand(dx, dz):
+        x = round(img.width / 2 + dx * img.height / 121)
+        y = round(img.height / 2 + dz * img.height / 121)
+        pixels = img.load()
+        return sum(pixels[i, j][0] - pixels[i, j][2] > 45
+                   for i in range(x-3, x+3) for j in range(y-3, y+3))
+    assert min(sand(-8, -2), sand(2, -8), sand(2, -2)) >= 30
+    assert sand(0, 16) <= 5
     assert not errors, errors
     print("OK", "mobile" if mobile else "desktop", flush=True)
     page.close()

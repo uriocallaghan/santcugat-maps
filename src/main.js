@@ -938,6 +938,7 @@ function trimGeometry(source, layers, select) {
 }
 const rivers = createRivers(renderer);
 function addFlatTile(t, { v, idx, flow, triangles }) {
+  if (!idx.length) return; // Peça formada només per línies saturades al marc.
   ev(t.d ? 'flatD' : 'flat');
   const geo = new THREE.BufferGeometry();
   const ib = new THREE.InterleavedBuffer(v, 8);

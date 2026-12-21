@@ -176,6 +176,16 @@ export function decodeCmds(buf, qmax, visit, water) {
   let px = 0, pz = 0, pl = 0;
   const pt = () => { px += C.s(); pz += C.s(); return [(px * STEP) / QX, (pz * STEP) / QX]; };
   const quantized = p => [Math.round(p[0] * QX), Math.round(p[1] * QX)];
+  // El paquet desa coordenades en passos de STEP i satura els punts
+  // exteriors a 0 o QMAX-1. Comparem els enters abans de passar a metres.
+  const edge = Math.floor(qmax / STEP);
+  // El catàleg deixa almenys 200 m fora del terme a cada costat.
+  // Una entrada obliqua a un punt saturat també està deformada. Si tot
+  // el tram queda als 100 m exteriors, el veí en té la geometria original.
+  const margin = Math.min(100 * QX / STEP, edge / 4);
+  const inMargin = (sides, x, z) =>
+    ((sides & 1) && x < margin) || ((sides & 2) && x > edge - margin) ||
+    ((sides & 4) && z < margin) || ((sides & 8) && z > edge - margin);
   const n = H.u();
   for (let k = 0; k < n; k++) {
     const flags = H.u(), ci = H.u(), lvl = (pl += H.s()), t = flags & 3;
@@ -190,12 +200,35 @@ export function decodeCmds(buf, qmax, visit, water) {
       const dash = flags & 32 ? [N.u() / 1000, N.u() / 1000] : 0;
       let tans = null;
       if (flags & 16) { const a = N.u(), b = N.u(); tans = [a ? angD(a - 1) : null, b ? angD(b - 1) : null]; }
-      const m = N.u(), pts = []; for (let q = 0; q < m; q++) pts.push(pt());
-      const river = !dash && water?.includes(ci);
-      g.line(river ? riverPath(pts, w) : pts, w, ci, dash, !!(flags & 4), !!(flags & 8), tans,
-        river ? (flow ??= makeFlow()).line(w, lvl) : null);
-      if (visit) visit({ t, ci, lvl, pts: pts.map(quantized), w, dash,
-        caps: [flags & 4, flags & 8], tans: tans?.map(d => d && angQ(d)) }, out.pos, v0);
+      const m = N.u(), river = !dash && water?.includes(ci);
+      const pts = [];
+      let prev = 0, first = true;
+      function drawPart(last) {
+        if (pts.length < 2) return;
+        const cap0 = first && (flags & 4), cap1 = last && (flags & 8);
+        const dirs = !tans || (first && last) ? tans : [first ? tans[0] : null, last ? tans[1] : null];
+        const start = out.pos.length / 2;
+        g.line(river ? riverPath(pts, w) : pts, w, ci, dash, !!cap0, !!cap1, dirs,
+          river ? (flow ??= makeFlow()).line(w, lvl) : null);
+        if (visit) visit({ t, ci, lvl, pts: pts.map(quantized), w, dash,
+          caps: [cap0, cap1], tans: dirs?.map(d => d && angQ(d)) }, out.pos, start);
+      }
+      for (let q = 0; q < m; q++) {
+        const x = px, z = pz, p = pt();
+        const sides = (px === 0 ? 1 : px === edge ? 2 : 0) | (pz === 0 ? 4 : pz === edge ? 8 : 0);
+        // Dos punts saturats al mateix costat formen una aresta artificial.
+        // Tallem abans de suavitzar i eixamplar perquè ni la malla ni el
+        // corrent uneixin dos trams separats. Conservem els trams que
+        // travessen l’interior i els canals rectes fora del marc.
+        if ((prev && inMargin(prev, px, pz)) || (q && sides && inMargin(sides, x, z))) {
+          drawPart(false);
+          first = false;
+          pts.length = 0;
+        }
+        pts.push(p);
+        prev = sides;
+      }
+      drawPart(true);
     } else {
       const r = N.u() / 1000, seg = N.u(), p = pt();
       g.disc(p, r, ci, seg);
