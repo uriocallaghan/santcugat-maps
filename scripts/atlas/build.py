@@ -30,7 +30,8 @@ COPERNICUS_CREDIT = (
 def compiler_id():
     files = [ROOT / "package-lock.json", ROOT / "scripts/atlas/requirements.txt",
              ROOT / "scripts/atlas/requirements-lidar.txt"]
-    for pattern in ("scripts/*.mjs", "scripts/atlas/*.py", "src/*gen.js", "src/roofdir.js"):
+    for pattern in ("scripts/*.mjs", "scripts/atlas/*.py", "src/*gen.js", "src/roofdir.js",
+                    "src/pools.js", "src/pool-exclusions.json"):
         files.extend(sorted(ROOT.glob(pattern)))
     return hashlib.sha256("".join(map(sha256, files)).encode()).hexdigest()
 
@@ -181,7 +182,8 @@ def compact(source, destination, bundle=False, originals=None, cache=None):
     indexer = ROOT / "scripts/atlas" / ("bundle.mjs" if bundle else "bounds.mjs")
     dependencies = [indexer, ROOT / "package-lock.json", Path(__file__)]
     dependencies.extend(ROOT / "src" / name for name in
-                        ("bldgen.js", "flatgen.js", "roofgen.js", "roofdir.js", "decode.js"))
+                        ("bldgen.js", "flatgen.js", "roofgen.js", "roofdir.js", "decode.js",
+                         "pools.js", "pool-exclusions.json"))
     original = None
     tiles = []
     if bundle:

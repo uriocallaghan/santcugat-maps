@@ -5,6 +5,7 @@
 // triangles amb aquest mateix codi (scripts/roofs.mjs, que les crea, també el fa servir per comptar-los). La resta
 // (aiguavessos de teula, careners, finestres de teulada, antenes…) continua viatjant com a triangles a la mateixa peça.
 // Coordenades: enters de 7,6 mm (QX); alçades: enters de 6 mm (QY). Vèrtex de sortida: el de b_* (12 bytes).
+import { excludedPool } from './pools.js';
 import earcut from 'earcut';
 import { QX, W, R as Rd } from './flatgen.js';
 
@@ -215,7 +216,7 @@ export function encodeRd(cmds) {
   out.set(h, 12); out.set(n, 12 + h.length); out.set(co, 12 + h.length + n.length);
   return out;
 }
-export function decodeRd(u8, o) {
+export function decodeRd(u8, o, pools) {
   const [hl, nl, cl] = new Uint32Array(u8.buffer.slice(u8.byteOffset, u8.byteOffset + 12));
   const H = new Rd(u8.subarray(12, 12 + hl)), N = new Rd(u8.subarray(12 + hl, 12 + hl + nl)), C = new Rd(u8.subarray(12 + hl + nl, 12 + hl + nl + cl));
   let px = 0, pz = 0, py = 0;
@@ -246,7 +247,7 @@ export function decodeRd(u8, o) {
       fence(o, line, Hh, t1, kf & 127, v, top);
     } else if (t === 2) {
       const g = H.u(), r = pts(), inner = pts(), deep = inner.map(() => H.u());
-      pool(o, r, inner, g, deep);
+      if (!excludedPool(pools?.id, r, QX)) pool(o, r, inner, g, deep);
     } else {
       const id = H.u(), p = pt(), sch = PROPS[PROP_IDS[id]][0];
       drawProp(o, id, p, [...sch].map((k) => (k === 'c' || k === 'b' ? H.u() : N.u())));
@@ -261,10 +262,10 @@ export function packRdTile(cmdBytes, meshBytes) {
   return out;
 }
 // malla ja descodificada (amb les direccions de pendent) + ordres → una sola malla (12 bytes per vèrtex)
-export function rdTile(buf, mesh) {
+export function rdTile(buf, mesh, pools) {
   const [, cl] = new Uint32Array(buf, 0, 3);
   const o = { p: [], c: [], i: [] };
-  decodeRd(new Uint8Array(buf, 12, cl), o);
+  decodeRd(new Uint8Array(buf, 12, cl), o, pools);
   const n1 = mesh ? mesh.v.length / 12 : 0, n2 = o.p.length / 3;
   const v = new Uint8Array((n1 + n2) * 12), dv = new DataView(v.buffer);
   if (n1) v.set(mesh.v, 0);

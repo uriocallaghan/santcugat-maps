@@ -627,7 +627,17 @@ async function decode(source, tile) {
   const qmax = Math.ceil((tile.other||source).meta.size / 500) * 65536 - 1;
   const stride = source.blocks.has(tile) || source.roofs.has(tile) ? 12 : 8;
   const water = stride === 8 && !tile.d ? (tile.other || source).water : null;
-  const result = await workerDecode(source, buf, { qmax, stride, water, offset:tile.offset });
+  // La geometria i la paleta encara són locals abans de traslladar la peça veïna.
+  const owner = tile.other || source;
+  const pools = tile.d || source.blocks.has(tile) ? null : (owner.poolInfo ??= {
+    id: owner.meta.atlas?.id,
+    colors: Object.fromEntries(owner.meta.palette.flatMap(([role, tone], i) => {
+      const name = owner.meta.roles[role];
+      if (name === 'poolrim') return [[i, 'rim']];
+      return name === 'pool' ? [[i, tone === 0.78 ? 'base' : 'inset']] : [];
+    })),
+  });
+  const result = await workerDecode(source, buf, { qmax, stride, water, pools, offset:tile.offset });
   source.decodeMs += result.decodeMs;
   return result;
 }

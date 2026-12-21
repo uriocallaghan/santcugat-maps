@@ -1,3 +1,4 @@
+import { excludedPool } from '../src/pools.js';
 import { downhillCorners, partyWalls, railGauge, portWidth } from './urban.mjs';
 import { measurePlanes, measureRoofs } from './lidar.mjs';
 import { packMesh } from './pack-mesh.mjs';
@@ -2269,7 +2270,7 @@ console.log('Marques vials…');
 const cleanRing = (r) => cleanRingC(r);
 // (fora les «piscines» de menys de 3 m² — un punt d'aigua amb un coronament de 90 cm — i les que el cadastre situa
 // damunt la calçada; i on el coronament de 90 cm trepitjaria l'asfalt, es fa més estret)
-const POOLC = POOLS.map((r) => cleanRing(r)).filter((r) => r && r.length > 2 && Math.abs(area(r)) >= 3 && r.filter(onAsphalt).length < r.length / 2);
+const POOLC = POOLS.map((r) => cleanRing(r)).filter((r) => r && r.length > 2 && Math.abs(area(r)) >= 3 && !excludedPool(JOB?.id, r) && r.filter(onAsphalt).length < r.length / 2);
 for (const r of POOLC) {
   const d = [0.9, 0.5, 0.25].find((w) => !offsetRing(r, w).some((e) => e.outer.some(onAsphalt))) || 0.25;
   for (const e of offsetRing(r, d)) pushPoly(e.outer, [...e.holes, r], role('poolrim'));

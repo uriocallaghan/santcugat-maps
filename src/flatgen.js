@@ -7,6 +7,7 @@
 //
 // Coordenades: enters en passos de 500 m / 65536 (7,6 mm), com sempre. Cada vèrtex de sortida fa 8 bytes: x i z dins
 // la peça de 500 m (16 bits), color (paleta), peça de 500 m en x i z, nivell de pintat (0–63).
+import { excludedPool } from './pools.js';
 import { riverPath, makeFlow } from './river-path.js';
 import earcut from 'earcut';
 
@@ -167,7 +168,7 @@ export const isCmdTile = (buf) => buf.byteLength >= 16 && new Uint32Array(buf, 0
 export const angQ = (d) => ((Math.round((Math.atan2(d[1], d[0]) / (2 * Math.PI)) * 4096) % 4096) + 4096) % 4096;
 const angD = (a) => { const t = (a / 4096) * 2 * Math.PI; return [Math.cos(t), Math.sin(t)]; };
 // executa les ordres d'una peça: tornen els vèrtexs de 8 bytes i els índexs, com les peces d'abans
-export function decodeCmds(buf, qmax, visit, water) {
+export function decodeCmds(buf, qmax, visit, water, pools) {
   let flow;
   const [, hl, nl, cl] = new Uint32Array(buf, 0, 4);
   const H = new R(new Uint8Array(buf, 16, hl)), N = new R(new Uint8Array(buf, 16 + hl, nl)), C = new R(new Uint8Array(buf, 16 + hl + nl, cl));
@@ -193,6 +194,8 @@ export function decodeCmds(buf, qmax, visit, water) {
     if (t === T_POLY) {
       const rings = []; const nr = N.u();
       for (let r = 0; r < nr; r++) { const m = N.u(), ring = []; for (let q = 0; q < m; q++) ring.push(pt()); rings.push(ring); }
+      const layer = pools?.colors[ci];
+      if (layer && excludedPool(pools.id, layer === 'rim' ? rings.at(-1) : rings[0], 1, layer === 'inset')) continue;
       g.poly(rings, ci);
       if (visit) visit({ t, ci, lvl, rings: rings.map(r => r.map(quantized)) }, out.pos, v0);
     } else if (t === T_LINE) {
