@@ -79,3 +79,15 @@ Per restaurar les fonts, fes `unzip -q data-raw/Fonts-regionals.zip -d data-raw/
 6. **Publicació pendent.** Projecte Cloudflare Pages `atles-catalunya`. Comprovar els límits vigents del pla gratuït (20.000 fitxers i 25 MiB per fitxer en aquesta prova). Fer una previsualització amb `npx wrangler pages deploy data-raw/rebuilt --project-name atles-catalunya --branch v3-preview`. Comprovar per HTTP els 947 punters, el cercador, els tipus MIME, la memòria cau i els intervals .pack. L’esborrany `public-v3.mjs` requereix indicar `SITE`, adaptar la carpeta a la compilació servida i substituir la lectura de `v3-manifest.json` pel llistat d’assets locals. La web estàtica desa els preferits al navegador i simula els trens. La publicació de producció i la fusió de la PR són passos separats.
 
 Conserva les atribucions de `map.json` en redistribuir les dades. [OpenStreetMap, ODbL](https://www.openstreetmap.org/copyright) · [ICGC, CC BY 4.0](https://www.icgc.cat/) · [Dirección General del Catastro](https://www.catastro.hacienda.gob.es/) · [Copernicus DEM](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM)
+
+## Camins de l'ICGC
+
+`/camins-v1/` (192 fitxers, 10,8 MB) té els 74.259 km de camins i corriols del Referencial Topogràfic Territorial v1 (2024, 1:5.000, CC BY 4.0) que no tenen cap via d'OpenStreetMap a menys de 14 m. Els dibuixa `src/camins.js` com a peces de detall de cada municipi, i `src/camins-celles.json` diu quins blocs existeixen. Si canvien els paquets, cal tornar-los a restar. Si canvia el contingut dels fitxers, cal una carpeta nova (`camins-v2`), perquè la memòria cau és immutable.
+
+```bash
+for k in 0 1 2 3 4 5; do node scripts/atlas/osm-linies.mjs dist data-raw/camins $k 6 & done; wait
+.venv/bin/python scripts/atlas/camins.py data-raw/camins/icgc.npz data-raw/camins data-raw/camins/tot
+cp data-raw/camins/tot/*.bin dist/camins-v1/
+```
+
+`icgc.npz` surt de la capa `_35_transports_l` del [GeoPackage](https://datacloud.icgc.cat/datacloud/topografia-territorial/gpkg/topografia-territorial-v1r0-2024.zip) (10,7 GB descomprimit). Per no superar els 20.000 fitxers de Pages, `dist/data/` ja només porta les versions `.bin.gz`. Les originals continuen a `public/data/`.

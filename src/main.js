@@ -1,6 +1,7 @@
 import { fitsWindow } from './town-window.js';
 import { regionCache } from './region-cache.js';
 import {goal,input,clampView,pointers,zoomAnim,stepZoom,rebase,world,home,maxH} from './controls.js';
+import { isTracks } from './camins.js';
 import {copyProgram,extendSurface,linkTiles,padTexture,mergePalette} from './neighbours.js';
 import {HOME,homeView} from './home-view.js';
 import {region,openRegion,isRegion,targetId,anticipateRegion,cancelRegionPreview,isMedium} from './region.js';
@@ -732,8 +733,9 @@ async function prepare(source, url, follow = false) {
   }
   const withRoofs = follow && roofOn && start.h < roofH() * 1.08;
   const withDetail = start.h < detailHeight() * (follow && detailShown ? 1.08 : 1);
-  const tiles = visible(withRoofs ? (withDetail ? source.withRoofs : source.baseWithRoofs)
-    : (withDetail ? source.withDetail : source.base));
+  // En entrar, els camins de l'ICGC arriben després: són un fitxer a part i no han de retardar el mapa.
+  const tiles = visible((withRoofs ? (withDetail ? source.withRoofs : source.baseWithRoofs)
+    : (withDetail ? source.withDetail : source.base)).filter(t => follow || !isTracks(t.f)));
   // Descodifiquem mentre es baixen les textures. Les cobertes fines es demanen en apropar-se.
   async function firstTiles() {
     const meshes = [];

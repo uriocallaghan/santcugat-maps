@@ -1,4 +1,6 @@
 import { startPack } from './start-pack.js';
+import { withTracks, isTracks, tracksUrl, trackCommands } from './camins.js';
+import { encodeCmds } from './flatgen.js';
 export const atlasRoot = (import.meta.env?.VITE_ATLAS_URL || '/atlas').replace(/\/$/, '');
 const dataVersion = typeof __DATA_V__ !== 'undefined' ? __DATA_V__ : 'dev';
 
@@ -100,6 +102,7 @@ export async function openMap(id, controller = new AbortController(), request, c
   }
   meta ??= await retry(async () => (await checked(url('map.json'), options)).json(), signal);
   if (id !== null && (meta.atlas?.schema !== 1 || meta.atlas.id !== id)) throw new Error('Paquet incompatible');
+  if (id !== null) meta = withTracks(meta);
 
   // Una sola descàrrega compartida per les peces simultànies del mateix grup.
   // Cada worker rep una còpia independent del seu interval descomprimit.
@@ -149,7 +152,30 @@ export async function openMap(id, controller = new AbortController(), request, c
     return decompress(buffer.slice(start, start + length));
   }
 
+  // Els camins de l'ICGC són comuns a tots els municipis. Si no arriben, el mapa es dibuixa igualment sense.
+  async function tracks(name) {
+    const key = tracksUrl(name);
+    let data = resident.get(key);
+    if (data) remember(key, data);
+    else {
+      if (!groups.has(key)) groups.set(key, retry(async () => {
+        const response = await checked(key, { signal, cache: 'force-cache' });
+        const buffer = await inflate(await response.arrayBuffer());
+        remember(key, buffer);
+        return buffer;
+      }, signal).finally(() => groups.delete(key)));
+      data = await groups.get(key);
+    }
+    signal.throwIfAborted();
+    return trackCommands(data, name, meta);
+  }
+
   async function binary(name, pack) {
+    if (isTracks(name)) return tracks(name).catch((error) => {
+      if (signal.aborted) throw error;
+      console.warn('Camins', name, error);
+      return encodeCmds([]).slice().buffer;
+    });
     const entry = initial?.parts?.get(name);
     if (entry) {
       initial.parts.delete(name);
