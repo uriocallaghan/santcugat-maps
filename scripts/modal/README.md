@@ -1,5 +1,8 @@
 # Regeneració dels 947 municipis
 
+Els volums de Modal i les carpetes de `data-raw/` citades aquí es van esborrar el 22 de desembre de 2026, un cop
+publicat el resultat. `region.py` i `lidar_region.py` tornen a crear els volums des de la release i l’ICGC.
+
 Cal treballar des de l’arrel amb Node, npm ci, Python amb les dependències de
 `scripts/atlas/requirements-visual.txt` i el client de Modal autenticat. Abans
 de repetir el lot, revisa `modal billing summary`. Un límit de contenidors

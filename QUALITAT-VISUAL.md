@@ -1,4 +1,6 @@
 # 40 millores visuals per a l’Atles de Catalunya
+
+Els registres, captures i ZIP de `data-raw/` que se citen en aquest document es van esborrar el 22 de desembre de 2026. Les mesures són l’històric.
 ## Catalunya · 19 de desembre · 12047655
 
 [Producció](https://atles-catalunya.pages.dev/) · [Versió comprovada](https://12047655.atles-catalunya.pages.dev/)
@@ -204,7 +206,7 @@ El visor cobreix els pous de llum de fins a 64 m² amb una extensió màxima de 
 
 La verificació dels 947 municipis troba canvis en 132.699 volums de 887 municipis i una reducció total de 4.761.118 triangles. S’han repetit les 252 captures, els controls d’opacitat i el desplaçament. En 32 obertures a Chrome amb pantalla mòbil emulada a Barcelona, Sabadell, Terrassa i Sant Cugat, la mitjana a 2× passa de 1.772 a 1.765 ms i a 3× es manté en 1.771 ms arrodonits. El codi del treballador creix 1.808 bytes abans de comprimir.
 
-[Paquet amb els terrats actualitzats](data-raw/Atles-LiDAR-947-terrats.zip)
+El paquet amb els terrats actualitzats és el que serveix la web publicada.
 
 ## LiDAR als 947 municipis
 
@@ -257,7 +259,7 @@ Ara a Barcelona durant el recorregut amb zoom i arrossegaments, medianes de quat
 
 El primer candidat de Sabadell amb 13 peticions era més lent. S’ha tornat a dividir la geometria, s’han refet les proves amb 11 peticions i s’han substituït les mesures del candidat descartat a la taula. El registre inicial es conserva a `data-raw/lidar947/perf.md`. Es manté la mostra d’Alella de 2.341 ms. Les medianes de Sabadell pugen 2,5 i 6,5 ms. Barcelona i Agramunt també registren increments de 5 i 3 ms a 2×. Són mesures locals amb emulació de pantalla i xarxa. No garanteixen els temps en un dispositiu físic.
 
-[Verificació per municipi](data-raw/Verificacio-LiDAR-947.csv) · [Paquet del visor](data-raw/Atles-LiDAR-947.zip) · [Reproducció del procés](scripts/modal/README.md)
+[Reproducció del procés](scripts/modal/README.md)
 
 ## Regeneració prèvia al LiDAR regional
 

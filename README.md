@@ -10,7 +10,7 @@ npm run build        # web estàtica a dist/
 
 ## Atles municipal
 
-**[Continuar la feina amb Astra o ChatGPT](CONTINUAR.md)** · [Descarregar els 947 mapes, les fonts i les proves](https://github.com/uriocallaghan/santcugat-maps/releases/tag/atles-v3-rc1)
+**[Continuar la feina](CONTINUAR.md)** · [Descarregar les fonts per regenerar els mapes](https://github.com/uriocallaghan/santcugat-maps/releases/tag/atles-v3-rc1)
 
 El mateix generador produeix un paquet estàtic per territori. El visor obre el mapa original a `/` i resol cada paquet amb `/?map=<id>`, per exemple `/?map=170947#maqueta`. Els estils, els shaders, les cobertes, la geometria de carrers i la simulació viària són compartits.
 
