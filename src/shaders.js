@@ -725,6 +725,11 @@ void main() {
     vec3 g = mix(groundSample(vP).rgb, uUnder, textureLod(uFx, uvOf(vP), 1.6).r * .5 * uGrain);
     c = mix(c, g, vFade * .85);
   }
+  if (vRole > .5 && vRole < 2.5) {
+    // corriols i pistes: de lluny, una línia clara que es llegeix sobre qualsevol sòl; de prop, terra trepitjada a clapes
+    float near = smoothstep(.9, .3, uPx) * uGrain;
+    if (near > 0.) c = mix(c, groundSample(vP).rgb, near * (.25 + .4 * vnoise(vP * .22) * vnoise(vP * .9 + 7.)));
+  }
   float ao = 1. - uAO * .85 * smoothstep(.02, .55, fx.b);
   float hs = mix(1., .15 + 1.3 * fx.g + .08 * (1. - smoothstep(.05, .46, fx.g)), uHill);
   float ndl = uSun.y;

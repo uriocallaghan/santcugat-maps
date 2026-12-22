@@ -25,7 +25,9 @@ export default {
     track: '#cf8d72',
     water: '#5e8f9a'
   },
-  roles: { pool: '#3f9cab', poolrim: '#e6dccb' },
+  // camins de terra trepitjada: més clars que qualsevol sòl (base, camps, terra nua). Si s'hi assemblen, desapareixen
+  // fora del bosc i les cases de pagès queden soltes al mig del camp
+  roles: { pool: '#3f9cab', poolrim: '#e6dccb', track: '#f6e8cb', path: '#f1e1c0', footway: '#f3e9d6' },
   roof: ['#cfa688', '#e2cdb8', '#e9dfcf', '#d8d6d2', '#ece3d6'],
   post: { exposure: 1.3, contrast: 0.26, sat: 1.0, tint: '#fff6ea', vignette: 0.25, glow: 0.35 },
 };
