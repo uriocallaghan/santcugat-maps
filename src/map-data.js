@@ -159,7 +159,8 @@ export async function openMap(id, controller = new AbortController(), request, c
     if (data) remember(key, data);
     else {
       if (!groups.has(key)) groups.set(key, retry(async () => {
-        const response = await checked(key, { signal, cache: 'force-cache' });
+        // Sense force-cache: durant un desplegament pot arribar l'HTML de reserva, i no s'ha de reaprofitar.
+        const response = await checked(key, { signal });
         const buffer = await inflate(await response.arrayBuffer());
         remember(key, buffer);
         return buffer;
