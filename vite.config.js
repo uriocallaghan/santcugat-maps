@@ -10,8 +10,19 @@ const V = Date.now().toString(36);
 const swSource = (precache) => `const V = ${JSON.stringify(V)};
 const SHELL = 'shell-' + V, DATA = 'data-' + V, RT = 'rt-v1';
 const PRECACHE = ${JSON.stringify(precache)};
+// Mentre es publica una versió, un fitxer que encara no ha arribat al servidor es respon amb la portada, amb estat 200 i
+// un any de memòria cau. Ni es desa ni es fa servir: es torna a demanar saltant-se la memòria cau.
+const good = (url, r) => r.ok && !(/\\/(assets|data)\\//.test(url) && (r.headers.get('content-type') || '').includes('text/html'));
+const load = async (req) => {
+  const url = req.url || req, r = await fetch(req);
+  return good(url, r) ? r : fetch(url, { cache: 'reload' });
+};
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(PRECACHE)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(SHELL).then((c) => Promise.all(PRECACHE.map(async (path) => {
+    const r = await load(path);
+    if (!good(path, r)) throw Error(r.status + ' ' + path);
+    await c.put(path, r);
+  }))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL && k !== DATA && k !== RT).map((k) => caches.delete(k))))
@@ -19,9 +30,9 @@ self.addEventListener('activate', (e) => {
 });
 const cacheFirst = async (req, name) => {
   const hit = await caches.match(req, { ignoreVary: true });
-  if (hit) return hit;
-  const r = await fetch(req);
-  if (r.ok) (await caches.open(name)).put(req, r.clone());
+  if (hit && good(req.url, hit)) return hit;
+  const r = await load(req);
+  if (good(req.url, r)) (await caches.open(name)).put(req, r.clone());
   return r;
 };
 const staleWhileRevalidate = async (req) => {
@@ -87,6 +98,7 @@ export default defineConfig(({ mode }) => ({
               }
               const placePath =`);
           }
+          html = html.replace(/\[(['"`])__APP_FILES__\1\]/, () => JSON.stringify(Object.keys(ctx.bundle || {}).filter(f => /^assets\/.*\.js$/.test(f)).map(f => '/' + f)));
           html = html.replace('/src/opening/', '/opening/centre/');
           html = html.replace('</title>', '</title><link rel="modulepreload" crossorigin fetchpriority="high" href="' + entry + '">');
           html = html.replace('<script type="module" crossorigin src=', '<script type="module" fetchpriority="high" crossorigin src=');

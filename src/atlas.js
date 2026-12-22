@@ -50,4 +50,7 @@ if (overview) {
     performance.mark('map-controls');
   }
 }
-import('./main.js');
+import('./main.js').catch((error) => {
+  window.__recover?.();
+  throw error;
+});

@@ -7,7 +7,8 @@ import { runInNewContext } from 'node:vm';
 import { viewList } from '../scripts/atlas/views.mjs';
 
 function loader(wide, opening, saveData=false) {
-  const source = readFileSync(new URL('../index.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0];
+  const source = readFileSync(new URL('../index.html',import.meta.url),'utf8')
+    .split('<script>').map(part=>part.split('</script>')[0]).find(part=>part.includes('/* START_CONFIG */'));
   const config = {wide,opening,base:'/first',revision:'1234',views:[{id:'region-42',key:'center',x:10,z:20,h:900}]};
   const calls=[];
   const window={Image:class {},navigator:{connection:{saveData}},innerWidth:390,innerHeight:844,AbortController,ReadableStream,DecompressionStream,

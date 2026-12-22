@@ -32,6 +32,29 @@
     <meta name="twitter:image" content="https://catalunya.uriocallaghan.com/og-image.jpg" />
     <meta name="twitter:image:alt" content="Vista zenital de Barcelona, amb les illes de l’Eixample i els carrers del centre, al mapa 3D de l’Atles de Catalunya." />
     <script>
+      // Qui obre la pàgina mentre es publica pot rebre la portada (200, un any de memòria cau) en lloc d'un mòdul: el visor
+      // li quedava espatllat encara que recarregués. Es tornen a baixar els fitxers dolents i es torna a obrir la pàgina.
+      window.__recover = async () => {
+        if (window.__recovering) return;
+        window.__recovering = true;
+        const bad = r => !r.ok || (r.headers.get('content-type') || '').includes('text/html');
+        let broken = false;
+        for (const file of ['__APP_FILES__']) {
+          for (let i = 0; i < 12; i++) {
+            const r = await fetch(file, { cache: i ? 'reload' : 'default' }).catch(() => null);
+            if (r && !bad(r)) break;
+            broken = true;
+            if (i) await new Promise(resolve => setTimeout(resolve, 500 * i));
+          }
+        }
+        let tries = 3;
+        try { tries = +sessionStorage.getItem('recover') || 0; sessionStorage.setItem('recover', tries + 1); } catch {}
+        if (broken && tries < 3) location.reload();
+      };
+      addEventListener('error', e => { if (e.target?.tagName === 'SCRIPT') window.__recover(); }, true);
+      addEventListener('atlas-ready', () => { try { sessionStorage.removeItem('recover'); } catch {} }, { once: true });
+    </script>
+    <script>
       const query = new URLSearchParams(location.search);
       const landing = location.pathname === '/' && !['map','x','z','h','original'].some(k => query.has(k));
       const mapId = landing ? '082055' : query.get('map');
