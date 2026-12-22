@@ -172,7 +172,7 @@
          encara que el fil principal estigui ocupat descomprimint i compilant) */
       #loader { position: fixed; inset: 0; z-index: 50; overflow: hidden; color: #1b1a17; font: 400 13px/1.4 Inter, system-ui, -apple-system, sans-serif; transition: opacity .26s ease, visibility 0s linear .26s; }
       #loader .lt-bg { position: absolute; inset: 0; background: #f2f0ea; }
-      #loader.country { pointer-events:none; z-index:1; transition:none; }
+      #loader.country { pointer-events:none; z-index:1; }
       #loader.country .lt-bg { background:black; }
       #loader.country .lt-bg img { position:absolute; left:50%; top:50%; width:auto; height:100vh; height:100lvh; max-width:none; transform:translate(-50%,-50%) scale(1.25); }
       #loader.country > :not(.lt-bg) { display:none; }
@@ -184,7 +184,10 @@
       #loader.show-map .lt-msg:empty { display:block; }
       #loader.show-map .lt-msg:empty::after { content:'Carregant el mapa'; }
       .ready #loader.show-map { transition:opacity .13s ease, visibility 0s linear .13s; }
-      .ready #loader { opacity: 0; visibility: hidden; pointer-events: none; }
+      .ready #loader { opacity: 0; visibility: hidden; pointer-events: none; z-index: 1; }
+      /* la captura es queda sobre el mapa, que ja respon, fins que els municipis del voltant també hi són */
+      .ready.settling #loader { opacity: 1; visibility: visible; z-index: 1; }
+      .ready.settling #loader > :not(.lt-bg) { display: none; }
       #loader .lt-c { position: absolute; left: 50%; top: 50%; width: min(290px, 70vw); transform: translate(-50%, -54%); }
       #loader .lt-map { position: relative; aspect-ratio: 39 / 42; }
       #loader .lt-map::before { content: ''; position: absolute; inset: -12px; opacity: .14; background-image: linear-gradient(90deg, #1b1a17 1px, transparent 1px), linear-gradient(#1b1a17 1px, transparent 1px); background-size: calc((100% - 24px) * 7.142857 / 39) calc((100% - 24px) * 7.142857 / 42); background-position: 12px 12px; }

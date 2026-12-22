@@ -16,7 +16,7 @@ import { cloudGLSL, groundVert, groundFrag, groundPreInfoFrag, treesFrag, flatVe
 
 import { redChannel, supportsRedBitmap } from './red-channel.js';
 import { tileQueue } from './tile-queue.js';
-import { batchBuildings } from './building-batches.js';
+import { batchBuildings, visibleRange } from './building-batches.js';
 import { openMap } from './map-data.js';
 import { createShore } from './shore.js';
 import { seesSea, loadCoast, paintSea } from './mar.js';
@@ -103,7 +103,12 @@ let panGen = 0;
 // memòria cau del desplaçament (que ha de ser exacta) ja no hi casa; la del zoom (aproximada) sí que es pot fer servir
 let latGen = 0;
 let shadowGrow = 1; // marge extra de la caixa del sol mentre es fa zoom (la còpia del zoom en surt una mica)
-const touch = () => { dirty = true; panGen++; };
+// Tot canvi de contingut (peces que arriben, detall que s'encén, estil, resolució) es fon amb la imatge anterior dins la
+// passada antiparpelleig: cap element apareix ni desapareix de cop. FADE_TAU: constant de temps; FADE_MS: quan ja no es veu.
+const FADE_TAU = 90, FADE_MS = 460;
+let fadeUntil = 0;
+const fadeIn = () => { fadeUntil = performance.now() + FADE_MS; };
+const touch = () => { dirty = true; panGen++; fadeIn(); };
 // (diagnosi: window.__ev = [] recull què es fa a cada fotograma, per trobar els fotogrames lents; scripts/bench-session.mjs)
 const ev = (k) => { if (window.__ev) window.__ev.push(k); };
 
@@ -793,7 +798,7 @@ async function prepare(source, url, follow = false) {
     };
     const late = Symbol(), rings = await Promise.race([sea, new Promise((r) => setTimeout(r, 400, late))]);
     if (rings !== late) fill(rings);
-    else sea.then((r) => { if (fill(r) && source === active) { post.uniforms.uSea.value = 1; post.resetHistory(); touch(); } });
+    else sea.then((r) => { if (fill(r) && source === active) { post.uniforms.uSea.value = 1; touch(); } });
   }
   source.signal.throwIfAborted();
   return { cover, fx, mask, meshes, start, pad, withRoofs, withDetail };
@@ -1040,18 +1045,20 @@ function roofLod() {
     if (select(active.roofs).some(tile => !active.resident.has(tile))) return;
   }
   roofOn = on;
-  post.resetHistory();
   touch();
   ev('roofLod');
   for (const g of roofLayer) g.visible = on;
-  shadowDirty = true;
+  // En encendre-les només s'afegeixen al mapa d'ombres; en treure-les sí que s'ha de refer.
+  if (on) newCasters.push(...roofLayer[1].children); else shadowDirty = true;
 }
 // puja la geometria a la GPU (i compila el programa si cal) en una textura d'1 px, fora de la vista: així el primer
 // fotograma que la mostra no s'atura
+let warming = false;
 const warmRT = new THREE.WebGLRenderTarget(1, 1), warmScene = new THREE.Scene();
 function warm(...meshes) {
   const prevRT = renderer.getRenderTarget();
   renderer.setRenderTarget(warmRT);
+  warming = true;
   for (const m of meshes) {
     const parent = m.parent, fc = m.frustumCulled;
     warmScene.add(m); m.frustumCulled = false;
@@ -1062,11 +1069,23 @@ function warm(...meshes) {
     m.geometry.setDrawRange(start, count);
     m.frustumCulled = fc; parent.add(m);
   }
+  warming = false;
   renderer.setRenderTarget(prevRT);
 }
 // un sol material per a tots els volums (abans un per peça: el mateix programa, però en canviar de peça three tornava
 // a passar per tots els uniforms compartits, uns 90, a cada peça i a cada passada)
 const buildMat = new THREE.ShaderMaterial({ vertexShader: buildVert, fragmentShader: buildFrag, uniforms: shared, side: THREE.DoubleSide });
+// Un grup de peces pot fer més d'un quilòmetre: de prop s'enviaven a la GPU centenars de milers de triangles de fora de
+// la pantalla. Les ombres sí que els necessiten: el tram es restaura després de cada dibuix.
+function trimToView(mesh, ranges) {
+  const geo = mesh.geometry;
+  mesh.onBeforeRender = () => {
+    if (warming) return;
+    const hh = halfH * view.h + 3, hw = halfH * view.h * camera.aspect + 3;
+    geo.setDrawRange(...(visibleRange(ranges, view.x - hw, view.z - hh, view.x + hw, view.z + hh) ?? [0, 0]));
+  };
+  mesh.onAfterRender = () => { if (!warming) geo.setDrawRange(0, Infinity); };
+}
 function addChunk(ch, { v, idx }, roof = false) {
   ev(roof ? 'roofChunk' : 'chunk');
   const geo = new THREE.BufferGeometry();
@@ -1082,6 +1101,8 @@ function addChunk(ch, { v, idx }, roof = false) {
   mesh.renderOrder = -1; // primer els volums: omplen la profunditat
   const d = new THREE.Mesh(geo, depthMat);
   const im = new THREE.Mesh(geo, buildInfoMat);
+  const ranges = ch.ranges ?? (ch.bounds && [{ bounds: ch.bounds, start: 0, end: idx.length }]);
+  if (ranges) { trimToView(mesh, ranges); trimToView(im, ranges); }
   im.renderOrder = -1; // (es retalla a la vista com les altres: abans la passada d'informació dibuixava sempre les 21 peces)
   enqueue(ch, v.byteLength + idx.byteLength, () => {
     retain(ch, v.byteLength + idx.byteLength, mesh, d, im);
@@ -1168,7 +1189,6 @@ function expandTerrain(source, now, force = false) {
       nextCover?.dispose();
     }
     previous.dispose();
-    post.resetHistory();
     touch();
   }).catch(error => {
     if (source.signal.aborted) return;
@@ -1262,7 +1282,7 @@ async function linkTown(source,id) {
     links.add(id);
     linkFailures.delete(id);
     performance.mark('atlas-neighbour',{detail:id});
-    post.resetHistory(); touch();
+    touch();
   } catch(error) {
     if(!source.signal.aborted)console.warn('Municipi adjacent',id,error);
     linkFailures.set(id,performance.now()+3000);
@@ -1488,6 +1508,7 @@ function updateShadow() {
   if (full) {
     // contingut nou o una altra escala: la memòria cau del pla ja no hi coincideix
     if (shadowDirty) panGen++; else if (SU !== lastShadow.SU || SV !== lastShadow.SV) latGen++;
+    fadeIn(); // una altra graella d'ombres: la nitidesa canvia una mica
     sWin.i0 = Math.floor((ni0 + ni1) / 2) - SM / 2; sWin.j0 = Math.floor((nj0 + nj1) / 2) - SM / 2; sWin.ok = true;
     ev(shadowDirty ? 'shadowFullDirty' : 'shadowFullScale');
     shadowPaint(sWin.i0, sWin.i0 + SM, sWin.j0, sWin.j0 + SM, tu, tv);
@@ -1795,14 +1816,27 @@ function adaptResolution(now, measure) {
   // lent, i la resolució baixava i pujava sense motiu (i cada canvi tornava a crear totes les textures de render: un salt).
   const prevTick = tk.cur === now ? tk.prev : tk.cur;
   if (!measure || !prevTick || lastDraw !== prevTick) return;
-  perf.ema = perf.ema * 0.9 + Math.min(now - prevTick, 100) * 0.1;
+  perf.ema = perf.ema * 0.9 + Math.min(now - prevTick, 60) * 0.1;
   if (++perf.n < 24 || now - perf.changed < 1200) return;
   // esglaons fixos (0,82^k): pujar i baixar torna sempre a les mateixes mides, que ja són a la memòria de post.js
   let next = resScale;
   if (perf.ema > 34 && resScale > MIN_SCALE) next = Math.max(MIN_SCALE, resScale * 0.82);
-  else if (perf.ema < 20 && resScale < 1) next = Math.min(1, resScale / 0.82);
+  else if (perf.ema < 18 && resScale < 1) next = Math.min(1, resScale / 0.82);
+  proposeRes(now, next);
+}
+// Si pujar la resolució ja ha obligat a tornar-la a baixar, l'aparell no hi arriba: abans pujava i baixava sense parar i
+// la nitidesa canviava a cada gest. Cada intent fallit allarga l'espera fins al següent.
+const resTry = { up: -1e9, wait: 15000, until: 0 };
+function proposeRes(now, next) {
   if (Math.abs(next - 1) < 0.01) next = 1;
-  if (next === resScale) return;
+  if (Math.abs(next - resScale) < 0.01) { resPending = 0; return; }
+  if (next > resScale) {
+    if (now < resTry.until) return;
+    resTry.up = now;
+  } else if (now - resTry.up < 30000) {
+    resTry.wait = Math.min(600000, resTry.wait * 4);
+    resTry.until = now + resTry.wait;
+  }
   // es canvia quan el mapa queda quiet: tornar a crear les textures de render a mig gest era un salt de mig segon
   resPending = next; perf.changed = now; perf.n = 0;
 }
@@ -1840,9 +1874,7 @@ function adaptMobile(now, measure) {
   if (now - perf.changed < 1100) return;
   const next = mob.mean > 23 ? Math.max(MIN_SCALE, resScale * .82)
     : mob.mean < 18 ? Math.min(1, resScale / .82) : resScale;
-  if (Math.abs(next - resScale) < .01) return;
-  resPending = next;
-  perf.changed = now;
+  proposeRes(now, next);
 }
 // ?hud: resolució i temps reals (per provar-ho al telèfon)
 if (new URLSearchParams(location.search).has('hud')) {
@@ -1851,7 +1883,12 @@ if (new URLSearchParams(location.search).has('hud')) {
   document.body.append(el);
   setInterval(() => { renderer.getDrawingBufferSize(b); el.textContent = `${dpr.toFixed(2)}× (pantalla ${devicePixelRatio}×) · ${b.x}×${b.y}\nmovent ${mob.mean.toFixed(1)} ms`; }, 500);
 }
+// El teclat del mòbil i la barra d'adreces disparen «resize» sense canviar el llenç: refer-ho tot era una pantallada.
+let sized = [VW(), VH(), devicePixelRatio].join();
 function applySize() {
+  const size = [VW(), VH(), devicePixelRatio].join();
+  if (size === sized) return;
+  sized = size;
   camera.aspect = VW() / VH();
   dpr = pickDpr();
   renderer.setPixelRatio(dpr);
@@ -1927,7 +1964,7 @@ function frameInner(now) {
   moving = busy;
   clampView(goal);
   // mentre es toca el mapa, les animacions s'aturen: la capa plana desada i la que es dibuixa de nou casen exactament
-  if (!busy && settle === 0) simT += dt; // (i fins que la imatge s'ha assentat)
+  if (!busy && settle === 0 && now >= fadeUntil) simT += dt; // (i fins que la imatge s'ha assentat)
   const t = simT / 1000;
   // sense balanceig d'helicòpter: la vista és exactament l'objectiu (imatge quieta, nítida i sense despesa en repòs)
   view.x = goal.x; view.z = goal.z; view.h = goal.h;
@@ -1950,6 +1987,7 @@ function frameInner(now) {
   let force = false;
   if (busy) settle = 14; else if (dirty && settle < 8) settle = 8;
   if (!busy && settle > 0) { settle--; force = true; }
+  if (now < fadeUntil && post.hasFinal) force = true; // la fosa ha d'acabar, també amb el dit quiet a la pantalla
   const dirtyNow = dirty || force; // canvi real (càrrega, estil, mida)
   if (force) dirty = true;
   const moved = view.x !== prev.x || view.z !== prev.z || view.h !== prev.h;
@@ -1974,6 +2012,7 @@ function frameInner(now) {
   if (!busy && !dirtyNow && !moved && now - lastDraw < idleEvery) { carsIdle(); return; }
   adaptResolution(now, busy);
   ev('draw');
+  const fade = now < fadeUntil ? Math.exp(-Math.max(4, Math.min(25, now - lastDraw)) / FADE_TAU) : 0;
   lastDraw = now;
   prev.x = view.x; prev.z = view.z; prev.h = view.h; dirty = false; perf.drew = true;
   if (!busy) pan.ok = false; // en repòs els núvols avancen: la propera arrossegada torna a començar la memòria cau
@@ -2076,7 +2115,7 @@ function frameInner(now) {
   camZ.set(camera.near, camera.far, view.h);
   const withCars = carsVisible() && traffic.ready;
   post.uniforms.uGrainPx.value = Math.max(1, renderer.domElement.height / VH());
-  post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA, !withCars); // antiparpelleig sempre (amb reprojecció): la imatge és la mateixa quieta o en moviment
+  post.render(STYLES[current].mode, view, halfH * view.h * camera.aspect, halfH * view.h, t, camZ, STYLES[current].ssao, TAA, !withCars, fade, !busy && !moved && !st.animate); // antiparpelleig sempre (amb reprojecció): la imatge és la mateixa quieta o en moviment
   if (waterShown && !withCars) drawWater(now);
   if (withCars) carsFrame(now, false, true); // (també mentre es mou el mapa: els cotxes no s'aturen; la imatge la posa a la pantalla carsFrame)
 }
@@ -2242,7 +2281,6 @@ function applyStyle(i) {
   thLast.x = NaN; // les capçades depenen de l'estil (escala, pins)
   post.bakeRelief(needsRelief(st)); // horitzó del relleu per a aquest sol
   touch();
-  post.resetHistory();
   if (!running || previousStyle !== current) prewarmStyles();
 }
 // Les passades finals dels dos estils veïns es compilen quan el navegador no té feina: en passar d'estil amb les
@@ -2608,6 +2646,10 @@ input.reset = push => {
 renderer.setAnimationLoop(frame);
 // El primer fotograma ja té ombres. L'antiparpelleig convergeix durant l'esvaïment.
 await new Promise(requestAnimationFrame);
+// La primera vista pot tocar municipis que encara s'estan baixant: es veien uns quadrats grossos i, al cap d'un segon, el
+// detall. Si hi ha captura al davant, s'hi queda fins que hi són tots, fins al primer gest o com a molt 2,5 s.
+const poster = document.querySelector('#loader.country .lt-bg img, #loader.show-map .lt-bg img');
+if (poster) document.body.classList.add('settling');
 document.body.classList.add('ready');
 performance.mark('map-ready', {detail: world()});
 running = true;
@@ -2621,9 +2663,24 @@ addEventListener('popstate', e => {
 });
 document.querySelector('meta[name="theme-color"]')?.setAttribute('content', BG_HEX);
 // es treu del DOM un cop esvaït: a Safari d'iOS 26 un fixed invisible encara tenyia les barres del seu color de fons
-setTimeout(() => document.getElementById('loader')?.remove(), 310);
+{
+  const since = performance.now(), gestures = ['pointerdown', 'wheel', 'keydown'];
+  let touched = false;
+  const onGesture = () => { touched = true; }; // també als botons: un canvi d'estil s'ha de veure de seguida
+  for (const g of gestures) addEventListener(g, onGesture, { capture: true, passive: true });
+  const reveal = () => {
+    const now = performance.now();
+    if (poster && !touched && !(window.__ready && now >= fadeUntil) && now - since < 2500) return requestAnimationFrame(reveal);
+    for (const g of gestures) removeEventListener(g, onGesture, { capture: true });
+    document.body.classList.remove('settling');
+    performance.mark('map-revealed');
+    setTimeout(() => document.getElementById('loader')?.remove(), 310);
+  };
+  requestAnimationFrame(reveal);
+}
 // (el programa dels vehicles, compilat ara que la pantalla de càrrega ja no hi és i no hi ha res a fer)
 if (!separateInfo) whenIdle(() => renderer.compile(infoScene, camera));
+whenIdle(() => post.warm());
 if (carsWanted && !quiet) whenIdle(loadTraffic);
 
 // El mapa anterior continua visible mentre es prepara la primera vista del següent.
@@ -2805,6 +2862,9 @@ async function navigate(url, push, permanent = url, follow=false) {
 }
 
 function activate(source, next, style, follow=false) {
+  const from = active.meta.bbox, to = source.meta.bbox;
+  if (follow) post.shiftHistory(from.minE - to.minE, to.maxN - from.maxN);
+  else post.dissolve();
   const keep=active.id==='cat' || (active.regional && recent.keep(active, cover, mask, fx));
   if(!keep)active.controller.abort();
   closeCompare();
@@ -2899,4 +2959,4 @@ function bench(n = 30, full = false) {
   for (let i = 0; i < n; i++) go();
   return (performance.now() - t0) / n;
 }
-if (import.meta.env.DEV) window.__app = { rivers, drawWater, navigate, get active() { return active; }, bench, cur: () => current, touch, setCarsQuiet(q) { carsQuiet = q; }, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, get traffic() { return traffic; } };
+if (import.meta.env.DEV || import.meta.env.VITE_DEBUG) window.__app = { rivers, drawWater, navigate, get active() { return active; }, bench, cur: () => current, touch, setCarsQuiet(q) { carsQuiet = q; }, THREE, renderer, view, goal, camera, scene, shared, buildings, frame, applyStyle, post, STYLES, treeHScene, infoScene, pan, zc, OPT, infoOrder, shadowPaint, sWin, shadowScene, lightCam, SM, setTime(ms) { simT = ms; lastSceneKey = ""; }, get panGen() { return panGen; }, get traffic() { return traffic; } };

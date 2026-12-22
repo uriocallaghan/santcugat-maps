@@ -588,18 +588,18 @@ void main() {
   uniforms.tDetail.value = detailRT.texture;
   // antiparpelleig temporal: cada fotograma es barreja amb l'anterior reprojectat al món (la càmera només es desplaça
   // i fa zoom), limitat al rang de colors del veïnat del píxel perquè no deixi rastres. Treu el centelleig del balanceig.
-  const taaU = { uCamZ: uniforms.uCamZ, tCur: { value: null }, tHist: { value: null }, uView: uniforms.uView, uViewPrev: { value: new THREE.Vector4() }, uRes: uniforms.uRes, uBlend: { value: 0 } };
+  const taaU = { uCamZ: uniforms.uCamZ, tCur: { value: null }, tHist: { value: null }, uView: uniforms.uView, uViewPrev: { value: new THREE.Vector4() }, uRes: uniforms.uRes, uHistRes: { value: new THREE.Vector2(1, 1) }, uBlend: { value: 0 }, uFade: { value: 0 } };
   // Al mòbil, el límit del veïnatge amb la creu (4 lectures) en lloc del quadrat de 3 × 3 (8): la passada d'antiparpelleig
   // es fa a cada fotograma en moviment i a resolució sencera; la diferència no es veu a densitats de 2× o més.
   const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
   const taaMat = new THREE.ShaderMaterial({ uniforms: taaU, vertexShader: vert, depthTest: false, depthWrite: false, defines: coarse ? { TAA_CROSS: 1 } : {}, fragmentShader: `
-uniform sampler2D tCur, tHist; uniform vec3 uCamZ; uniform vec4 uView, uViewPrev; uniform vec2 uRes; uniform float uBlend; varying vec2 vUv;
+uniform sampler2D tCur, tHist; uniform vec3 uCamZ; uniform vec4 uView, uViewPrev; uniform vec2 uRes, uHistRes; uniform float uBlend, uFade; varying vec2 vUv;
 // historial amb Catmull-Rom (5 lectures): la lectura bilineal es tornava a filtrar a cada fotograma i, amb la càmera
 // sempre en moviment, acumulava desenfocament
 vec3 histCR(vec2 uv, out float previous) {
-  vec2 sp = uv * uRes, tp = floor(sp - .5) + .5, f = sp - tp;
+  vec2 sp = uv * uHistRes, tp = floor(sp - .5) + .5, f = sp - tp;
   vec2 w0 = f * (-.5 + f * (1. - .5 * f)), w1 = 1. + f * f * (-2.5 + 1.5 * f), w2 = f * (.5 + f * (2. - 1.5 * f)), w3 = f * f * (-.5 + .5 * f);
-  vec2 w12 = w1 + w2, tc12 = (tp + w2 / w12) / uRes, tc0 = (tp - 1.) / uRes, tc3 = (tp + 2.) / uRes;
+  vec2 w12 = w1 + w2, tc12 = (tp + w2 / w12) / uHistRes, tc0 = (tp - 1.) / uHistRes, tc3 = (tp + 2.) / uHistRes;
   vec4 center = texture2D(tHist, tc12);
   previous = center.a;
   vec3 r = texture2D(tHist, vec2(tc12.x, tc0.y)).rgb * w12.x * w0.y
@@ -628,9 +628,16 @@ void main() {
   vec2 pu = ((w - uViewPrev.xy) / (uViewPrev.zw * max(scale, .001)) * vec2(1., -1.) + 1.) * .5;
   float ok = step(0., pu.x) * step(pu.x, 1.) * step(0., pu.y) * step(pu.y, 1.);
   float previous;
-  vec3 h = clamp(histCR(pu, previous), mn, mx);
-  ok *= step(.001, scale) * (1. - smoothstep(.8, 3., abs(previous * 255. - z)));
-  gl_FragColor = vec4(mix(c, h, uBlend * ok), cur.a);
+  vec3 raw = histCR(pu, previous), h = clamp(raw, mn, mx);
+  ok *= step(.001, scale);
+  float inside = ok, dz = previous * 255. - z;
+  ok *= 1. - smoothstep(.8, 3., abs(dz));
+  // Fosa dels canvis de contingut (peces, detall, estil, resolució): el que la història té fora del rang actual no
+  // desapareix de cop, sinó que s'esvaeix en uns 0,2 s. On no ha canviat res, raw = h i la imatge és exactament la de sempre.
+  // El que abans tapava un volum més alt que ara ja no hi és per la perspectiva: no deixa rastre.
+  float keep = uFade * inside * (1. - smoothstep(12., 20., dz));
+  vec3 col = mix(c, h, max(uBlend * ok, keep)) + (raw - h) * keep;
+  gl_FragColor = vec4(col, cur.a);
 }` });
   const copyU = {
     tNearShore: shared.tNearShore, uNearShore: shared.uNearShore,
@@ -680,6 +687,13 @@ void main() {
       infoRT: null, size: s.clone(), mrt: !msaa, // (infoRT es crea quan cal: amb MRT gairebé mai)
     };
   }
+  let carry = null; // la història d'una altra mida, fins al primer fotograma de la nova
+  function freeSet(key, set) {
+    set.colorRT.dispose(); set.outRT.dispose(); set.infoRT?.dispose();
+    for (const h of set.hist) h.dispose();
+    if (carry?.set === set) carry = null;
+    sets.delete(key);
+  }
   function resize() {
     const s = renderer.getDrawingBufferSize(new THREE.Vector2());
     // Si l'ajust adaptatiu redueix la resolució en un monitor dens,
@@ -690,15 +704,18 @@ void main() {
     if (!set) {
       window.__ev?.push('newRTset');
       // només es guarden dues mides (repòs i moviment): les altres (canvis de finestra) s'alliberen
-      if (sets.size >= 2) for (const [k, v] of sets) { if (v === cur) continue; v.colorRT.dispose(); v.outRT.dispose(); v.infoRT?.dispose(); for (const h of v.hist) h.dispose(); sets.delete(k); break; }
+      if (sets.size >= 2) for (const [k, v] of sets) { if (v === cur) continue; freeSet(k, v); break; }
       set = makeSet(s, msaa); sets.set(key, set);
     }
+    uniforms.uRes.value.copy(s);
+    if (set === cur) return;
+    // La darrera imatge acabada passa a la mida nova: el canvi de nitidesa es fon en lloc de saltar.
+    if (histValid) carry = { set: cur, texture: hist[hi].texture };
     cur = set;
     ({ colorRT, outRT, hist } = set);
     histValid = false;
-    uniforms.uRes.value.copy(s);
   }
-  let cur = null;
+  let cur = null, screenFade = false, jitter = 0;
   // ---- Piràmide de l'alçada màxima per a l'oclusió (vegeu maxAround); només amb textures de coma flotant de 32 bits:
   // amb 16 bits el màxim arrodonit per sota podria saltar-se una oclusió de veritat
   const maxOk = renderer.extensions.has('EXT_color_buffer_float');
@@ -732,13 +749,14 @@ void main() {
     });
   }
   let aoRT = null;
+  const aoOptions = { type: THREE.UnsignedByteType, format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
   const aoMat = new THREE.ShaderMaterial({ uniforms, vertexShader: vert, depthTest: false, depthWrite: false,
     fragmentShader: head + '\nvoid main() { gl_FragColor = vec4(aoAt(vUv, heightUV(vUv)), 0., 0., 1.); }' });
   function buildAO() {
     const s = uniforms.uRes.value, w = Math.ceil(s.x / 2), h = Math.ceil(s.y / 2);
     if (!aoRT || aoRT.width !== w || aoRT.height !== h) {
       aoRT?.dispose();
-      aoRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.UnsignedByteType, format: THREE.RedFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+      aoRT = new THREE.WebGLRenderTarget(w, h, aoOptions);
       uniforms.tAO.value = aoRT.texture;
     }
     quad.material = aoMat;
@@ -782,7 +800,7 @@ void main() {
     get colorTarget() { return colorRT; },
     get infoTarget() { return infoRTof(); },
     // allibera els jocs de textures d'altres mides (una resolució anterior): ~100 MB a l'escriptori
-    freeOtherSizes() { for (const [k, v] of sets) { if (v === cur) continue; v.colorRT.dispose(); v.outRT.dispose(); v.infoRT?.dispose(); for (const h of v.hist) h.dispose(); sets.delete(k); } },
+    freeOtherSizes() { for (const [k, v] of sets) if (v !== cur) freeSet(k, v); },
     // MRT disponible amb la mida actual; la textura d'informació que en surt; i si aquest fotograma l'ha feta servir
     get mrt() { return cur.mrt; },
     get mrtInfo() { return cur.mrt ? colorRT.textures[1] : null; },
@@ -793,7 +811,23 @@ void main() {
     precompile(mode) {
       for (const m of [aoMat, taaMat, copyMat, matFor(mode), MODES[mode].field ? fieldMat(mode) : null]) if (m) { quad.material = m; renderer.compile(scene, cam); }
     },
-    resetHistory() { histValid = false; },
+    // compile() no crea la canonada definitiva del controlador: es fa en el primer dibuix de debò. Un dibuix d'un píxel
+    // en repòs evita que la primera aproximació s'aturi mentre es compila l'oclusió a mitja resolució.
+    warm() {
+      if (aoRT || uniforms.uAO.value <= 0 || !OPT.aohalf) return;
+      const s = uniforms.uRes.value;
+      aoRT = new THREE.WebGLRenderTarget(Math.ceil(s.x / 2), Math.ceil(s.y / 2), aoOptions);
+      uniforms.tAO.value = aoRT.texture;
+      quad.material = aoMat;
+      aoRT.scissor.set(0, 0, 1, 1); aoRT.scissorTest = true;
+      const before = renderer.getRenderTarget();
+      renderer.setRenderTarget(aoRT); renderer.render(scene, cam); renderer.setRenderTarget(before);
+      aoRT.scissorTest = false;
+    },
+    // canvi d'origen de coordenades: la història continua valent, només es desplaça
+    shiftHistory(dx, dz) { prevView.x += dx; prevView.y += dz; },
+    // salt a un altre lloc: no hi ha res a reprojectar, la imatge anterior es fon a la pantalla
+    dissolve() { screenFade = true; },
     // la darrera imatge acabada (després de l'antiparpelleig) encara és a la història: es pot tornar a posar a la
     // pantalla sense refer res (els fotogrames que només mouen els cotxes)
     get finalTexture() { return hist[hi].texture; },
@@ -805,7 +839,7 @@ void main() {
     },
     // toScreen = false: no es copia a la pantalla (qui crida ho farà amb present(), p. ex. per dibuixar-hi els cotxes a
     // sobre: abans es copiava dues vegades, una passada sencera de més a cada fotograma en moviment)
-    render(mode, view, halfW, halfH, time, camZ, ao, taa, toScreen = true) {
+    render(mode, view, halfW, halfH, time, camZ, ao, taa, toScreen = true, fade = 0, still = false) {
       if (MODES[mode].field) renderField(mode, view, halfW, halfH);
       uniforms.tColor.value = colorRT.textures[0];
       uniforms.tInfo.value = infoMRT ? colorRT.textures[1] : MODES[mode].info ? infoRTof().texture : null;
@@ -814,7 +848,9 @@ void main() {
       uniforms.uMpp.value = (2 * halfH) / uniforms.uRes.value.y;
       uniforms.uTime.value = time;
       uniforms.uHistoryPass.value = taa;
-      uniforms.uAOJit.value = taa ? time : 0;
+      // Una llavor nova a cada fotograma. Abans depenia del rellotge de les animacions, que s'atura mentre la imatge
+      // s'assenta: el soroll no es promediava mai i, en repòs, canviava de cop a cada pas dels núvols.
+      uniforms.uAOJit.value = taa ? (jitter = (jitter + 1) % 100) : 0;
       uniforms.uCamZ.value.copy(camZ);
       uniforms.uAO.value = MODES[mode].color ? ao : 0; // sense render il·luminat no hi ha profunditat
       uniforms.uAOSkip.value = 0;
@@ -824,13 +860,17 @@ void main() {
       uniforms.uAOHalf.value = 0;
       if (uniforms.uAO.value > 0 && OPT.aohalf && uniforms.uMpp.value <= .4) { buildAO(); uniforms.uAOHalf.value = 1; }
       quad.material = matFor(mode);
-      if (!taa) { renderer.setRenderTarget(null); renderer.render(scene, cam); histValid = false; return; }
+      if (!taa) { renderer.setRenderTarget(null); renderer.render(scene, cam); histValid = false; carry = null; return; }
       renderer.setRenderTarget(outRT);
       renderer.render(scene, cam);
       const next = hist[hi ^ 1];
-      taaU.tCur.value = outRT.texture; taaU.tHist.value = hist[hi].texture;
-      taaU.uViewPrev.value.copy(histValid ? prevView : uniforms.uView.value);
-      taaU.uBlend.value = histValid ? 0.75 : 0;
+      const valid = histValid || !!carry;
+      taaU.tCur.value = outRT.texture; taaU.tHist.value = carry ? carry.texture : hist[hi].texture;
+      taaU.uHistRes.value.copy(carry ? carry.set.size : cur.size);
+      taaU.uViewPrev.value.copy(valid && !screenFade ? prevView : uniforms.uView.value);
+      taaU.uBlend.value = histValid && !screenFade ? (still ? 0.88 : 0.75) : 0; // quiet, la mitjana pot ser més llarga
+      taaU.uFade.value = valid ? fade : 0;
+      carry = null; screenFade = false;
       quad.material = taaMat;
       renderer.setRenderTarget(next); renderer.render(scene, cam);
       // L'alfa de la història és una cota. Un blit directe la faria arribar al
