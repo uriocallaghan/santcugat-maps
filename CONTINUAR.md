@@ -91,3 +91,15 @@ cp data-raw/camins/tot/*.bin dist/camins-v1/
 ```
 
 `icgc.npz` surt de la capa `_35_transports_l` del [GeoPackage](https://datacloud.icgc.cat/datacloud/topografia-territorial/gpkg/topografia-territorial-v1r0-2024.zip) (10,7 GB descomprimit). Per no superar els 20.000 fitxers de Pages, `dist/data/` ja només porta les versions `.bin.gz`. Les originals continuen a `public/data/`.
+
+## Espai local
+
+`data-raw/` és temporal i s'ha de buidar en acabar cada tasca. La norma completa és a `AGENTS.md`. Per compilar i publicar només calen el repositori i `dist/`:
+
+```bash
+ATLAS_START_CONFIG=scripts/atlas/start-config.json npx vite build --mode pages --outDir data-raw/ui --emptyOutDir
+node scripts/atlas/assemble-pages.mjs dist data-raw/ui
+npx wrangler pages deploy dist --project-name atles-catalunya --branch main
+```
+
+Per tornar enrere, `npx wrangler pages deployment list --project-name atles-catalunya` dona l'adreça de cada versió publicada i el seu commit. No calen còpies locals.

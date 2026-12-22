@@ -222,11 +222,11 @@ Cotxes, furgonetes, autobusos, motos i bicicletes que circulen pels carrils real
 
 La portada obre la vista conjunta. Els enllaços de municipis continuen admetent les coordenades locals. Per obrir la cartografia original de Sant Cugat, fes servir `/?original=1`.
 
-La base regional es genera amb els 947 paquets de producció que contenen les cobertes, màscares i cotes. Calen NumPy, Pillow i SciPy. A partir d’una còpia del lloc estàtic a `SITE`, amb la configuració de primera vista corresponent a `ATLAS_START_CONFIG`, executa
+La base regional es genera amb els 947 paquets de producció que contenen les cobertes, màscares i cotes. Calen NumPy, Pillow i SciPy. A partir d’una còpia del lloc estàtic a `SITE`, amb la configuració de primera vista de `scripts/atlas/start-config.json`, executa
 
 ```sh
 python3 scripts/atlas/continuous.py "$SITE/atlas" "$SITE/territori-v2"
-ATLAS_START_CONFIG="$ATLAS_START_CONFIG" npx vite build --mode pages --outDir data-raw/ui-continu
+ATLAS_START_CONFIG=scripts/atlas/start-config.json npx vite build --mode pages --outDir data-raw/ui-continu
 node scripts/atlas/assemble-pages.mjs "$SITE" data-raw/ui-continu
 node --test tests/*.test.mjs
 ```

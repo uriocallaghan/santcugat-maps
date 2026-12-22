@@ -9,7 +9,7 @@ Per validar una carpeta publicable executeu `npm run qa:cat -- dist` amb Chrome 
 
 La primera passada ha validat 120.389 peces, 460.252.743 triangles, 2.618.950 trams i connectors de trànsit i 5.655 capçaleres de textura. S’han descodificat totes les màscares municipals. Les 947 vistes han passat sense errors. L’alerta inicial a Vielha e Mijaran corresponia a 97 cel·les de la graella exterior. Després de limitar el control d’altitud a l’interior del terme, el màxim interior és 2.994,48 m i la nova passada territorial no ha generat cap avís.
 
-Els enllaços antics amb `?map=` continuen disponibles. Les rutes noves fan servir el nom normalitzat i `x`, `z`, `h` i el fragment de làmina per compartir la vista. Els favorits són locals al navegador. Si canvia un topònim cal conservar-ne la ruta anterior com a àlies. La configuració de recompilació del visor per a aquestes dades s’ha conservat a `data-raw/stream/catalog-config.json`.
+Els enllaços antics amb `?map=` continuen disponibles. Les rutes noves fan servir el nom normalitzat i `x`, `z`, `h` i el fragment de làmina per compartir la vista. Els favorits són locals al navegador. Si canvia un topònim cal conservar-ne la ruta anterior com a àlies. La configuració de recompilació del visor per a aquestes dades és a `scripts/atlas/start-config.json`.
 
 ## Desplegament públic 19e46d5e · 18 de desembre
 
